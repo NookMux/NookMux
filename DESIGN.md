@@ -57,7 +57,7 @@ NookMux 前端（`web/`）的视觉与交互规范，团队与 AI 代理共读�
 | Badge | `h-5 rounded-4xl border px-2 py-0.5 text-xs`，状态色只用语义令牌 |
 | Input / Select | `h-8 rounded-lg text-sm`，暗色 `dark:bg-input/30`，错误态 `aria-invalid` |
 | Card | `bg-card rounded-xl ring-1 ring-foreground/10 p-4`；hover 自动上浮 1px（≥641px）；设置页内带边框的容器只有 `SettingsPanel`（§7） |
-| Dialog | `bg-popover rounded-xl ring-1 ring-foreground/10 p-4`，默认 `sm:max-w-sm`（表单需加宽），遮罩 `bg-black/10 backdrop-blur-xs` |
+| Dialog | `bg-popover rounded-xl ring-1 ring-foreground/10 p-4 gap-4`，默认 `sm:max-w-sm`（业务只覆盖宽度），遮罩 `bg-black/10 backdrop-blur-xs`；间距与滚动细则见 §7「对话框」 |
 | 浮层 | Popover / Select / Dropdown 用 `rounded-lg shadow-md ring-1` |
 | Table | 表头 `h-10 px-2 font-medium`，单元格 `p-2`，行 hover `bg-muted/50` |
 | Empty / Skeleton | `Empty`：`rounded-xl border-dashed p-6`；`Skeleton`：`bg-muted animate-pulse` |
@@ -92,6 +92,16 @@ NookMux 前端（`web/`）的视觉与交互规范，团队与 AI 代理共读�
 - 设置页：`SettingsGroup` 分区 + `SettingsRow` 行 + React Hook Form / Zod（细则见下）
 - 个人中心：个人资料页与安全与访问页沿用设置页的分区与行（细则见下）
 - 全站个性化：`ConfigDrawer`（写入 `data-theme-*`）
+- 对话框：`Dialog` / `AlertDialog` 共用原语约定的间距、宽度与滚动（细则见下）
+
+### 对话框
+
+- 四段固定：`DialogContent` 里依次是 `DialogHeader`（`DialogTitle` + `DialogDescription`）→ 正文 → `DialogFooter`；间距只由原语约定（四周与各段之间 16px、标题与说明 8px），业务弹窗不写 `p-*` / `py-*` / `gap-*` 调整留白
+- 正文放 `DialogBody`：内容超高时只滚动正文，标题与页脚保持不动；没放 `DialogBody` 时整个弹窗滚动；高度上限 `max-h-[calc(100dvh-2rem)]`，业务不另写 `max-h-*`、不自己套 `ScrollArea`
+- 宽度只覆盖 `sm:max-w-*`：确认框用默认 `sm:max-w-sm`，表单 `sm:max-w-md` / `sm:max-w-lg`，带表格或编辑器的 `sm:max-w-3xl` 以上；手机端沿用原语左右各 16px 的留白，不写 `max-sm:w-*`
+- 页脚 `bg-muted/50 border-t p-4` 通栏贴底，按钮贴右（`sm:justify-end`）；手机上上下堆叠、主操作在上（`flex-col-reverse`），需要并排时写 `grid grid-cols-2 gap-2 sm:flex`
+- 标题 `text-base leading-none font-medium`，图标放标题里（`size-4`）；危险操作的标题加 `text-destructive`、确认按钮用 `variant='destructive'`；补充说明写进 `DialogDescription`，不并进标题
+- 确认框一律 `AlertDialog` 或 `ConfirmDialog`（`components/confirm-dialog.tsx`），不用 `Dialog` 手拼；自带头部与面板结构的全屏管理面板（预设组合管理）和命令面板不走这套间距
 
 ### 设置页
 
@@ -125,5 +135,5 @@ NookMux 前端（`web/`）的视觉与交互规范，团队与 AI 代理共读�
 
 - 写数值和类名，不写"美观 / 合理"；单条 ≤2 行；形容词必附落地规则；只写终态
 - 改令牌 → `theme.css` + 本文 §2；改 preset → `lib/theme-customization.ts` + `theme-presets.css` + i18n `common.json`；改动效 → `lib/motion.ts`
-- 改组件 → `src/components/ui/*.tsx` + 本文 §4；改布局常量 → 对应布局组件 + 本文 §5；改设置页结构 → `features/system-settings/components/` + 本文 §7
+- 改组件 → `src/components/ui/*.tsx` + 本文 §4；改布局常量 → 对应布局组件 + 本文 §5；改设置页结构 → `features/system-settings/components/` + 本文 §7；改弹窗间距 → `components/ui/dialog.tsx` + 本文 §7「对话框」
 - 提交前：亮暗双模目检 · 移动端 <640px · 列表页走 `DataTablePage` · 三态齐备 · `typecheck` / `lint` / `build` 通过

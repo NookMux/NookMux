@@ -25,6 +25,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -195,7 +196,7 @@ export function TagBatchEditDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className='max-h-[90vh] max-w-2xl overflow-y-auto'>
+      <DialogContent className='sm:max-w-2xl'>
         <DialogHeader>
           <DialogTitle>{t('channels.fields.batchEditByTag')}</DialogTitle>
           <DialogDescription>
@@ -205,12 +206,14 @@ export function TagBatchEditDialog({
         </DialogHeader>
 
         {isLoading ? (
-          <div className='flex items-center justify-center py-12'>
-            <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
-          </div>
+          <DialogBody>
+            <div className='flex items-center justify-center py-12'>
+              <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
+            </div>
+          </DialogBody>
         ) : (
           <>
-            <div className='space-y-4 py-4'>
+            <DialogBody className='space-y-4'>
               <Alert>
                 <AlertCircle className='h-4 w-4' />
                 <AlertDescription>
@@ -290,7 +293,7 @@ export function TagBatchEditDialog({
                   )}
                 </p>
               </div>
-            </div>
+            </DialogBody>
 
             <DialogFooter>
               <Button

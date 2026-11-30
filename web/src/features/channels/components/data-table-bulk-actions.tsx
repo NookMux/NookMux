@@ -220,7 +220,7 @@ export function DataTableBulkActions<TData extends RowData>({
             </DialogDescription>
           </DialogHeader>
 
-          <div className='grid gap-4 py-4'>
+          <div className='grid gap-4'>
             <div className='grid gap-2'>
               <Label htmlFor='tag'>{t('channels.fields.tag')}</Label>
               <Input
@@ -256,7 +256,7 @@ export function DataTableBulkActions<TData extends RowData>({
         onOpenChange={setShowDeleteConfirm}
         handleConfirm={handleDeleteAll}
         isLoading={isDeleting}
-        className='max-w-md'
+        className='sm:max-w-md'
         title={t('channels.actions.deleteCountChannelS', {
           count: selectedIds.length,
         })}

@@ -221,7 +221,7 @@ export function BalanceQueryDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className='space-y-4 py-4'>
+        <div className='space-y-4'>
           {/* Current Balance Display */}
           <div className='bg-muted/50 rounded-lg border p-4'>
             <div className='text-muted-foreground mb-2 flex items-center gap-2 text-sm'>

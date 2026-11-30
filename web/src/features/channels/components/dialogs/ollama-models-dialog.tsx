@@ -36,6 +36,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -384,7 +385,7 @@ export function OllamaModelsDialog({
 
   return (
     <Dialog open={open} onOpenChange={close}>
-      <DialogContent className='max-h-[90vh] overflow-hidden sm:max-w-3xl'>
+      <DialogContent className='sm:max-w-3xl'>
         <DialogHeader>
           <DialogTitle>{t('channels.titles.ollamaModels')}</DialogTitle>
           <DialogDescription>
@@ -393,203 +394,210 @@ export function OllamaModelsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {!isOllamaChannel ? (
-          <div className='text-muted-foreground py-8 text-center'>
-            {t('channels.tips.channelIsNotAnOllamaChannel')}
-          </div>
-        ) : (
-          <div className='max-h-[78vh] space-y-4 overflow-y-auto py-2 pr-1'>
-            <div className='flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between'>
-              <div className='flex-1 space-y-2'>
-                <Label htmlFor='ollama-pull'>
-                  {t('channels.fields.pullModel')}
-                </Label>
+        <DialogBody>
+          {!isOllamaChannel ? (
+            <div className='text-muted-foreground py-8 text-center'>
+              {t('channels.tips.channelIsNotAnOllamaChannel')}
+            </div>
+          ) : (
+            <div className='space-y-4'>
+              <div className='flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between'>
+                <div className='flex-1 space-y-2'>
+                  <Label htmlFor='ollama-pull'>
+                    {t('channels.fields.pullModel')}
+                  </Label>
+                  <div className='flex gap-2'>
+                    <Input
+                      id='ollama-pull'
+                      placeholder={t('channels.placeholders.eGLlama318b')}
+                      value={pullName}
+                      onChange={(e) => setPullName(e.target.value)}
+                      disabled={!channelId || isPulling}
+                    />
+                    <Button
+                      onClick={() => void pullModel()}
+                      disabled={!channelId || isPulling}
+                    >
+                      {isPulling ? (
+                        <>
+                          <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+                          {t('channels.tips.pulling')}
+                        </>
+                      ) : (
+                        <>
+                          <Download className='mr-2 h-4 w-4' />
+                          {t('channels.fields.pull')}
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                  {pullProgress && (
+                    <div className='space-y-2'>
+                      <div className='text-muted-foreground text-xs'>
+                        {t('channels.fields.labelWithColon', {
+                          label: t('channels.fields.status'),
+                        })}{' '}
+                        {String(pullProgress.status || '-')}
+                      </div>
+                      <Progress
+                        value={
+                          typeof pullProgress.completed === 'number' &&
+                          typeof pullProgress.total === 'number' &&
+                          pullProgress.total > 0
+                            ? Math.min(
+                                100,
+                                Math.round(
+                                  (pullProgress.completed /
+                                    pullProgress.total) *
+                                    100
+                                )
+                              )
+                            : 0
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
                 <div className='flex gap-2'>
-                  <Input
-                    id='ollama-pull'
-                    placeholder={t('channels.placeholders.eGLlama318b')}
-                    value={pullName}
-                    onChange={(e) => setPullName(e.target.value)}
-                    disabled={!channelId || isPulling}
-                  />
                   <Button
-                    onClick={() => void pullModel()}
-                    disabled={!channelId || isPulling}
+                    variant='outline'
+                    onClick={() => void fetchOllamaModels()}
+                    disabled={!channelId || isFetching}
                   >
-                    {isPulling ? (
-                      <>
-                        <Loader2 className='mr-2 h-4 w-4 animate-spin' />
-                        {t('channels.tips.pulling')}
-                      </>
+                    {isFetching ? (
+                      <Loader2 className='mr-2 h-4 w-4 animate-spin' />
                     ) : (
-                      <>
-                        <Download className='mr-2 h-4 w-4' />
-                        {t('channels.fields.pull')}
-                      </>
+                      <RefreshCw className='mr-2 h-4 w-4' />
                     )}
+                    {t('channels.actions.refresh')}
                   </Button>
                 </div>
-                {pullProgress && (
-                  <div className='space-y-2'>
-                    <div className='text-muted-foreground text-xs'>
-                      {t('channels.fields.labelWithColon', {
-                        label: t('channels.fields.status'),
-                      })}{' '}
-                      {String(pullProgress.status || '-')}
-                    </div>
-                    <Progress
-                      value={
-                        typeof pullProgress.completed === 'number' &&
-                        typeof pullProgress.total === 'number' &&
-                        pullProgress.total > 0
-                          ? Math.min(
-                              100,
-                              Math.round(
-                                (pullProgress.completed / pullProgress.total) *
-                                  100
-                              )
-                            )
-                          : 0
-                      }
+              </div>
+
+              <Separator />
+
+              <div className='space-y-3'>
+                <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
+                  <div>
+                    <p className='text-sm font-medium'>
+                      {t('channels.titles.localModels')}
+                    </p>
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'channels.placeholders.selectModelsAndApplyToChannelModelsList'
+                      )}
+                    </p>
+                  </div>
+                  <div className='relative sm:w-72'>
+                    <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
+                    <Input
+                      placeholder={t('common.actions.searchModels')}
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      className='pl-9'
                     />
                   </div>
-                )}
-              </div>
-
-              <div className='flex gap-2'>
-                <Button
-                  variant='outline'
-                  onClick={() => void fetchOllamaModels()}
-                  disabled={!channelId || isFetching}
-                >
-                  {isFetching ? (
-                    <Loader2 className='mr-2 h-4 w-4 animate-spin' />
-                  ) : (
-                    <RefreshCw className='mr-2 h-4 w-4' />
-                  )}
-                  {t('channels.actions.refresh')}
-                </Button>
-              </div>
-            </div>
-
-            <Separator />
-
-            <div className='space-y-3'>
-              <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
-                <div>
-                  <p className='text-sm font-medium'>
-                    {t('channels.titles.localModels')}
-                  </p>
-                  <p className='text-muted-foreground text-xs'>
-                    {t(
-                      'channels.placeholders.selectModelsAndApplyToChannelModelsList'
-                    )}
-                  </p>
                 </div>
-                <div className='relative sm:w-72'>
-                  <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
-                  <Input
-                    placeholder={t('common.actions.searchModels')}
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    className='pl-9'
-                  />
+
+                <div className='flex flex-wrap gap-2'>
+                  <Button
+                    variant='outline'
+                    size='sm'
+                    onClick={selectAllFiltered}
+                  >
+                    {t('channels.placeholders.selectAllFiltered')}
+                  </Button>
+                  <Button variant='outline' size='sm' onClick={clearSelection}>
+                    {t('common.actions.clearSelection')}
+                  </Button>
+                  <Button
+                    size='sm'
+                    onClick={() => void applySelection('append')}
+                    disabled={!selected.length}
+                  >
+                    {t('channels.fields.appendToChannel')}
+                  </Button>
+                  <Button
+                    variant='secondary'
+                    size='sm'
+                    onClick={() => void applySelection('replace')}
+                    disabled={!selected.length}
+                  >
+                    {t('channels.titles.replaceChannelModels')}
+                  </Button>
                 </div>
-              </div>
 
-              <div className='flex flex-wrap gap-2'>
-                <Button variant='outline' size='sm' onClick={selectAllFiltered}>
-                  {t('channels.placeholders.selectAllFiltered')}
-                </Button>
-                <Button variant='outline' size='sm' onClick={clearSelection}>
-                  {t('common.actions.clearSelection')}
-                </Button>
-                <Button
-                  size='sm'
-                  onClick={() => void applySelection('append')}
-                  disabled={!selected.length}
-                >
-                  {t('channels.fields.appendToChannel')}
-                </Button>
-                <Button
-                  variant='secondary'
-                  size='sm'
-                  onClick={() => void applySelection('replace')}
-                  disabled={!selected.length}
-                >
-                  {t('channels.titles.replaceChannelModels')}
-                </Button>
-              </div>
-
-              <div className='overflow-hidden rounded-md border'>
-                <div className='max-h-[420px] overflow-y-auto'>
-                  {filteredModels.length === 0 ? (
-                    <div className='text-muted-foreground p-6 text-center text-sm'>
-                      {t('common.titles.noModelsFound')}
-                    </div>
-                  ) : (
-                    <div className='divide-y'>
-                      {filteredModels.map((m) => {
-                        const checked = selected.includes(m.id)
-                        return (
-                          <div
-                            key={m.id}
-                            className='flex items-center justify-between gap-3 p-3'
-                          >
-                            <div className='flex min-w-0 items-start gap-3'>
-                              <Checkbox
-                                checked={checked}
-                                onCheckedChange={(v) =>
-                                  toggleSelected(m.id, !!v)
-                                }
-                                aria-label={t(
-                                  'channels.placeholders.selectModelModel',
-                                  { model: m.id }
-                                )}
-                              />
-                              <div className='min-w-0'>
-                                <div className='truncate font-mono text-sm'>
-                                  {m.id}
-                                </div>
-                                <div className='text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs'>
-                                  <span>
-                                    {t('channels.fields.labelWithColon', {
-                                      label: t('channels.fields.size'),
-                                    })}{' '}
-                                    {formatBytes(m.size)}
-                                  </span>
-                                  {m.digest && (
-                                    <span className='truncate'>
-                                      {t('channels.fields.digest')}{' '}
-                                      {String(m.digest)}
-                                    </span>
+                <div className='overflow-hidden rounded-md border'>
+                  <div className='max-h-[420px] overflow-y-auto'>
+                    {filteredModels.length === 0 ? (
+                      <div className='text-muted-foreground p-6 text-center text-sm'>
+                        {t('common.titles.noModelsFound')}
+                      </div>
+                    ) : (
+                      <div className='divide-y'>
+                        {filteredModels.map((m) => {
+                          const checked = selected.includes(m.id)
+                          return (
+                            <div
+                              key={m.id}
+                              className='flex items-center justify-between gap-3 p-3'
+                            >
+                              <div className='flex min-w-0 items-start gap-3'>
+                                <Checkbox
+                                  checked={checked}
+                                  onCheckedChange={(v) =>
+                                    toggleSelected(m.id, !!v)
+                                  }
+                                  aria-label={t(
+                                    'channels.placeholders.selectModelModel',
+                                    { model: m.id }
                                   )}
+                                />
+                                <div className='min-w-0'>
+                                  <div className='truncate font-mono text-sm'>
+                                    {m.id}
+                                  </div>
+                                  <div className='text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs'>
+                                    <span>
+                                      {t('channels.fields.labelWithColon', {
+                                        label: t('channels.fields.size'),
+                                      })}{' '}
+                                      {formatBytes(m.size)}
+                                    </span>
+                                    {m.digest && (
+                                      <span className='truncate'>
+                                        {t('channels.fields.digest')}{' '}
+                                        {String(m.digest)}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                               </div>
-                            </div>
 
-                            <Button
-                              variant='ghost'
-                              size='sm'
-                              className='text-destructive hover:text-destructive'
-                              onClick={() => {
-                                setDeleteTarget(m.id)
-                                setDeleteOpen(true)
-                              }}
-                              disabled={!channelId}
-                            >
-                              <Trash2 className='h-4 w-4' />
-                            </Button>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
+                              <Button
+                                variant='ghost'
+                                size='sm'
+                                className='text-destructive hover:text-destructive'
+                                onClick={() => {
+                                  setDeleteTarget(m.id)
+                                  setDeleteOpen(true)
+                                }}
+                                disabled={!channelId}
+                              >
+                                <Trash2 className='h-4 w-4' />
+                              </Button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        </DialogBody>
 
         <DialogFooter>
           <Button variant='outline' onClick={close}>
@@ -621,7 +629,7 @@ export function OllamaModelsDialog({
               {t('common.actions.cancel')}
             </AlertDialogCancel>
             <AlertDialogAction
-              className='bg-destructive text-destructive-foreground hover:bg-destructive/90'
+              variant='destructive'
               disabled={isDeleting || !deleteTarget}
               onClick={() => {
                 if (!deleteTarget) return

@@ -64,7 +64,6 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
       desc={t('common.tips.sureYouWantToSignOutYouWillNeed')}
       confirmText={t('layout.actions.signOut')}
       handleConfirm={handleSignOut}
-      className='sm:max-w-sm'
     />
   )
 }

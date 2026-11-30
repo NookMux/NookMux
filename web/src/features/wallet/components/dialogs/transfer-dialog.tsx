@@ -66,17 +66,15 @@ export function TransferDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-sm:w-[calc(100vw-1.5rem)] sm:max-w-md'>
+      <DialogContent className='sm:max-w-md'>
         <DialogHeader>
-          <DialogTitle className='text-xl font-semibold'>
-            {t('wallet.fields.transferRewards')}
-          </DialogTitle>
+          <DialogTitle>{t('wallet.fields.transferRewards')}</DialogTitle>
           <DialogDescription>
             {t('wallet.tips.moveAffiliateRewardsToYourMainBalance')}
           </DialogDescription>
         </DialogHeader>
 
-        <div className='space-y-4 py-3 sm:space-y-6 sm:py-4'>
+        <div className='space-y-4'>
           <div className='space-y-2'>
             <Label className='text-muted-foreground text-xs font-medium tracking-wider uppercase'>
               {t('wallet.fields.availableRewards')}

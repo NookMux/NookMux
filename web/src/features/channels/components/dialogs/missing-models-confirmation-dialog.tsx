@@ -81,7 +81,7 @@ export function MissingModelsConfirmationDialog({
             </div>
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <AlertDialogFooter className='flex-col gap-2 sm:flex-row'>
+        <AlertDialogFooter>
           <AlertDialogCancel onClick={() => onConfirm('cancel')}>
             {t('channels.fields.goBackAndEdit')}
           </AlertDialogCancel>

@@ -46,6 +46,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogClose,
   DialogContent,
   DialogFooter,
@@ -265,9 +266,9 @@ function TicketDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='flex max-h-[calc(100vh-2rem)] max-w-3xl grid-rows-[auto_minmax(0,1fr)_auto] flex-col gap-0 p-0 sm:max-w-3xl'>
-        <DialogHeader className='border-b p-4'>
-          <DialogTitle className='flex min-w-0 flex-wrap items-center gap-2 pr-8'>
+      <DialogContent className='sm:max-w-3xl'>
+        <DialogHeader>
+          <DialogTitle className='min-w-0 flex-wrap'>
             <span className='truncate'>
               {displayTicket?.title || t('tickets.fields.ticketDetail')}
             </span>
@@ -278,7 +279,7 @@ function TicketDetailDialog({
           </DialogTitle>
         </DialogHeader>
 
-        <div className='min-h-80 flex-1 overflow-y-auto p-4'>
+        <DialogBody className='min-h-80'>
           {loading ? (
             <div className='text-muted-foreground flex h-48 items-center justify-center gap-2 text-sm'>
               <Loader2 className='size-4 animate-spin' />
@@ -295,45 +296,43 @@ function TicketDetailDialog({
               ))}
             </div>
           )}
-        </div>
+        </DialogBody>
 
-        <div className='border-t p-4'>
-          <div className='flex flex-col gap-2'>
-            <Label htmlFor='ticket-reply'>{t('tickets.fields.reply')}</Label>
-            <div className='flex flex-col gap-2 sm:flex-row sm:items-end'>
-              <Textarea
-                id='ticket-reply'
-                value={replyText}
-                placeholder={t('tickets.tips.typeAReply')}
-                className='min-h-20 flex-1 resize-none'
-                disabled={loading || sending || !displayTicket}
-                onChange={(event) => onReplyTextChange(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey) {
-                    event.preventDefault()
-                    onSendReply()
-                  }
-                }}
-              />
-              <Button
-                className='sm:w-auto'
-                disabled={
-                  !replyText.trim() || loading || sending || !displayTicket
+        <div className='flex flex-col gap-2'>
+          <Label htmlFor='ticket-reply'>{t('tickets.fields.reply')}</Label>
+          <div className='flex flex-col gap-2 sm:flex-row sm:items-end'>
+            <Textarea
+              id='ticket-reply'
+              value={replyText}
+              placeholder={t('tickets.tips.typeAReply')}
+              className='min-h-20 flex-1 resize-none'
+              disabled={loading || sending || !displayTicket}
+              onChange={(event) => onReplyTextChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  onSendReply()
                 }
-                onClick={onSendReply}
-              >
-                {sending ? (
-                  <Loader2 className='size-4 animate-spin' />
-                ) : (
-                  <SendHorizontal className='size-4' />
-                )}
-                {t('playground.actions.send')}
-              </Button>
-            </div>
+              }}
+            />
+            <Button
+              className='sm:w-auto'
+              disabled={
+                !replyText.trim() || loading || sending || !displayTicket
+              }
+              onClick={onSendReply}
+            >
+              {sending ? (
+                <Loader2 className='size-4 animate-spin' />
+              ) : (
+                <SendHorizontal className='size-4' />
+              )}
+              {t('playground.actions.send')}
+            </Button>
           </div>
         </div>
 
-        <DialogFooter className='rounded-b-xl'>
+        <DialogFooter>
           <DialogClose render={<Button variant='outline' />}>
             {t('common.actions.close')}
           </DialogClose>

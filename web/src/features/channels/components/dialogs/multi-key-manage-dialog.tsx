@@ -24,6 +24,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -234,9 +235,9 @@ export function MultiKeyManageDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className='flex max-h-[90vh] max-w-5xl flex-col'>
+        <DialogContent className='sm:max-w-5xl'>
           <DialogHeader>
-            <DialogTitle className='flex items-center gap-2'>
+            <DialogTitle>
               {t('channels.titles.multiKeyManagement')}
               <StatusBadge
                 label={currentRow.name}
@@ -262,7 +263,7 @@ export function MultiKeyManageDialog({
             </DialogDescription>
           </DialogHeader>
 
-          <div className='flex min-h-0 flex-1 flex-col space-y-4 overflow-hidden'>
+          <DialogBody className='flex flex-col gap-4 overflow-hidden'>
             {/* Statistics */}
             <div className='grid shrink-0 grid-cols-3 gap-3'>
               <StatisticsCard
@@ -446,7 +447,7 @@ export function MultiKeyManageDialog({
                 </div>
               </div>
             )}
-          </div>
+          </DialogBody>
         </DialogContent>
       </Dialog>
 

@@ -30,6 +30,7 @@ import {
 } from '@/components/ui/collapsible'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -419,9 +420,14 @@ export function FetchModelsDialog({
     )
   }
 
+  const showModelPicker =
+    Boolean(activeChannel || customFetcher) &&
+    !isFetching &&
+    (fetchedModels.length > 0 || removedModels.length > 0)
+
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className='max-h-[90vh] sm:max-w-5xl'>
+      <DialogContent className='sm:max-w-5xl'>
         <DialogHeader>
           <DialogTitle>{t('channels.titles.fetchModels')}</DialogTitle>
           <DialogDescription>
@@ -441,27 +447,27 @@ export function FetchModelsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {!activeChannel && !customFetcher ? (
-          <div className='text-muted-foreground py-8 text-center'>
-            {t('channels.fields.noChannelSelected')}
-          </div>
-        ) : isFetching ? (
-          <div className='flex items-center justify-center py-12'>
-            <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
-          </div>
-        ) : fetchedModels.length === 0 && removedModels.length === 0 ? (
-          <div className='text-muted-foreground py-8 text-center'>
-            <p>{t('channels.tips.noModelsFetchedYet')}</p>
-            <Button
-              className='mt-4'
-              onClick={handleFetchModels}
-              disabled={isFetching}
-            >
-              {t('channels.titles.fetchModels')}
-            </Button>
-          </div>
-        ) : (
-          <>
+        <DialogBody>
+          {!activeChannel && !customFetcher ? (
+            <div className='text-muted-foreground py-8 text-center'>
+              {t('channels.fields.noChannelSelected')}
+            </div>
+          ) : isFetching ? (
+            <div className='flex items-center justify-center py-12'>
+              <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
+            </div>
+          ) : fetchedModels.length === 0 && removedModels.length === 0 ? (
+            <div className='text-muted-foreground py-8 text-center'>
+              <p>{t('channels.tips.noModelsFetchedYet')}</p>
+              <Button
+                className='mt-4'
+                onClick={handleFetchModels}
+                disabled={isFetching}
+              >
+                {t('channels.titles.fetchModels')}
+              </Button>
+            </div>
+          ) : (
             <div className='space-y-4'>
               {/* Search Bar */}
               <div className='relative'>
@@ -503,10 +509,7 @@ export function FetchModelsDialog({
                   )}
                 </TabsList>
 
-                <TabsContent
-                  value='new'
-                  className='max-h-[calc(90vh-18rem)] space-y-2 overflow-y-auto'
-                >
+                <TabsContent value='new' className='space-y-2'>
                   {newModels.length === 0 ? (
                     <p className='text-muted-foreground py-8 text-center text-sm'>
                       {t('channels.tips.noModelsMatchSearch')}
@@ -519,10 +522,7 @@ export function FetchModelsDialog({
                   )}
                 </TabsContent>
 
-                <TabsContent
-                  value='existing'
-                  className='max-h-[calc(90vh-18rem)] space-y-2 overflow-y-auto'
-                >
+                <TabsContent value='existing' className='space-y-2'>
                   {existingFilteredModels.length === 0 ? (
                     <p className='text-muted-foreground py-8 text-center text-sm'>
                       {t('channels.tips.noModelsMatchSearch')}
@@ -536,10 +536,7 @@ export function FetchModelsDialog({
                 </TabsContent>
 
                 {removedModels.length > 0 && (
-                  <TabsContent
-                    value='removed'
-                    className='max-h-[calc(90vh-18rem)] space-y-2 overflow-y-auto'
-                  >
+                  <TabsContent value='removed' className='space-y-2'>
                     <p className='text-muted-foreground text-xs'>
                       {t(
                         'channels.tips.modelsAreStillInYourSelectionButWereNot'
@@ -560,23 +557,21 @@ export function FetchModelsDialog({
                 })}
               </div>
             </div>
+          )}
+        </DialogBody>
 
-            <DialogFooter>
-              <Button
-                variant='outline'
-                onClick={handleClose}
-                disabled={isSaving}
-              >
-                {t('common.actions.cancel')}
-              </Button>
-              <Button onClick={handleSave} disabled={isSaving}>
-                {isSaving && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
-                {isSaving
-                  ? t('channels.tips.saving')
-                  : t('channels.actions.saveModels')}
-              </Button>
-            </DialogFooter>
-          </>
+        {showModelPicker && (
+          <DialogFooter>
+            <Button variant='outline' onClick={handleClose} disabled={isSaving}>
+              {t('common.actions.cancel')}
+            </Button>
+            <Button onClick={handleSave} disabled={isSaving}>
+              {isSaving && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
+              {isSaving
+                ? t('channels.tips.saving')
+                : t('channels.actions.saveModels')}
+            </Button>
+          </DialogFooter>
         )}
       </DialogContent>
     </Dialog>

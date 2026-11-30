@@ -20,12 +20,12 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 
 interface ImageDialogProps {
@@ -76,8 +76,8 @@ export function ImageDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <ScrollArea className='max-h-[600px]'>
-          <div className='py-4'>
+        <DialogBody>
+          <div>
             <div className='bg-muted/50 relative flex min-h-[300px] items-center justify-center rounded-lg border'>
               {/* Skeleton - show when loading or error */}
               {(isLoading || hasError) && (
@@ -113,7 +113,7 @@ export function ImageDialog({
               </p>
             </div>
           </div>
-        </ScrollArea>
+        </DialogBody>
       </DialogContent>
     </Dialog>
   )

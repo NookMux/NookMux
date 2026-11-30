@@ -20,13 +20,13 @@ import { useTranslation } from 'react-i18next'
 import { formatDateTimeObject } from '@/lib/time'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Markdown } from '@/components/ui/markdown'
-import { ScrollArea } from '@/components/ui/scroll-area'
 
 interface AnnouncementDetailModalProps {
   open: boolean
@@ -58,7 +58,7 @@ export function AnnouncementDetailModal({
             </DialogDescription>
           )}
         </DialogHeader>
-        <ScrollArea className='max-h-[60vh] pr-4'>
+        <DialogBody>
           <div className='space-y-4'>
             {announcement?.content && (
               <div>
@@ -79,7 +79,7 @@ export function AnnouncementDetailModal({
               </div>
             )}
           </div>
-        </ScrollArea>
+        </DialogBody>
       </DialogContent>
     </Dialog>
   )

@@ -100,8 +100,8 @@ export function TwoFABackupDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className='sm:max-w-md'>
         <DialogHeader>
-          <DialogTitle className='flex items-center gap-2'>
-            <RefreshCw className='h-5 w-5' />
+          <DialogTitle>
+            <RefreshCw />
             {t('profile.fields.regenerateBackupCodes')}
           </DialogTitle>
           <DialogDescription>
@@ -111,7 +111,7 @@ export function TwoFABackupDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className='space-y-4 py-2'>
+        <div className='space-y-4'>
           {backupCodes.length === 0 ? (
             <>
               <Alert>

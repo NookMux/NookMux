@@ -185,7 +185,7 @@ export function TwoFASetupDialog({
             </DialogDescription>
           </DialogHeader>
 
-          <div className='space-y-4 py-2'>
+          <div className='space-y-4'>
             {initializing || awaitingVerification ? (
               <div className='flex flex-col items-center justify-center gap-3 py-8'>
                 <div className='border-primary h-8 w-8 animate-spin rounded-full border-4 border-t-transparent' />

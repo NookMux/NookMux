@@ -73,7 +73,7 @@ export function ApiKeysMultiDeleteDialog<TData extends RowData>({
       onOpenChange={onOpenChange}
       handleConfirm={handleConfirm}
       isLoading={isDeleting}
-      className='max-w-md'
+      className='sm:max-w-md'
       title={t('keys.actions.deleteCountApiKeyS', {
         count: selectedRows.length,
       })}

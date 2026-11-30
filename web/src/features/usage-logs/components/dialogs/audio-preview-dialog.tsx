@@ -23,11 +23,11 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { StatusBadge } from '@/components/status-badge'
 
 export interface AudioClip {
@@ -154,19 +154,19 @@ export function AudioPreviewDialog(props: AudioPreviewDialogProps) {
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <DialogContent className='sm:max-w-lg'>
         <DialogHeader>
-          <DialogTitle className='flex items-center gap-2'>
-            <Music className='h-5 w-5' />
+          <DialogTitle>
+            <Music />
             {t('usageLogs.fields.audioPreview')}
           </DialogTitle>
         </DialogHeader>
 
         {clips.length === 0 ? (
-          <p className='text-muted-foreground py-4 text-center text-sm'>
+          <p className='text-muted-foreground text-center text-sm'>
             {t('usageLogs.fields.none')}
           </p>
         ) : (
-          <ScrollArea className='max-h-[60vh]'>
-            <div className='space-y-3 pr-2'>
+          <DialogBody>
+            <div className='space-y-3'>
               {clips.map((clip, idx) => (
                 <AudioClipCard
                   key={clip.clip_id || clip.id || idx}
@@ -174,7 +174,7 @@ export function AudioPreviewDialog(props: AudioPreviewDialogProps) {
                 />
               ))}
             </div>
-          </ScrollArea>
+          </DialogBody>
         )}
       </DialogContent>
     </Dialog>

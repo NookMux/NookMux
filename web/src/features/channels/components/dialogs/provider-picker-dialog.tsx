@@ -25,6 +25,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -180,7 +181,7 @@ export function ProviderPickerDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-h-[90vh] sm:max-w-3xl'>
+      <DialogContent className='sm:max-w-3xl'>
         <DialogHeader>
           <DialogTitle>{t('channels.titles.fetchProviders')}</DialogTitle>
           <DialogDescription>
@@ -190,159 +191,164 @@ export function ProviderPickerDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {!activeChannel && !customFetcher ? (
-          <div className='text-muted-foreground py-8 text-center'>
-            {t('channels.fields.noChannelSelected')}
-          </div>
-        ) : isFetching ? (
-          <div className='flex items-center justify-center py-12'>
-            <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
-          </div>
-        ) : fetchFailed && providers.length === 0 ? (
-          <div className='text-muted-foreground py-8 text-center'>
-            <p>{t('channels.tips.fetchProvidersEmptyRetry')}</p>
-            <Button
-              className='mt-4'
-              onClick={handleFetchProviders}
-              disabled={isFetching}
-            >
-              {t('channels.titles.fetchProviders')}
-            </Button>
-          </div>
-        ) : (
-          <div className='space-y-4'>
-            <div className='relative'>
-              <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
-              <Input
-                placeholder={t('channels.placeholders.searchProviders')}
-                value={searchKeyword}
-                onChange={(e) => setSearchKeyword(e.target.value)}
-                className='pl-9'
-              />
+        <DialogBody>
+          {!activeChannel && !customFetcher ? (
+            <div className='text-muted-foreground py-8 text-center'>
+              {t('channels.fields.noChannelSelected')}
             </div>
-
-            <div className='max-h-[40vh] space-y-1 overflow-y-auto'>
-              {filteredProviders.length === 0 ? (
-                <p className='text-muted-foreground py-8 text-center text-sm'>
-                  {t('channels.tips.noProvidersMatchSearch')}
-                </p>
-              ) : (
-                filteredProviders.map((provider) => (
-                  <label
-                    key={provider.slug}
-                    className='hover:bg-muted/50 flex cursor-pointer items-center gap-3 rounded-md px-3 py-2'
-                  >
-                    <Checkbox
-                      checked={selected.includes(provider.slug)}
-                      onCheckedChange={() => toggleProvider(provider.slug)}
-                    />
-                    <span className='text-sm font-medium'>
-                      {provider.name || provider.slug}
-                    </span>
-                    <span className='text-muted-foreground font-mono text-xs'>
-                      {provider.slug}
-                    </span>
-                    {provider.headquarters && (
-                      <Badge variant='outline' className='ml-auto shrink-0'>
-                        {provider.headquarters}
-                      </Badge>
-                    )}
-                  </label>
-                ))
-              )}
+          ) : isFetching ? (
+            <div className='flex items-center justify-center py-12'>
+              <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
             </div>
-
-            <div className='flex items-center gap-2'>
-              <Input
-                placeholder={t('channels.placeholders.customProviderSlug')}
-                value={customSlug}
-                onChange={(e) => setCustomSlug(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    addCustomSlug()
-                  }
-                }}
-              />
+          ) : fetchFailed && providers.length === 0 ? (
+            <div className='text-muted-foreground py-8 text-center'>
+              <p>{t('channels.tips.fetchProvidersEmptyRetry')}</p>
               <Button
-                type='button'
-                variant='outline'
-                size='sm'
-                onClick={addCustomSlug}
-                disabled={!customSlug.trim()}
-                aria-label={t('channels.actions.addCustomSlug')}
+                className='mt-4'
+                onClick={handleFetchProviders}
+                disabled={isFetching}
               >
-                <Plus className='h-4 w-4' />
+                {t('channels.titles.fetchProviders')}
               </Button>
             </div>
+          ) : (
+            <div className='space-y-4'>
+              <div className='relative'>
+                <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
+                <Input
+                  placeholder={t('channels.placeholders.searchProviders')}
+                  value={searchKeyword}
+                  onChange={(e) => setSearchKeyword(e.target.value)}
+                  className='pl-9'
+                />
+              </div>
 
-            {selected.length > 0 && (
-              <div className='space-y-2'>
-                <p className='text-muted-foreground text-xs'>
-                  {mode === 'order'
-                    ? t('channels.tips.providerOrderHint')
-                    : t('channels.tips.providerListHint')}
-                </p>
-                <div className='flex flex-wrap gap-2'>
-                  {selected.map((slug, index) => (
-                    <div
-                      key={slug}
-                      className='bg-muted/50 flex items-center gap-1 rounded-md border px-2 py-1'
+              <div className='max-h-[40vh] space-y-1 overflow-y-auto'>
+                {filteredProviders.length === 0 ? (
+                  <p className='text-muted-foreground py-8 text-center text-sm'>
+                    {t('channels.tips.noProvidersMatchSearch')}
+                  </p>
+                ) : (
+                  filteredProviders.map((provider) => (
+                    <label
+                      key={provider.slug}
+                      className='hover:bg-muted/50 flex cursor-pointer items-center gap-3 rounded-md px-3 py-2'
                     >
-                      {mode === 'order' && (
-                        <span className='text-muted-foreground w-4 text-right text-xs'>
-                          {index + 1}
-                        </span>
-                      )}
-                      <span className='font-mono text-xs'>{slug}</span>
-                      {!knownSlugs.has(slug) && (
-                        <Badge variant='secondary' className='px-1 text-[10px]'>
-                          {t('channels.status.customSlug')}
+                      <Checkbox
+                        checked={selected.includes(provider.slug)}
+                        onCheckedChange={() => toggleProvider(provider.slug)}
+                      />
+                      <span className='text-sm font-medium'>
+                        {provider.name || provider.slug}
+                      </span>
+                      <span className='text-muted-foreground font-mono text-xs'>
+                        {provider.slug}
+                      </span>
+                      {provider.headquarters && (
+                        <Badge variant='outline' className='ml-auto shrink-0'>
+                          {provider.headquarters}
                         </Badge>
                       )}
-                      {mode === 'order' && (
-                        <>
-                          <Button
-                            type='button'
-                            variant='ghost'
-                            size='icon'
-                            className='h-5 w-5'
-                            onClick={() => moveSlug(index, -1)}
-                            disabled={index === 0}
-                            aria-label={t('channels.actions.moveUp')}
-                          >
-                            <ArrowUp className='h-3 w-3' />
-                          </Button>
-                          <Button
-                            type='button'
-                            variant='ghost'
-                            size='icon'
-                            className='h-5 w-5'
-                            onClick={() => moveSlug(index, 1)}
-                            disabled={index === selected.length - 1}
-                            aria-label={t('channels.actions.moveDown')}
-                          >
-                            <ArrowDown className='h-3 w-3' />
-                          </Button>
-                        </>
-                      )}
-                      <Button
-                        type='button'
-                        variant='ghost'
-                        size='icon'
-                        className='h-5 w-5'
-                        onClick={() => toggleProvider(slug)}
-                        aria-label={t('channels.actions.removeProvider')}
-                      >
-                        <X className='h-3 w-3' />
-                      </Button>
-                    </div>
-                  ))}
-                </div>
+                    </label>
+                  ))
+                )}
               </div>
-            )}
-          </div>
-        )}
+
+              <div className='flex items-center gap-2'>
+                <Input
+                  placeholder={t('channels.placeholders.customProviderSlug')}
+                  value={customSlug}
+                  onChange={(e) => setCustomSlug(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      addCustomSlug()
+                    }
+                  }}
+                />
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  onClick={addCustomSlug}
+                  disabled={!customSlug.trim()}
+                  aria-label={t('channels.actions.addCustomSlug')}
+                >
+                  <Plus className='h-4 w-4' />
+                </Button>
+              </div>
+
+              {selected.length > 0 && (
+                <div className='space-y-2'>
+                  <p className='text-muted-foreground text-xs'>
+                    {mode === 'order'
+                      ? t('channels.tips.providerOrderHint')
+                      : t('channels.tips.providerListHint')}
+                  </p>
+                  <div className='flex flex-wrap gap-2'>
+                    {selected.map((slug, index) => (
+                      <div
+                        key={slug}
+                        className='bg-muted/50 flex items-center gap-1 rounded-md border px-2 py-1'
+                      >
+                        {mode === 'order' && (
+                          <span className='text-muted-foreground w-4 text-right text-xs'>
+                            {index + 1}
+                          </span>
+                        )}
+                        <span className='font-mono text-xs'>{slug}</span>
+                        {!knownSlugs.has(slug) && (
+                          <Badge
+                            variant='secondary'
+                            className='px-1 text-[10px]'
+                          >
+                            {t('channels.status.customSlug')}
+                          </Badge>
+                        )}
+                        {mode === 'order' && (
+                          <>
+                            <Button
+                              type='button'
+                              variant='ghost'
+                              size='icon'
+                              className='h-5 w-5'
+                              onClick={() => moveSlug(index, -1)}
+                              disabled={index === 0}
+                              aria-label={t('channels.actions.moveUp')}
+                            >
+                              <ArrowUp className='h-3 w-3' />
+                            </Button>
+                            <Button
+                              type='button'
+                              variant='ghost'
+                              size='icon'
+                              className='h-5 w-5'
+                              onClick={() => moveSlug(index, 1)}
+                              disabled={index === selected.length - 1}
+                              aria-label={t('channels.actions.moveDown')}
+                            >
+                              <ArrowDown className='h-3 w-3' />
+                            </Button>
+                          </>
+                        )}
+                        <Button
+                          type='button'
+                          variant='ghost'
+                          size='icon'
+                          className='h-5 w-5'
+                          onClick={() => toggleProvider(slug)}
+                          aria-label={t('channels.actions.removeProvider')}
+                        >
+                          <X className='h-3 w-3' />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </DialogBody>
 
         <DialogFooter>
           <Button variant='outline' onClick={handleClose}>

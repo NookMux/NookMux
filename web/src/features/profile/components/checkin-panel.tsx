@@ -355,7 +355,7 @@ export function CheckinPanel({
           <div className='text-muted-foreground text-sm'>
             {t('profile.tips.pleaseCompleteTheSecurityCheckToContinue')}
           </div>
-          <div className='flex justify-center py-4'>
+          <div className='flex justify-center'>
             <Turnstile
               key={turnstileWidgetKey}
               siteKey={turnstileSiteKey}

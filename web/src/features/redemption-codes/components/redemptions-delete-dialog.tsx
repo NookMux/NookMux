@@ -75,7 +75,7 @@ export function RedemptionsDeleteDialog() {
           <AlertDialogAction
             onClick={handleDelete}
             disabled={isDeleting}
-            className='bg-destructive text-destructive-foreground hover:bg-destructive/90'
+            variant='destructive'
           >
             {isDeleting ? t('keys.tips.deleting') : t('common.actions.delete')}
           </AlertDialogAction>

@@ -419,7 +419,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
       <AlertDialog open={riskDialogOpen} onOpenChange={setRiskDialogOpen}>
         <AlertDialogContent className='sm:max-w-md'>
-          <AlertDialogHeader className='text-start'>
+          <AlertDialogHeader>
             <AlertDialogTitle>
               {t('channels.titles.riskQuery')}
             </AlertDialogTitle>
@@ -464,7 +464,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
       <AlertDialog open={contactDialogOpen} onOpenChange={setContactDialogOpen}>
         <AlertDialogContent className='sm:max-w-md'>
-          <AlertDialogHeader className='text-start'>
+          <AlertDialogHeader>
             <AlertDialogTitle>
               {t('channels.titles.contactQuery')}
             </AlertDialogTitle>

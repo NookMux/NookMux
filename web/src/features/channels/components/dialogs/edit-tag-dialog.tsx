@@ -24,6 +24,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -225,7 +226,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className='max-h-[90vh] max-w-2xl'>
+      <DialogContent className='sm:max-w-2xl'>
         <DialogHeader>
           <DialogTitle>
             {t('channels.fields.labelWithColon', {
@@ -238,7 +239,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
           </DialogDescription>
         </DialogHeader>
 
-        <ScrollArea className='max-h-[60vh] pr-4'>
+        <DialogBody>
           <div className='space-y-6'>
             {/* Tag Name */}
             <div className='space-y-2'>
@@ -438,7 +439,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
               </div>
             </div>
           </div>
-        </ScrollArea>
+        </DialogBody>
 
         <DialogFooter>
           <Button variant='outline' onClick={handleClose}>

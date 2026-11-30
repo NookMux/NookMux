@@ -715,7 +715,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
               )}
             </DialogDescription>
           </DialogHeader>
-          <div className='space-y-4 py-4'>
+          <div className='space-y-4'>
             <div className='space-y-2'>
               <Label>{t('systemSettings.fields.groupIdentifier')}</Label>
               <Input
@@ -752,7 +752,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
               )}
             </DialogDescription>
           </DialogHeader>
-          <div className='space-y-4 py-4'>
+          <div className='space-y-4'>
             <div className='space-y-2'>
               <Label>{t('systemSettings.fields.userGroupName')}</Label>
               <Input
@@ -1061,7 +1061,7 @@ function SimpleGroupDialog({
             {t('systemSettings.tips.configureTheRatioForThisGroup')}
           </DialogDescription>
         </DialogHeader>
-        <div className='space-y-4 py-4'>
+        <div className='space-y-4'>
           <div className='space-y-2'>
             <Label>{t('models.fields.groupName')}</Label>
             <Input
@@ -1157,7 +1157,7 @@ function GroupOverrideDialog({
               : t('systemSettings.tips.configureACustomRatioForWhenUsersUseA')}
           </DialogDescription>
         </DialogHeader>
-        <div className='space-y-4 py-4'>
+        <div className='space-y-4'>
           <div className='space-y-2'>
             <Label>{t('systemSettings.fields.targetGroup')}</Label>
             <Input

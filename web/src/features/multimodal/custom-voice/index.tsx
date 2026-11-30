@@ -401,7 +401,7 @@ export function CustomVoice() {
         open={confirmDialogOpen}
         onOpenChange={handleConfirmDialogOpenChange}
       >
-        <AlertDialogContent className='max-sm:w-[calc(100vw-1.5rem)] sm:max-w-md'>
+        <AlertDialogContent className='sm:max-w-md'>
           <AlertDialogHeader>
             <AlertDialogTitle>
               {t('multimodal.actions.confirmCustomization')}

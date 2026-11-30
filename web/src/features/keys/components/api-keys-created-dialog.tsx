@@ -46,8 +46,8 @@ export function ApiKeysCreatedDialog() {
     <Dialog open={open === 'created-keys'} onOpenChange={handleOpenChange}>
       <DialogContent className='sm:max-w-xl'>
         <DialogHeader>
-          <DialogTitle className='flex items-center gap-2'>
-            <KeyRound className='size-4' aria-hidden='true' />
+          <DialogTitle>
+            <KeyRound aria-hidden='true' />
             {t('keys.fields.newApiKey')}
           </DialogTitle>
         </DialogHeader>

@@ -28,6 +28,7 @@ import { VCHART_OPTION } from '@/lib/vchart'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -35,7 +36,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Progress } from '@/components/ui/progress'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   Tooltip,
   TooltipContent,
@@ -1590,7 +1590,7 @@ export function PlanQuotaDialog({ open, onOpenChange }: PlanQuotaDialogProps) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-h-[90vh] sm:max-w-5xl'>
+      <DialogContent className='sm:max-w-5xl'>
         <DialogHeader>
           <DialogTitle>{t('channels.fields.planUsage')}</DialogTitle>
           <DialogDescription>
@@ -1599,7 +1599,7 @@ export function PlanQuotaDialog({ open, onOpenChange }: PlanQuotaDialogProps) {
           </DialogDescription>
         </DialogHeader>
 
-        <ScrollArea className='max-h-[calc(90vh-11rem)] pr-3'>
+        <DialogBody>
           {loading ? (
             <div className='flex h-64 items-center justify-center'>
               <Loader2 className='text-muted-foreground h-6 w-6 animate-spin' />
@@ -1621,7 +1621,7 @@ export function PlanQuotaDialog({ open, onOpenChange }: PlanQuotaDialogProps) {
               {t('channels.fields.noData')}
             </div>
           )}
-        </ScrollArea>
+        </DialogBody>
 
         <DialogFooter>
           <Button

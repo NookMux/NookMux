@@ -23,13 +23,13 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { StatusBadge } from '@/components/status-badge'
 import { applyGlmResetCard, getGlmResetCards } from '../../api'
 import type { GlmResetCard, GlmResetCardType } from '../../types'
@@ -236,10 +236,10 @@ export function ResetCardsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-h-[90vh] sm:max-w-lg'>
+      <DialogContent className='sm:max-w-lg'>
         <DialogHeader>
-          <DialogTitle className='flex items-center gap-2'>
-            <RefreshCw className='size-4' />
+          <DialogTitle>
+            <RefreshCw />
             {t('channels.titles.resetCards')}
           </DialogTitle>
           <DialogDescription>
@@ -247,7 +247,7 @@ export function ResetCardsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <ScrollArea className='max-h-[calc(90vh-12rem)] pr-3'>
+        <DialogBody>
           {loading ? (
             <div className='flex h-48 items-center justify-center'>
               <Loader2 className='text-muted-foreground h-6 w-6 animate-spin' />
@@ -276,7 +276,7 @@ export function ResetCardsDialog({
               />
             </div>
           )}
-        </ScrollArea>
+        </DialogBody>
 
         <DialogFooter>
           <Button

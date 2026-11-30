@@ -45,6 +45,7 @@ import {
 } from '@/components/ui/collapsible'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -1753,8 +1754,8 @@ export function ParamOverrideEditorDialog(
 
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent className='flex max-h-[90vh] flex-col gap-0 p-0 sm:max-w-5xl'>
-        <DialogHeader className='border-b px-6 py-4'>
+      <DialogContent className='sm:max-w-5xl'>
+        <DialogHeader>
           <DialogTitle>{t('channels.fields.parameterOverride')}</DialogTitle>
           <DialogDescription>
             {t(
@@ -1764,90 +1765,88 @@ export function ParamOverrideEditorDialog(
         </DialogHeader>
 
         {/* Toolbar */}
-        <div className='bg-muted/30 border-b px-4 py-3'>
-          <div className='flex flex-wrap items-center gap-2'>
-            <span className='text-muted-foreground text-xs font-medium'>
-              {t('channels.fields.mode')}
-            </span>
-            <Button
-              type='button'
-              variant={editMode === 'visual' ? 'default' : 'outline'}
-              size='sm'
-              onClick={switchToVisualMode}
-            >
-              {t('channels.fields.visual')}
-            </Button>
-            <Button
-              type='button'
-              variant={editMode === 'json' ? 'default' : 'outline'}
-              size='sm'
-              onClick={switchToJsonMode}
-            >
-              {t('channels.fields.jsonText')}
-            </Button>
+        <div className='flex flex-wrap items-center gap-2'>
+          <span className='text-muted-foreground text-xs font-medium'>
+            {t('channels.fields.mode')}
+          </span>
+          <Button
+            type='button'
+            variant={editMode === 'visual' ? 'default' : 'outline'}
+            size='sm'
+            onClick={switchToVisualMode}
+          >
+            {t('channels.fields.visual')}
+          </Button>
+          <Button
+            type='button'
+            variant={editMode === 'json' ? 'default' : 'outline'}
+            size='sm'
+            onClick={switchToJsonMode}
+          >
+            {t('channels.fields.jsonText')}
+          </Button>
 
-            <div className='bg-border mx-1 h-5 w-px' />
+          <div className='bg-border mx-1 h-5 w-px' />
 
-            <span className='text-muted-foreground text-xs font-medium'>
-              {t('channels.fields.template')}
-            </span>
-            <Select
-              items={[
-                ...templatePresetOptions.map((o) => ({
-                  value: o.value,
-                  label: t(o.label),
-                })),
-              ]}
-              value={templatePresetKey}
-              onValueChange={(v) =>
-                setTemplatePresetKey(v || 'operations_default')
-              }
-            >
-              <SelectTrigger className='h-8 w-[220px]'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent alignItemWithTrigger={false}>
-                <SelectGroup>
-                  {templatePresetOptions.map((o) => (
-                    <SelectItem key={o.value} value={o.value}>
-                      {t(o.label)}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-            <Button
-              type='button'
-              variant='outline'
-              size='sm'
-              onClick={() => fillTemplate('fill')}
-            >
-              {t('common.actions.fillTemplate')}
-            </Button>
-            <Button
-              type='button'
-              variant='ghost'
-              size='sm'
-              onClick={() => fillTemplate('append')}
-            >
-              {t('channels.fields.appendTemplate')}
-            </Button>
-            <Button
-              type='button'
-              variant='ghost'
-              size='sm'
-              onClick={resetEditorState}
-            >
-              {t('common.actions.reset')}
-            </Button>
-          </div>
+          <span className='text-muted-foreground text-xs font-medium'>
+            {t('channels.fields.template')}
+          </span>
+          <Select
+            items={[
+              ...templatePresetOptions.map((o) => ({
+                value: o.value,
+                label: t(o.label),
+              })),
+            ]}
+            value={templatePresetKey}
+            onValueChange={(v) =>
+              setTemplatePresetKey(v || 'operations_default')
+            }
+          >
+            <SelectTrigger className='h-8 w-[220px]'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent alignItemWithTrigger={false}>
+              <SelectGroup>
+                {templatePresetOptions.map((o) => (
+                  <SelectItem key={o.value} value={o.value}>
+                    {t(o.label)}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={() => fillTemplate('fill')}
+          >
+            {t('common.actions.fillTemplate')}
+          </Button>
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            onClick={() => fillTemplate('append')}
+          >
+            {t('channels.fields.appendTemplate')}
+          </Button>
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            onClick={resetEditorState}
+          >
+            {t('common.actions.reset')}
+          </Button>
         </div>
 
         {/* Content */}
-        <div className='min-h-0 flex-1 overflow-hidden'>
+        <DialogBody>
           {editMode === 'visual' ? (
             visualMode === 'legacy' ? (
-              <div className='p-4'>
+              <div>
                 <p className='text-muted-foreground mb-2 text-sm'>
                   {t('channels.fields.legacyFormatJsonObject')}
                 </p>
@@ -2069,7 +2068,7 @@ export function ParamOverrideEditorDialog(
             )
           ) : (
             /* JSON mode */
-            <div className='p-4'>
+            <div>
               <div className='mb-2 flex items-center gap-2'>
                 <Button
                   type='button'
@@ -2100,10 +2099,10 @@ export function ParamOverrideEditorDialog(
               )}
             </div>
           )}
-        </div>
+        </DialogBody>
 
         {/* Footer */}
-        <DialogFooter className='border-t px-6 py-4'>
+        <DialogFooter>
           <Button
             type='button'
             variant='outline'

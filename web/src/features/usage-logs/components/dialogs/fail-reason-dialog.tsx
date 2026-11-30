@@ -22,13 +22,13 @@ import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
-import { ScrollArea } from '@/components/ui/scroll-area'
 
 interface FailReasonDialogProps {
   failReason: string
@@ -54,8 +54,8 @@ export function FailReasonDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <ScrollArea className='max-h-[500px] pr-4'>
-          <div className='space-y-4 py-4'>
+        <DialogBody>
+          <div className='space-y-4'>
             <div className='space-y-2'>
               <Label className='text-sm font-semibold'>
                 {t('usageLogs.errors.errorMessage')}
@@ -80,7 +80,7 @@ export function FailReasonDialog({
               </div>
             </div>
           </div>
-        </ScrollArea>
+        </DialogBody>
       </DialogContent>
     </Dialog>
   )

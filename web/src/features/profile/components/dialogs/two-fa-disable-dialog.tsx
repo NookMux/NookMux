@@ -103,8 +103,8 @@ export function TwoFADisableDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className='sm:max-w-md'>
         <DialogHeader>
-          <DialogTitle className='text-destructive flex items-center gap-2'>
-            <AlertTriangle className='h-5 w-5' />
+          <DialogTitle className='text-destructive'>
+            <AlertTriangle />
             {t('profile.actions.disableTwoFactorAuthentication')}
           </DialogTitle>
           <DialogDescription>

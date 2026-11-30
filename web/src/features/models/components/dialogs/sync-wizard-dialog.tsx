@@ -26,6 +26,7 @@ import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -137,18 +138,15 @@ export function SyncWizardDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className='flex max-h-[90vh] w-full flex-col gap-4 p-4 sm:max-w-2xl sm:p-6'
-        initialFocus={!isMobile}
-      >
-        <DialogHeader className='shrink-0 text-start'>
+      <DialogContent className='sm:max-w-2xl' initialFocus={!isMobile}>
+        <DialogHeader>
           <DialogTitle>{t('models.titles.syncUpstreamModels')}</DialogTitle>
           <DialogDescription>
             {t('models.tips.synchronizeModelsAndVendorsFromAnUpstreamSource')}
           </DialogDescription>
         </DialogHeader>
 
-        <div className='flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto'>
+        <DialogBody className='flex flex-col gap-6'>
           <div className='space-y-3'>
             <div>
               <Label className='text-base'>
@@ -246,9 +244,9 @@ export function SyncWizardDialog({
               {t('models.status.syncWillFetchMissingModelsAndVendorsFromThe')}
             </p>
           </div>
-        </div>
+        </DialogBody>
 
-        <DialogFooter className='shrink-0 gap-2 sm:justify-end'>
+        <DialogFooter>
           <Button
             variant='outline'
             onClick={() => onOpenChange(false)}

@@ -84,7 +84,7 @@ export function CopyChannelDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className='space-y-4 py-4'>
+        <div className='space-y-4'>
           <div className='space-y-2'>
             <Label htmlFor='suffix'>{t('channels.fields.nameSuffix')}</Label>
             <Input

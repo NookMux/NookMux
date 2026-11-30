@@ -24,6 +24,7 @@ import { getLobeIcon } from '@/lib/lobe-icon'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -94,25 +95,23 @@ export function VendorManagementDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className='max-h-[85vh] overflow-hidden p-0 sm:max-w-4xl'>
-          <DialogHeader className='border-b px-6 py-4'>
+        <DialogContent className='sm:max-w-4xl'>
+          <DialogHeader>
             <div className='flex items-start justify-between gap-4'>
-              <div>
-                <DialogTitle>{t('models.fields.manageVendors')}</DialogTitle>
-                <DialogDescription>
-                  {t(
-                    'models.actions.configureModelVendorsIconsDescriptionsAndDataPrivacyMetadata'
-                  )}
-                </DialogDescription>
-              </div>
+              <DialogTitle>{t('models.fields.manageVendors')}</DialogTitle>
               <Button size='sm' onClick={openCreate}>
                 <Plus className='h-4 w-4' />
                 {t('models.actions.addVendor')}
               </Button>
             </div>
+            <DialogDescription>
+              {t(
+                'models.actions.configureModelVendorsIconsDescriptionsAndDataPrivacyMetadata'
+              )}
+            </DialogDescription>
           </DialogHeader>
 
-          <div className='max-h-[65vh] overflow-auto px-6 py-4'>
+          <DialogBody>
             {isLoading ? (
               <div className='flex h-40 items-center justify-center'>
                 <Loader2 className='text-muted-foreground h-5 w-5 animate-spin' />
@@ -228,7 +227,7 @@ export function VendorManagementDialog({
                 </TableBody>
               </Table>
             )}
-          </div>
+          </DialogBody>
         </DialogContent>
       </Dialog>
 

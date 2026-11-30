@@ -45,6 +45,8 @@
 
 ### Fixed
 
+- **弹窗与确认框的间距统一（#255）**：对话框的间距、宽度与滚动改由原语统一约定（`web/src/components/ui/dialog.tsx`）——四周与各段之间 16px、标题与说明 8px，`AlertDialog` 与 `Dialog` 同宽同间距；新增 `DialogBody`，内容超高时只滚动正文，标题与页脚保持不动；各业务弹窗只按需覆盖宽度，去掉各自调整留白、高度上限与内部滚动的类名，页脚统一为带分隔线的通栏，危险确认按钮统一为 `destructive`。
+  - 设计规范同步：`DESIGN.md` 的组件表与「对话框」一节写入间距、宽度与滚动规则，`web/AGENTS.md` 指向该规则。
 - **Redis 模式下隔了一段时间再访问域名返回 HTTP 429**：Redis 模式的限流计数改为按 Redis 服务端时钟计算的原子滑动窗口，各实例的时区与时钟不参与窗口判定，被拒的请求不写入记录、也不延长计数的生存期，计数在一个窗口内没有放行后到期清除；判定规则与内存模式一致（窗口内放行的记录数达到上限且最旧一条仍在窗口内才拒绝），模型请求限流的成功计数同样由这段脚本判定与记录。计数键改用 `rateLimit:v2:*`，与旧格式的计数互不读写，滚动更新期间新旧实例各自计数一个窗口时长（`internal/infra/cache/limiter/sliding_window.go`、`internal/httpapi/middleware/rate_limit.go`、`internal/httpapi/middleware/model_rate_limit.go`）。
   - **未匹配路径不再占用页面额度**：`/v1`、`/api`、`/assets`、`/static` 下未匹配的路径（未注册的接口、发版后已删除的分块等）改由与页面同额度的独立限流器计数，旧标签页或其他客户端访问不存在的路径后，页面与已注册的接口照常可用（`internal/httpapi/middleware/rate_limit.go`、`internal/httpapi/router/web_router.go`）。
   - **转发头被忽略时给出提示**：请求带着转发客户端 IP 的请求头、直连来源却不在 `TRUSTED_PROXIES` 里时，日志按来源地址每 10 分钟记录一条提示，写明命中的请求头，并说明该地址下的所有访客共用同一份额度、应把反向代理或 CDN 加入 `TRUSTED_PROXIES`（`internal/httpapi/middleware/forwarded_header_hint.go`、`internal/infra/security/trusted_proxies.go`、`internal/app/server.go`）。

@@ -106,7 +106,7 @@ export function UserInfoDialog({
             <Loader2 className='text-muted-foreground size-6 animate-spin' />
           </div>
         ) : userInfo ? (
-          <div className='space-y-4 py-4'>
+          <div className='space-y-4'>
             {/* Basic Info */}
             <div className='grid grid-cols-2 gap-4'>
               <InfoItem

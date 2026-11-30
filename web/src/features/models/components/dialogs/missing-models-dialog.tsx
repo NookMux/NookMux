@@ -24,6 +24,7 @@ import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -114,136 +115,135 @@ export function MissingModelsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className='flex max-h-[85vh] max-w-2xl flex-col gap-3 p-4'
-        initialFocus={!isMobile}
-      >
-        <DialogHeader className='shrink-0 text-start'>
+      <DialogContent className='sm:max-w-2xl' initialFocus={!isMobile}>
+        <DialogHeader>
           <DialogTitle>{t('models.errors.missingModels')}</DialogTitle>
           <DialogDescription>
             {t('models.status.thatAreBeingUsedButNotConfiguredInThe')}
           </DialogDescription>
         </DialogHeader>
 
-        {isLoading ? (
-          <div className='flex items-center justify-center py-12'>
-            <Loader2 className='h-8 w-8 animate-spin' />
-          </div>
-        ) : missingModels.length === 0 ? (
-          <div className='text-muted-foreground py-12 text-center'>
-            <p>{t('models.tips.noMissingModelsFound')}</p>
-            <p className='text-sm'>
-              {t('models.tips.allModelsInUseAreProperlyConfigured')}
-            </p>
-          </div>
-        ) : (
-          <div className='flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto'>
-            <div className='flex shrink-0 items-center justify-between gap-3'>
-              <div className='text-muted-foreground text-sm whitespace-nowrap'>
-                {t('models.tips.showingStartEndOfTotal', {
-                  start: displayStart,
-                  end: displayEnd,
-                  total: totalItems,
-                })}
-              </div>
-              <div className='relative w-48'>
-                <Search className='text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
-                <Input
-                  value={searchTerm}
-                  onChange={(event) => {
-                    setSearchTerm(event.target.value)
-                    setCurrentPage(1)
-                  }}
-                  placeholder={t('common.actions.searchModels')}
-                  className='pl-9'
-                  aria-label={t('models.actions.searchMissingModels')}
-                />
-              </div>
+        <DialogBody>
+          {isLoading ? (
+            <div className='flex items-center justify-center py-12'>
+              <Loader2 className='h-8 w-8 animate-spin' />
             </div>
-
-            {filteredModels.length === 0 ? (
-              <Empty className='border'>
-                <EmptyHeader>
-                  <EmptyMedia variant='icon'>
-                    <Search className='h-5 w-5' />
-                  </EmptyMedia>
-                  <EmptyTitle>{t('models.fields.noMatchesFound')}</EmptyTitle>
-                  <EmptyDescription>
-                    {t(
-                      'models.tips.tryAdjustingYourSearchToLocateAMissingModel'
-                    )}
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            ) : (
-              <div className='shrink-0 rounded-lg border'>
-                <div className='divide-y'>
-                  {paginatedModels.map((modelName) => (
-                    <div
-                      key={modelName}
-                      className='flex items-center justify-between gap-3 p-3'
-                    >
-                      <div className='min-w-0 flex-1'>
-                        <StatusBadge
-                          label={modelName}
-                          variant='neutral'
-                          copyText={modelName}
-                        />
-                      </div>
-                      <Button
-                        size='sm'
-                        className='shrink-0 gap-1'
-                        onClick={() => handleConfigureModel(modelName)}
-                      >
-                        <Plus className='h-4 w-4' />
-                        {t('home.tips.configure')}
-                      </Button>
-                    </div>
-                  ))}
+          ) : missingModels.length === 0 ? (
+            <div className='text-muted-foreground py-12 text-center'>
+              <p>{t('models.tips.noMissingModelsFound')}</p>
+              <p className='text-sm'>
+                {t('models.tips.allModelsInUseAreProperlyConfigured')}
+              </p>
+            </div>
+          ) : (
+            <div className='flex flex-col gap-3'>
+              <div className='flex shrink-0 items-center justify-between gap-3'>
+                <div className='text-muted-foreground text-sm whitespace-nowrap'>
+                  {t('models.tips.showingStartEndOfTotal', {
+                    start: displayStart,
+                    end: displayEnd,
+                    total: totalItems,
+                  })}
                 </div>
-
-                <div className='bg-muted/40 flex items-center justify-between border-t px-3 py-2 text-sm'>
-                  <div className='text-muted-foreground text-sm'>
-                    {t('common.fields.pageCurrentOfTotal', {
-                      current: currentPage,
-                      total: totalPages,
-                    })}
-                  </div>
-                  {showPagination && (
-                    <div className='flex items-center gap-2'>
-                      <Button
-                        variant='outline'
-                        size='icon'
-                        className='h-8 w-8'
-                        onClick={() =>
-                          setCurrentPage((prev) => Math.max(1, prev - 1))
-                        }
-                        disabled={currentPage === 1}
-                        aria-label={t('models.fields.previousPage')}
-                      >
-                        <ChevronLeft className='h-4 w-4' />
-                      </Button>
-                      <Button
-                        variant='outline'
-                        size='icon'
-                        className='h-8 w-8'
-                        onClick={() =>
-                          setCurrentPage((prev) =>
-                            Math.min(totalPages, prev + 1)
-                          )
-                        }
-                        disabled={currentPage === totalPages}
-                        aria-label={t('models.fields.nextPage')}
-                      >
-                        <ChevronRight className='h-4 w-4' />
-                      </Button>
-                    </div>
-                  )}
+                <div className='relative w-48'>
+                  <Search className='text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
+                  <Input
+                    value={searchTerm}
+                    onChange={(event) => {
+                      setSearchTerm(event.target.value)
+                      setCurrentPage(1)
+                    }}
+                    placeholder={t('common.actions.searchModels')}
+                    className='pl-9'
+                    aria-label={t('models.actions.searchMissingModels')}
+                  />
                 </div>
               </div>
-            )}
-          </div>
-        )}
+
+              {filteredModels.length === 0 ? (
+                <Empty className='border'>
+                  <EmptyHeader>
+                    <EmptyMedia variant='icon'>
+                      <Search className='h-5 w-5' />
+                    </EmptyMedia>
+                    <EmptyTitle>{t('models.fields.noMatchesFound')}</EmptyTitle>
+                    <EmptyDescription>
+                      {t(
+                        'models.tips.tryAdjustingYourSearchToLocateAMissingModel'
+                      )}
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : (
+                <div className='shrink-0 rounded-lg border'>
+                  <div className='divide-y'>
+                    {paginatedModels.map((modelName) => (
+                      <div
+                        key={modelName}
+                        className='flex items-center justify-between gap-3 p-3'
+                      >
+                        <div className='min-w-0 flex-1'>
+                          <StatusBadge
+                            label={modelName}
+                            variant='neutral'
+                            copyText={modelName}
+                          />
+                        </div>
+                        <Button
+                          size='sm'
+                          className='shrink-0 gap-1'
+                          onClick={() => handleConfigureModel(modelName)}
+                        >
+                          <Plus className='h-4 w-4' />
+                          {t('home.tips.configure')}
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className='bg-muted/40 flex items-center justify-between border-t px-3 py-2 text-sm'>
+                    <div className='text-muted-foreground text-sm'>
+                      {t('common.fields.pageCurrentOfTotal', {
+                        current: currentPage,
+                        total: totalPages,
+                      })}
+                    </div>
+                    {showPagination && (
+                      <div className='flex items-center gap-2'>
+                        <Button
+                          variant='outline'
+                          size='icon'
+                          className='h-8 w-8'
+                          onClick={() =>
+                            setCurrentPage((prev) => Math.max(1, prev - 1))
+                          }
+                          disabled={currentPage === 1}
+                          aria-label={t('models.fields.previousPage')}
+                        >
+                          <ChevronLeft className='h-4 w-4' />
+                        </Button>
+                        <Button
+                          variant='outline'
+                          size='icon'
+                          className='h-8 w-8'
+                          onClick={() =>
+                            setCurrentPage((prev) =>
+                              Math.min(totalPages, prev + 1)
+                            )
+                          }
+                          disabled={currentPage === totalPages}
+                          aria-label={t('models.fields.nextPage')}
+                        >
+                          <ChevronRight className='h-4 w-4' />
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </DialogBody>
       </DialogContent>
     </Dialog>
   )

@@ -38,13 +38,13 @@ import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
 import type { UsageLog } from '../../data/schema'
@@ -917,15 +917,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
 
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent
-        className={cn(
-          'min-w-0 overflow-hidden',
-          'max-sm:max-h-[calc(100dvh-1.5rem)] max-sm:w-[calc(100vw-1.5rem)] max-sm:max-w-[calc(100vw-1.5rem)] max-sm:p-4',
-          dialogWidthClass
-        )}
-      >
-        <DialogHeader className='max-sm:gap-1'>
-          <DialogTitle className='flex items-center gap-2 text-base'>
+      <DialogContent className={cn('min-w-0', dialogWidthClass)}>
+        <DialogHeader>
+          <DialogTitle>
             {t('usageLogs.titles.logDetails')}
             <StatusBadge
               label={t(typeConfig.label)}
@@ -938,13 +932,13 @@ export function DetailsDialog(props: DetailsDialogProps) {
             {t('usageLogs.actions.viewTheCompleteDetailsForThisLogEntry')}
           </DialogDescription>
         </DialogHeader>
-        <ScrollArea className='max-h-[70vh] min-w-0 overflow-hidden pr-2 max-sm:max-h-[calc(100dvh-7rem)] sm:pr-4'>
+        <DialogBody className='min-w-0'>
           <DetailsDialogBody
             log={props.log}
             isAdmin={props.isAdmin}
             visibility={visibility}
           />
-        </ScrollArea>
+        </DialogBody>
       </DialogContent>
     </Dialog>
   )

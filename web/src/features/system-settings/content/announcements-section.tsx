@@ -447,7 +447,7 @@ export function AnnouncementsSection({ data }: AnnouncementsSectionProps) {
       </SettingsListPanel>
 
       <Dialog open={showDialog} onOpenChange={setShowDialog}>
-        <DialogContent className='max-w-2xl'>
+        <DialogContent className='sm:max-w-2xl'>
           <DialogHeader>
             <DialogTitle>
               {editingAnnouncement

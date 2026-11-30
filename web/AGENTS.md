@@ -77,6 +77,7 @@
   禁止硬编码色值。
 - Tailwind 为主，动态类名用项目 `cn()`/`tailwind-merge` 体系。
 - 组件优先复用 `src/components/ui/` 和现有 feature 组件。
+- 弹窗（`Dialog` / `AlertDialog`）的间距、宽度与滚动由 `src/components/ui/dialog.tsx` 统一约定：业务弹窗只覆盖宽度（`sm:max-w-*`），正文放 `DialogBody`，不逐弹窗写留白类；细则见 [DESIGN.md](../DESIGN.md) §7「对话框」。
 - UI 应支持深浅色、主题 preset、移动端和键盘操作。
 - 不要把页面章节做成嵌套卡片；管理后台优先信息密度、清晰扫描和稳定布局。
 

@@ -165,7 +165,7 @@ export function DataTableBulkActions<TData extends RowData>({
         onOpenChange={setShowDeleteInvalidConfirm}
         handleConfirm={handleDeleteInvalid}
         isLoading={isDeleting}
-        className='max-w-md'
+        className='sm:max-w-md'
         title={t('redemptionCodes.actions.deleteInvalidRedemptionCodesfa2061')}
         desc={
           <>
