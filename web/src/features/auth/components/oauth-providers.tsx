@@ -18,12 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import {
-  IconDiscord,
-  IconGithub,
-  IconLinuxDo,
-  IconWeChat,
-} from '@/assets/brand-icons'
+import { IconGithub, IconLinuxDo } from '@/assets/brand-icons'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { useOAuthLogin } from '../hooks/use-oauth-login'
@@ -33,8 +28,6 @@ type OAuthProvidersProps = {
   status: SystemStatus | null
   disabled?: boolean
   className?: string
-  onWeChatLogin?: () => void
-  isWeChatLoading?: boolean
 }
 
 type ProviderButton = {
@@ -49,8 +42,6 @@ export function OAuthProviders({
   status,
   disabled = false,
   className,
-  onWeChatLogin,
-  isWeChatLoading = false,
 }: OAuthProvidersProps) {
   const { t } = useTranslation()
   const {
@@ -58,24 +49,10 @@ export function OAuthProviders({
     githubButtonText,
     githubButtonDisabled,
     handleGitHubLogin,
-    handleDiscordLogin,
-    handleOIDCLogin,
     handleLinuxDOLogin,
-    handleTelegramLogin,
-    handleCustomOAuthLogin,
   } = useOAuthLogin(status)
 
   const providerButtons: ProviderButton[] = []
-
-  if (status?.wechat_login && onWeChatLogin) {
-    providerButtons.push({
-      key: 'wechat',
-      label: t('auth.actions.continueWithWeChat'),
-      onClick: onWeChatLogin,
-      icon: <IconWeChat className='h-4 w-4' />,
-      disabled: isWeChatLoading,
-    })
-  }
 
   if (status?.github_oauth) {
     providerButtons.push({
@@ -87,23 +64,6 @@ export function OAuthProviders({
     })
   }
 
-  if (status?.discord_oauth) {
-    providerButtons.push({
-      key: 'discord',
-      label: t('auth.actions.continueWithDiscord'),
-      onClick: handleDiscordLogin,
-      icon: <IconDiscord className='h-4 w-4' />,
-    })
-  }
-
-  if (status?.oidc_enabled) {
-    providerButtons.push({
-      key: 'oidc',
-      label: t('auth.actions.continueWithOidc'),
-      onClick: handleOIDCLogin,
-    })
-  }
-
   if (status?.linuxdo_oauth) {
     providerButtons.push({
       key: 'linuxdo',
@@ -111,26 +71,6 @@ export function OAuthProviders({
       onClick: handleLinuxDOLogin,
       icon: <IconLinuxDo className='h-4 w-4' />,
     })
-  }
-
-  if (status?.telegram_oauth) {
-    providerButtons.push({
-      key: 'telegram',
-      label: t('auth.actions.continueWithTelegram'),
-      onClick: handleTelegramLogin,
-    })
-  }
-
-  // Custom OAuth providers
-  const customProviders = status?.custom_oauth_providers
-  if (customProviders && customProviders.length > 0) {
-    for (const provider of customProviders) {
-      providerButtons.push({
-        key: `custom-${provider.slug}`,
-        label: t('auth.actions.continueWithName', { name: provider.name }),
-        onClick: () => handleCustomOAuthLogin(provider),
-      })
-    }
   }
 
   if (providerButtons.length === 0) return null

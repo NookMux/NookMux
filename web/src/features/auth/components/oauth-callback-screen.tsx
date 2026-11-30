@@ -17,9 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMemo } from 'react'
-import { Loader2, Send, Shield, UserRound, type LucideIcon } from 'lucide-react'
+import { Loader2, UserRound, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { SiGithub, SiLinux, SiWechat } from 'react-icons/si'
+import { SiGithub, SiLinux } from 'react-icons/si'
 import { AuthLayout } from '../auth-layout'
 
 type OAuthCallbackScreenProps = {
@@ -39,19 +39,10 @@ const providerDictionary: Record<string, ProviderMeta> = {
       <SiGithub className={props.className} focusable='false' />
     ),
   },
-  oidc: { label: 'profile.fields.oidc', Icon: Shield },
   linuxdo: {
     label: 'profile.fields.linuxDo',
     Icon: (props: { className?: string }) => (
       <SiLinux className={props.className} focusable='false' />
-    ),
-  },
-  telegram: { label: 'profile.fields.telegram', Icon: Send },
-  discord: { label: 'profile.fields.discord', Icon: Shield },
-  wechat: {
-    label: 'profile.fields.chat',
-    Icon: (props: { className?: string }) => (
-      <SiWechat className={props.className} focusable='false' />
     ),
   },
 }

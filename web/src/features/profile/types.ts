@@ -69,16 +69,8 @@ export interface UserProfile {
   created_time: number
   /** User settings (JSON string) */
   setting?: string
-  /** WeChat ID (OAuth) */
-  wechat_id?: string
   /** GitHub ID (OAuth) */
   github_id?: string
-  /** Discord ID (OAuth) */
-  discord_id?: string
-  /** OIDC ID (OAuth) */
-  oidc_id?: string
-  /** Telegram ID (OAuth) */
-  telegram_id?: string
   /** LinuxDO ID (OAuth) */
   linux_do_id?: string
 }
@@ -110,8 +102,6 @@ export interface UserSettings {
   gotify_token?: string
   /** Gotify message priority (0-10) */
   gotify_priority?: number
-  /** Preferred interface/API response language */
-  language?: string
 }
 
 /**
@@ -143,19 +133,6 @@ export interface UpdateUserSettingsRequest {
  */
 export interface DeleteAccountRequest {
   password?: string
-}
-
-/**
- * Account binding item
- */
-export interface BindingItem {
-  id: string
-  label: string
-  icon: React.ElementType
-  value?: string
-  isBound: boolean
-  isEnabled: boolean
-  onBind: () => void
 }
 
 /**

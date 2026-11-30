@@ -16,9 +16,4 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-export {
-  buildGitHubOAuthUrl,
-  buildDiscordOAuthUrl,
-  buildOIDCOAuthUrl,
-  buildLinuxDOOAuthUrl,
-} from '@/lib/oauth'
+export { buildGitHubOAuthUrl, buildLinuxDOOAuthUrl } from '@/lib/oauth'

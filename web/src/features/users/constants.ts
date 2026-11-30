@@ -123,11 +123,7 @@ export const DEFAULT_GROUP = 'default' as const
 
 export const BINDING_FIELDS = [
   { key: 'github_id', label: 'users.fields.gitHubId' },
-  { key: 'discord_id', label: 'users.fields.discordId' },
-  { key: 'oidc_id', label: 'users.fields.oidcId' },
-  { key: 'wechat_id', label: 'users.fields.wechatId' },
   { key: 'email', label: 'auth.fields.email' },
-  { key: 'telegram_id', label: 'users.fields.telegramId' },
 ] as const
 
 // ============================================================================

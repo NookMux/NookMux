@@ -80,22 +80,9 @@ export interface SystemStatus {
     logo?: string
     github_oauth?: boolean
     github_client_id?: string
-    discord_oauth?: boolean
-    discord_client_id?: string
-    oidc_enabled?: boolean
-    oidc_authorization_endpoint?: string
-    oidc_client_id?: string
     linuxdo_oauth?: boolean
     linuxdo_client_id?: string
-    telegram_oauth?: boolean
     passkey_login?: boolean
-    wechat_login?: boolean
-    wechat_qrcode?: string
-    wechat_qr_code?: string
-    wechat_qrcode_image_url?: string
-    wechat_qr_code_image_url?: string
-    wechat_account_qrcode_image_url?: string
-    WeChatAccountQRCodeImageURL?: string
     turnstile_check?: boolean
     turnstile_site_key?: string
     email_verification?: boolean
@@ -115,7 +102,6 @@ export interface SystemStatus {
     password_login_enabled?: boolean
     password_login_encryption_enabled?: boolean
     password_register_enabled?: boolean
-    custom_oauth_providers?: CustomOAuthProviderInfo[]
     dashboard_refresh_interval?: number
     dashboard_default_time_range_days?: number
     [key: string]: unknown
@@ -126,22 +112,9 @@ export interface SystemStatus {
   logo?: string
   github_oauth?: boolean
   github_client_id?: string
-  discord_oauth?: boolean
-  discord_client_id?: string
-  oidc_enabled?: boolean
-  oidc_authorization_endpoint?: string
-  oidc_client_id?: string
   linuxdo_oauth?: boolean
   linuxdo_client_id?: string
-  telegram_oauth?: boolean
   passkey_login?: boolean
-  wechat_login?: boolean
-  wechat_qrcode?: string
-  wechat_qr_code?: string
-  wechat_qrcode_image_url?: string
-  wechat_qr_code_image_url?: string
-  wechat_account_qrcode_image_url?: string
-  WeChatAccountQRCodeImageURL?: string
   turnstile_check?: boolean
   turnstile_site_key?: string
   email_verification?: boolean
@@ -161,22 +134,7 @@ export interface SystemStatus {
   password_login_enabled?: boolean
   password_login_encryption_enabled?: boolean
   password_register_enabled?: boolean
-  custom_oauth_providers?: CustomOAuthProviderInfo[]
   [key: string]: unknown
-}
-
-// ============================================================================
-// OAuth
-// ============================================================================
-
-export interface CustomOAuthProviderInfo {
-  id: number
-  name: string
-  slug: string
-  icon: string
-  client_id: string
-  authorization_endpoint: string
-  scopes: string
 }
 
 // ============================================================================

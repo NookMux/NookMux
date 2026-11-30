@@ -60,16 +60,6 @@ export async function updateUserSettings(
 }
 
 /**
- * Update interface language preference
- */
-export async function updateUserLanguage(
-  language: string
-): Promise<ApiResponse> {
-  const res = await api.put('/api/user/self', { language })
-  return res.data
-}
-
-/**
  * Delete user account
  */
 export async function deleteUserAccount(
@@ -117,36 +107,6 @@ export async function bindEmail(
     email,
     code,
   })
-  return res.data
-}
-
-// ============================================================================
-// Custom OAuth Binding APIs
-// ============================================================================
-
-export interface CustomOAuthBinding {
-  provider_id: string
-  provider_name: string
-  external_id?: string
-}
-
-/**
- * Get current user's custom OAuth bindings
- */
-export async function getSelfOAuthBindings(): Promise<
-  ApiResponse<CustomOAuthBinding[]>
-> {
-  const res = await api.get('/api/user/oauth/bindings')
-  return res.data
-}
-
-/**
- * Unbind a custom OAuth provider for current user
- */
-export async function unbindCustomOAuth(
-  providerId: string
-): Promise<ApiResponse> {
-  const res = await api.delete(`/api/user/oauth/bindings/${providerId}`)
   return res.data
 }
 

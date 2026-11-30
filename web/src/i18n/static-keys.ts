@@ -433,9 +433,6 @@ export const STATIC_I18N_KEYS = [
 
   // User binding dialog
   'profile.fields.builtIn',
-  'profile.actions.confirmUnbind',
-  'profile.actions.unbind',
-  'profile.actions.unbindFailed',
 
   'channels.fields.remaining',
 

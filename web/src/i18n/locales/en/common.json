@@ -39,7 +39,6 @@
   "common.actions.addTags": "Add tags...",
   "common.tips.addedCountModelsFromName": "Added {{count}} models from \"{{name}}\"",
   "common.tips.adjustTheAppearanceAndLayoutToSuitYourPreferences": "Adjust the appearance and layout to suit your preferences.",
-  "common.tips.clickingTheButtonYouLlBeAskedToAuthorize": "After clicking the button, you'll be asked to authorize the bot",
   "common.fields.aiModelTestingEnvironment": "AI model testing environment",
   "common.titles.aiModelsSupported": "AI models supported",
   "common.fields.alipay": "Alipay",
