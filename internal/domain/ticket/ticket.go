@@ -1,9 +1,9 @@
 package ticket
 
 import (
+	"errors"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/i18n"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/ticket"
 	"strings"
 	"unicode/utf8"
@@ -13,6 +13,9 @@ const (
 	maxTicketTitleRunes   = 255
 	maxTicketContentRunes = 10000
 )
+
+// errTicketStatusUnchanged 表示工单的状态已经是要改成的状态，没有要写入的改动。
+var errTicketStatusUnchanged = errors.New("ticket status already is the target status")
 
 type TicketSummary struct {
 	Id        int    `json:"id"`
@@ -113,17 +116,7 @@ func CreateTicket(lang string, input CreateTicketInput) (*TicketDetail, error) {
 		CreatedAt:    ticket.CreatedAt,
 	}
 
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if err := ticketstore.CreateTicketTx(tx, ticket); err != nil {
-			return err
-		}
-		entry.TicketId = ticket.Id
-		if err := ticketstore.CreateTicketEntryTx(tx, entry); err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
+	if err := ticketstore.CreateTicket(ticket, entry); err != nil {
 		return nil, i18n.NewError(i18n.MsgTicketCreateFailed)
 	}
 
@@ -151,33 +144,28 @@ func ReplyTicket(lang string, input ReplyTicketInput) error {
 		return err
 	}
 
-	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		ticket, err := ticketstore.GetTicketByIDForUpdate(tx, input.TicketId)
-		if err != nil {
-			return err
-		}
-		if err := ensureTicketAccess(lang, ticket, input.UserId, input.Role); err != nil {
-			return err
-		}
-
-		now := common.GetTimestamp()
-		entry := &ticketstore.TicketEntry{
-			TicketId:     ticket.Id,
-			EntryType:    ticketstore.TicketEntryTypeMessage,
-			SenderUserId: input.UserId,
-			SenderName:   input.Username,
-			SenderRole:   input.Role,
-			Content:      content,
-			CreatedAt:    now,
-		}
-		if err := ticketstore.CreateTicketEntryTx(tx, entry); err != nil {
-			return i18n.NewError(i18n.MsgTicketReplyFailed)
-		}
-		if err := ticketstore.UpdateTicketFieldsTx(tx, ticket.Id, map[string]any{"updated_at": now}); err != nil {
-			return i18n.NewError(i18n.MsgTicketReplyFailed)
-		}
-		return nil
+	entry := &ticketstore.TicketEntry{
+		EntryType:    ticketstore.TicketEntryTypeMessage,
+		SenderUserId: input.UserId,
+		SenderName:   input.Username,
+		SenderRole:   input.Role,
+		Content:      content,
+	}
+	// ticketRead 记录工单是否已在事务里读出：读出之后出现的数据库错误只能来自写入。
+	var ticketRead bool
+	err = ticketstore.ReplyTicket(input.TicketId, entry, func(ticket *ticketstore.Ticket) error {
+		ticketRead = true
+		return ensureTicketAccess(lang, ticket, input.UserId, input.Role)
 	})
+	if err == nil || !ticketRead {
+		// 工单没有读出（不存在或读取失败）时，错误原样返回。
+		return err
+	}
+	var localizedErr *i18n.Error
+	if errors.As(err, &localizedErr) {
+		return err
+	}
+	return i18n.NewError(i18n.MsgTicketReplyFailed)
 }
 
 func CloseTicket(lang string, ticketId int, userId int, role int, username string) error {
@@ -196,50 +184,37 @@ func UpdateTicketStatus(lang string, ticketId int, userId int, role int, usernam
 }
 
 func changeTicketStatus(lang string, ticketId int, userId int, role int, username string, targetStatus int) error {
-	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		ticket, err := ticketstore.GetTicketByIDForUpdate(tx, ticketId)
-		if err != nil {
-			return err
-		}
+	entry := &ticketstore.TicketEntry{
+		SenderUserId: userId,
+		SenderName:   username,
+		SenderRole:   role,
+	}
+	// ticketRead 记录工单是否已在事务里读出：读出之后出现的数据库错误只能来自写入。
+	var ticketRead bool
+	err := ticketstore.ChangeTicketStatus(ticketId, targetStatus, entry, func(ticket *ticketstore.Ticket) error {
+		ticketRead = true
 		if err := ensureTicketAccess(lang, ticket, userId, role); err != nil {
 			return err
 		}
 		if ticket.Status == targetStatus {
-			return nil
-		}
-
-		now := common.GetTimestamp()
-		values := map[string]any{
-			"status":     targetStatus,
-			"updated_at": now,
-			"closed_at":  int64(0),
-		}
-		if targetStatus == ticketstore.TicketStatusCompleted {
-			values["closed_at"] = now
-		}
-		updated, err := ticketstore.UpdateTicketStatusTx(tx, ticket.Id, ticket.Status, values)
-		if err != nil {
-			return i18n.NewError(i18n.MsgTicketStatusUpdateFailed)
-		}
-		if !updated {
-			return i18n.NewError(i18n.MsgTicketStatusConflict)
-		}
-
-		entry := &ticketstore.TicketEntry{
-			TicketId:     ticket.Id,
-			EntryType:    ticketstore.TicketEntryTypeStatusChange,
-			SenderUserId: userId,
-			SenderName:   username,
-			SenderRole:   role,
-			FromStatus:   ticket.Status,
-			ToStatus:     targetStatus,
-			CreatedAt:    now,
-		}
-		if err := ticketstore.CreateTicketEntryTx(tx, entry); err != nil {
-			return i18n.NewError(i18n.MsgTicketStatusUpdateFailed)
+			return errTicketStatusUnchanged
 		}
 		return nil
 	})
+	switch {
+	case err == nil, !ticketRead:
+		// 工单没有读出（不存在或读取失败）时，错误原样返回。
+		return err
+	case errors.Is(err, errTicketStatusUnchanged):
+		return nil
+	case errors.Is(err, ticketstore.ErrTicketStatusConflict):
+		return i18n.NewError(i18n.MsgTicketStatusConflict)
+	}
+	var localizedErr *i18n.Error
+	if errors.As(err, &localizedErr) {
+		return err
+	}
+	return i18n.NewError(i18n.MsgTicketStatusUpdateFailed)
 }
 
 func buildTicketListFilter(userId int, page int, pageSize int, status string, keyword string) (ticketstore.TicketListFilter, error) {

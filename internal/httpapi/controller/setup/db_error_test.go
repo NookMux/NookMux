@@ -28,7 +28,8 @@ func countSetupRows(t *testing.T, model any) int64 {
 
 // assertSetupStopsOnRootCheckFailure 探测超级管理员是否存在的查询出错时，安装页与安装接口返回
 // 数据库错误，不创建超级管理员、不写初始化记录、系统仍是未初始化；查询正常时照常初始化。
-func assertSetupStopsOnRootCheckFailure(t *testing.T) {
+// 系统未初始化时安装页给出的数据库类型是 wantDatabaseType，即主库所在数据库的种类。
+func assertSetupStopsOnRootCheckFailure(t *testing.T, wantDatabaseType string) {
 	t.Helper()
 
 	previous := shared.Setup
@@ -63,14 +64,18 @@ func assertSetupStopsOnRootCheckFailure(t *testing.T) {
 	}
 
 	var pageData struct {
-		Status   bool `json:"status"`
-		RootInit bool `json:"root_init"`
+		Status       bool   `json:"status"`
+		RootInit     bool   `json:"root_init"`
+		DatabaseType string `json:"database_type"`
 	}
 	shown := testsupport.Call(t, setupcontroller.GetSetup, page)
 	testsupport.AssertAPISuccess(t, shown)
 	testsupport.DecodeData(t, shown, &pageData)
 	if pageData.Status || pageData.RootInit {
 		t.Errorf("尚未初始化时安装页 = %+v, want 未初始化且没有超级管理员", pageData)
+	}
+	if pageData.DatabaseType != wantDatabaseType {
+		t.Errorf("安装页的数据库类型 = %q, want %q", pageData.DatabaseType, wantDatabaseType)
 	}
 
 	testsupport.AssertAPISuccess(t, testsupport.Call(t, setupcontroller.PostSetup, install))
@@ -91,5 +96,5 @@ func assertSetupStopsOnRootCheckFailure(t *testing.T) {
 
 func TestSetupStopsOnRootCheckFailure(t *testing.T) {
 	testsupport.OpenTestDB(t, &userstore.User{}, &optionstore.Setup{}, &auditstore.AuditLog{})
-	assertSetupStopsOnRootCheckFailure(t)
+	assertSetupStopsOnRootCheckFailure(t, "sqlite")
 }

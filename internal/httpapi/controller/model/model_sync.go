@@ -310,8 +310,7 @@ func ensureVendorID(vendorName string, vendorByName map[string]upstreamVendor, v
 	if id, ok := vendorIDCache[vendorName]; ok {
 		return id, nil
 	}
-	var existing vendormetastore.Vendor
-	err := dbstore.DB.Where("name = ?", vendorName).First(&existing).Error
+	existing, err := vendormetastore.GetVendorByName(vendorName)
 	switch {
 	case err == nil:
 		vendorIDCache[vendorName] = existing.Id
@@ -430,8 +429,7 @@ func SyncUpstreamModels(c *gin.Context) {
 		}
 
 		// 若本地已存在且设置为不同步，则跳过（极端情况：缺失列表与本地状态不同步时）
-		var existing vendormetastore.Model
-		err := dbstore.DB.Where("model_name = ?", name).First(&existing).Error
+		existing, err := vendormetastore.GetModelByName(name)
 		switch {
 		case err == nil && existing.SyncOfficial == 0:
 			skipped = append(skipped, name)
@@ -474,8 +472,7 @@ func SyncUpstreamModels(c *gin.Context) {
 			if !ok {
 				continue
 			}
-			var local vendormetastore.Model
-			err := dbstore.DB.Where("model_name = ?", ow.ModelName).First(&local).Error
+			local, err := vendormetastore.GetModelByName(ow.ModelName)
 			switch {
 			case errors.Is(err, dbstore.ErrNotFound):
 				// 上游有、本地没有的模型不在覆盖范围内。
@@ -497,40 +494,33 @@ func SyncUpstreamModels(c *gin.Context) {
 				continue
 			}
 
-			// 应用字段覆盖（事务）
-			err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-				needUpdate := false
-				if containsField(ow.Fields, "icon") {
-					local.Icon = up.Icon
-					needUpdate = true
+			// 应用字段覆盖
+			needUpdate := false
+			if containsField(ow.Fields, "icon") {
+				local.Icon = up.Icon
+				needUpdate = true
+			}
+			if containsField(ow.Fields, "tags") {
+				local.Tags = up.Tags
+				needUpdate = true
+			}
+			if containsField(ow.Fields, "vendor") {
+				local.VendorID = newVendorID
+				needUpdate = true
+			}
+			if containsField(ow.Fields, "name_rule") {
+				local.NameRule = up.NameRule
+				needUpdate = true
+			}
+			if containsField(ow.Fields, "status") {
+				local.Status = chooseStatus(up.Status, local.Status)
+				needUpdate = true
+			}
+			if needUpdate {
+				if err := local.Save(); err != nil {
+					failModel(ow.ModelName, err)
+					continue
 				}
-				if containsField(ow.Fields, "tags") {
-					local.Tags = up.Tags
-					needUpdate = true
-				}
-				if containsField(ow.Fields, "vendor") {
-					local.VendorID = newVendorID
-					needUpdate = true
-				}
-				if containsField(ow.Fields, "name_rule") {
-					local.NameRule = up.NameRule
-					needUpdate = true
-				}
-				if containsField(ow.Fields, "status") {
-					local.Status = chooseStatus(up.Status, local.Status)
-					needUpdate = true
-				}
-				if !needUpdate {
-					return nil
-				}
-				if err := tx.Save(&local).Error; err != nil {
-					return err
-				}
-				return nil
-			})
-			if err != nil {
-				failModel(ow.ModelName, err)
-				continue
 			}
 			updatedModels++
 			updatedList = append(updatedList, ow.ModelName)
@@ -615,13 +605,11 @@ func SyncUpstreamPreview(c *gin.Context) {
 	}
 
 	// 2) 本地已有模型
-	var locals []vendormetastore.Model
-	if len(upstreamNames) > 0 {
-		if err := dbstore.DB.Where("model_name IN ? AND sync_official <> 0", upstreamNames).Find(&locals).Error; err != nil {
-			common.SysError("failed to get local models for upstream preview: " + err.Error())
-			previewFailure(c, locale, modelsURL, vendorsURL)
-			return
-		}
+	locals, err := vendormetastore.GetSyncableModelsByNames(upstreamNames)
+	if err != nil {
+		common.SysError("failed to get local models for upstream preview: " + err.Error())
+		previewFailure(c, locale, modelsURL, vendorsURL)
+		return
 	}
 
 	// 本地 vendor 名称映射
@@ -637,8 +625,8 @@ func SyncUpstreamPreview(c *gin.Context) {
 	}
 	idToVendorName := make(map[int]string)
 	if len(vendorIDs) > 0 {
-		var dbVendors []vendormetastore.Vendor
-		if err := dbstore.DB.Where("id IN ?", vendorIDs).Find(&dbVendors).Error; err != nil {
+		dbVendors, err := vendormetastore.GetVendorsByIDs(vendorIDs)
+		if err != nil {
 			common.SysError("failed to get vendor names for upstream preview: " + err.Error())
 			previewFailure(c, locale, modelsURL, vendorsURL)
 			return

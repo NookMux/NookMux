@@ -6,7 +6,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/audit"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/prefill_group"
 	"github.com/gin-gonic/gin"
 	"strconv"
@@ -66,8 +65,8 @@ func UpdatePrefillGroup(c *gin.Context) {
 		return
 	}
 	// 查询更新前的原始数据用于审计差异对比
-	var origin prefillgroupstore.PrefillGroup
-	if err := dbstore.DB.First(&origin, "id = ?", g.Id).Error; err != nil {
+	origin, err := prefillgroupstore.GetPrefillGroupByID(g.Id)
+	if err != nil {
 		common.SysError("failed to get prefill group by id: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -87,7 +86,7 @@ func UpdatePrefillGroup(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	audit.RecordAudit(c, auditstore.AuditModulePrefillGroup, auditstore.AuditActionUpdate, "修改预填充分组: "+g.Name, origin, g)
+	audit.RecordAudit(c, auditstore.AuditModulePrefillGroup, auditstore.AuditActionUpdate, "修改预填充分组: "+g.Name, *origin, g)
 	httpapi.ApiSuccess(c, &g)
 }
 

@@ -9,7 +9,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/audit"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/pricing"
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/NookMux/NookMux/pkg/jsonx"
@@ -35,8 +34,8 @@ func GetAllModelsMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	var total int64
-	if err := dbstore.DB.Model(&vendormetastore.Model{}).Count(&total).Error; err != nil {
+	total, err := vendormetastore.CountAllModels()
+	if err != nil {
 		common.SysError("failed to count models: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -93,18 +92,18 @@ func GetModelMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	var m vendormetastore.Model
-	if err := dbstore.DB.First(&m, id).Error; err != nil {
+	m, err := vendormetastore.GetModelByID(id)
+	if err != nil {
 		common.SysError("failed to get model by id: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	if err := enrichModels([]*vendormetastore.Model{&m}); err != nil {
+	if err := enrichModels([]*vendormetastore.Model{m}); err != nil {
 		common.SysError("failed to enrich model: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	httpapi.ApiSuccess(c, &m)
+	httpapi.ApiSuccess(c, m)
 }
 
 // CreateModelMeta 新建模型
@@ -153,8 +152,8 @@ func UpdateModelMeta(c *gin.Context) {
 	}
 
 	// 查询更新前的原始数据用于审计差异对比
-	var origin vendormetastore.Model
-	if err := dbstore.DB.First(&origin, "id = ?", m.Id).Error; err != nil {
+	origin, err := vendormetastore.GetModelByID(m.Id)
+	if err != nil {
 		common.SysError("failed to get model origin: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -162,15 +161,15 @@ func UpdateModelMeta(c *gin.Context) {
 
 	if statusOnly {
 		// 只更新状态，防止误清空其他字段
-		if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("id = ?", m.Id).Update("status", m.Status).Error; err != nil {
+		if err := vendormetastore.UpdateModelStatus(m.Id, m.Status); err != nil {
 			common.SysError("failed to update model status: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 			return
 		}
 		// after 使用 origin 副本+新 status，避免请求体零值字段产生噪声 diff
-		afterModel := origin
+		afterModel := *origin
 		afterModel.Status = m.Status
-		audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionUpdate, "修改模型: "+origin.ModelName, origin, afterModel)
+		audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionUpdate, "修改模型: "+origin.ModelName, *origin, afterModel)
 	} else {
 		// 名称冲突检查
 		if dup, err := vendormetastore.IsModelNameDuplicated(m.Id, m.ModelName); err != nil {
@@ -187,7 +186,7 @@ func UpdateModelMeta(c *gin.Context) {
 			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 			return
 		}
-		audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionUpdate, "修改模型: "+m.ModelName, origin, m)
+		audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionUpdate, "修改模型: "+m.ModelName, *origin, m)
 	}
 	refreshPricingCache("update", m.Id)
 	httpapi.ApiSuccess(c, &m)
@@ -201,7 +200,7 @@ func DeleteModelMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	if err := dbstore.DB.Delete(&vendormetastore.Model{}, id).Error; err != nil {
+	if err := (&vendormetastore.Model{Id: id}).Delete(); err != nil {
 		common.SysError("failed to delete model: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return

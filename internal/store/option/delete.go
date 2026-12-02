@@ -1,13 +1,21 @@
 package optionstore
 
-import "github.com/NookMux/NookMux/internal/store/db"
+import (
+	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/samber/lo"
+)
 
 // DeleteOptions 删除 keys 列出的配置项，返回删除的行数；keys 为空时不触库。
-// key 是保留字列，条件以 map 给出，列名由 GORM 按主库方言引用。
+// key 是保留字列，条件以 map 给出，列名由 GORM 按主库方言引用。IN 列表按
+// dbstore.MaxInListItems 分块删除，出错时返回此前已删除的行数与错误。
 func DeleteOptions(keys []string) (int64, error) {
-	if len(keys) == 0 {
-		return 0, nil
+	var deleted int64
+	for _, chunk := range lo.Chunk(keys, dbstore.MaxInListItems) {
+		result := dbstore.DB.Where(map[string]any{"key": chunk}).Delete(&Option{})
+		if result.Error != nil {
+			return deleted, result.Error
+		}
+		deleted += result.RowsAffected
 	}
-	result := dbstore.DB.Where(map[string]any{"key": keys}).Delete(&Option{})
-	return result.RowsAffected, result.Error
+	return deleted, nil
 }

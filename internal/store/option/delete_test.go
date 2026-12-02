@@ -3,11 +3,15 @@ package optionstore
 import (
 	"errors"
 	"fmt"
+	"strconv"
+	"sync/atomic"
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -105,5 +109,45 @@ func TestDeleteOptionsWithoutKeysSkipsDatabase(t *testing.T) {
 	deleted, err := DeleteOptions(nil)
 	if err != nil || deleted != 0 {
 		t.Fatalf("没有要删除的键时 DeleteOptions = (%d, %v), want (0, nil)", deleted, err)
+	}
+}
+
+// TestDeleteOptionsChunksKeys 要删的键超过 dbstore.MaxInListItems 时分成多条语句删除，
+// 各块删除的行数累加为返回值。
+func TestDeleteOptionsChunksKeys(t *testing.T) {
+	handle := setupDeleteOptionsTestDB(t)
+	const count = 2*dbstore.MaxInListItems + 1
+	keys := make([]string, 0, count+1)
+	rows := make([]Option, 0, count+1)
+	for i := 0; i < count; i++ {
+		key := "legacy-" + strconv.Itoa(i)
+		keys = append(keys, key)
+		rows = append(rows, Option{Key: key, Value: "old"})
+	}
+	rows = append(rows, Option{Key: "keep", Value: "kept"})
+	require.NoError(t, handle.InsertBatches(&rows))
+
+	var deletes atomic.Int64
+	const callback = "test:count_option_deletes"
+	if err := handle.Callback().Delete().Before("gorm:delete").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "options" {
+			deletes.Add(1)
+		}
+	}); err != nil {
+		t.Fatalf("注册删除语句计数回调失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Callback().Delete().Remove(callback); err != nil {
+			t.Errorf("移除删除语句计数回调失败: %v", err)
+		}
+	})
+
+	deleted, err := DeleteOptions(keys)
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(count), deleted)
+	assert.Equal(t, int64(3), deletes.Load(), "超过一块的键应分成三条语句删除")
+	if got, want := fmt.Sprint(remainingOptionKeys(t)), "[keep]"; got != want {
+		t.Errorf("删除后现存的配置项 = %s, want %s", got, want)
 	}
 }

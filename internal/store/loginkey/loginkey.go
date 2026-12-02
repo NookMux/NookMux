@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/passwordcrypto"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"gorm.io/gorm/clause"
 )
 
 // activeLoginEncryptionKeySlot 单槽位标识；多副本部署经唯一索引收敛到同
@@ -45,13 +43,9 @@ func InitPasswordEncryptionKey() error {
 		Slot:          activeLoginEncryptionKeySlot,
 		PrivateKeyPEM: privateKeyPEM,
 	}
-	// OnConflict 在部分方言（如 DM8）会降级为普通 INSERT 而撞唯一键，
-	// 或另一副本已先写入；两种竞争形态都通过回读唯一槽位收敛。
-	if err := dbstore.DB.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "slot"}},
-		DoNothing: true,
-	}).Create(&candidate).Error; err != nil {
-		common.SysLog("password encryption key create raced, reloading: " + err.Error())
+	// 槽位上已有别的副本写入的密钥时这一行不写入；写入出错即返回，启动失败。
+	if err := dbstore.DB.InsertIgnore(&candidate, []string{"slot"}); err != nil {
+		return fmt.Errorf("persist password encryption key: %w", err)
 	}
 	if err := dbstore.DB.Where("slot = ?", activeLoginEncryptionKeySlot).First(&stored).Error; err != nil {
 		return fmt.Errorf("reload password encryption key: %w", err)

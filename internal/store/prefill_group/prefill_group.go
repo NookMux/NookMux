@@ -7,6 +7,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // PrefillGroup 用于存储可复用的“组”信息，例如模型组、标签组、端点组等。
@@ -108,9 +109,18 @@ func (g *PrefillGroup) Update() error {
 	return dbstore.DB.Save(g).Error
 }
 
+// GetPrefillGroupByID 根据 ID 获取组，组不存在或已软删除时返回 dbstore.ErrNotFound。
+func GetPrefillGroupByID(id int) (*PrefillGroup, error) {
+	var group PrefillGroup
+	if err := dbstore.DB.Where("id = ?", id).First(&group).Error; err != nil {
+		return nil, err
+	}
+	return &group, nil
+}
+
 // DeleteByID 根据 ID 删除组
 func DeletePrefillGroupByID(id int) error {
-	return dbstore.DB.Delete(&PrefillGroup{}, id).Error
+	return dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Delete(&PrefillGroup{}).Error
 }
 
 // GetAllPrefillGroups 获取全部组，可按类型过滤（为空则返回全部）

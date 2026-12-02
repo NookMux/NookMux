@@ -31,6 +31,9 @@ const (
 
 var ErrTicketNotFound = i18n.NewError(i18n.MsgTicketNotFound)
 
+// ErrTicketStatusConflict 表示改状态时工单的状态已经不是加锁读到的状态，这次改动没有写入。
+var ErrTicketStatusConflict = errors.New("ticket status changed since it was read")
+
 var ticketTypeToName = map[int]string{
 	TicketTypeBug:      "bug",
 	TicketTypeFeature:  "feature",
@@ -141,8 +144,7 @@ func buildTicketListQuery(query *dbstore.Handle, filter TicketListFilter) *dbsto
 
 	keyword := strings.TrimSpace(filter.Keyword)
 	if keyword != "" {
-		escaped := escapeTicketLikeValue(keyword)
-		pattern := "%" + escaped + "%"
+		pattern := "%" + dbstore.EscapeLike(keyword) + "%"
 		if id, err := strconv.Atoi(keyword); err == nil {
 			query = query.Where("(id = ? OR title LIKE ? ESCAPE '!')", id, pattern)
 		} else {
@@ -177,11 +179,11 @@ func GetTicketByID(id int) (*Ticket, error) {
 	return &ticket, nil
 }
 
-// GetTicketByIDForUpdate 在事务 tx 里读取工单，并持有该行的行锁直到 tx 提交或回滚：
-// 其它事务对同一工单的加锁读取会等到那时才返回，读到的已是本事务提交后的状态。
-// 必须传入事务句柄，否则行锁随语句结束立即释放。SQLite 不支持行锁，加锁子句被忽略，
-// 那里由写事务的串行化保证先后顺序。
-func GetTicketByIDForUpdate(tx *dbstore.Handle, id int) (*Ticket, error) {
+// getTicketByIDForUpdateTx 在事务 tx 里加锁读取工单，行锁持有到 tx 提交或回滚：
+// 其它事务对同一工单的加锁读取要等到那时才返回，读到的是 tx 结束后的状态。
+// SQLite 不支持行锁，加锁子句被忽略，那里由写事务的串行化保证先后顺序。
+// 工单不存在时返回 ErrTicketNotFound。
+func getTicketByIDForUpdateTx(tx *dbstore.Handle, id int) (*Ticket, error) {
 	var ticket Ticket
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&ticket, id).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
@@ -200,31 +202,104 @@ func GetTicketEntries(ticketId int) ([]*TicketEntry, error) {
 	return entries, nil
 }
 
-func CreateTicketTx(tx *dbstore.Handle, ticket *Ticket) error {
+// CreateTicket 新建工单并写入它的第一条工单条目，两条写入在同一个事务里。
+// entry 给出首条条目的发送者与内容，它所属的工单由本函数按新建工单填上。
+func CreateTicket(ticket *Ticket, entry *TicketEntry) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := createTicketTx(tx, ticket); err != nil {
+			return err
+		}
+		entry.TicketId = ticket.Id
+		return createTicketEntryTx(tx, entry)
+	})
+}
+
+// ReplyTicket 在工单下写入一条回复，并把工单的 updated_at 更新成这条回复的时间。
+//
+// 事务里先加锁读出工单，再调用 cb 做写入前的判定：cb 返回错误时错误原样返回，不写入任何内容；
+// cb 通过后依次插入条目 entry、更新工单的 updated_at。entry 给出回复的发送者与内容，
+// 它所属的工单与时间由本函数填上。
+func ReplyTicket(ticketId int, entry *TicketEntry, cb func(*Ticket) error) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		ticket, err := getTicketByIDForUpdateTx(tx, ticketId)
+		if err != nil {
+			return err
+		}
+		if err := cb(ticket); err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		entry.TicketId = ticket.Id
+		entry.CreatedAt = now
+		if err := createTicketEntryTx(tx, entry); err != nil {
+			return err
+		}
+		return updateTicketFieldsTx(tx, ticket.Id, map[string]any{"updated_at": now})
+	})
+}
+
+// ChangeTicketStatus 把工单的状态改为 newStatus。
+//
+// 事务里先加锁读出工单，再调用 cb 做写入前的判定：cb 返回错误时错误原样返回，不写入任何内容；
+// cb 通过后依次执行两步写入：
+//   - 以读到的状态为条件更新工单：写入新的状态与 updated_at，新的状态是「已解决」时同时写入
+//     closed_at，其余状态把 closed_at 置 0；
+//   - 插入一条状态变化条目 entry，entry 给出发送者，它所属的工单、起止状态与时间由本函数填上。
+//
+// 条件更新没有命中行，即工单的状态已经不是读到的状态时，返回 ErrTicketStatusConflict。
+func ChangeTicketStatus(ticketId int, newStatus int, entry *TicketEntry, cb func(*Ticket) error) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		ticket, err := getTicketByIDForUpdateTx(tx, ticketId)
+		if err != nil {
+			return err
+		}
+		if err := cb(ticket); err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		values := map[string]any{
+			"status":     newStatus,
+			"updated_at": now,
+			"closed_at":  int64(0),
+		}
+		if newStatus == TicketStatusCompleted {
+			values["closed_at"] = now
+		}
+		updated, err := updateTicketStatusTx(tx, ticket.Id, ticket.Status, values)
+		if err != nil {
+			return err
+		}
+		if !updated {
+			return ErrTicketStatusConflict
+		}
+		entry.TicketId = ticket.Id
+		entry.EntryType = TicketEntryTypeStatusChange
+		entry.FromStatus = ticket.Status
+		entry.ToStatus = newStatus
+		entry.CreatedAt = now
+		return createTicketEntryTx(tx, entry)
+	})
+}
+
+func createTicketTx(tx *dbstore.Handle, ticket *Ticket) error {
 	return tx.Create(ticket).Error
 }
 
-func CreateTicketEntryTx(tx *dbstore.Handle, entry *TicketEntry) error {
+func createTicketEntryTx(tx *dbstore.Handle, entry *TicketEntry) error {
 	return tx.Create(entry).Error
 }
 
-func UpdateTicketFieldsTx(tx *dbstore.Handle, ticketId int, values map[string]any) error {
+func updateTicketFieldsTx(tx *dbstore.Handle, ticketId int, values map[string]any) error {
 	return tx.Model(&Ticket{}).Where("id = ?", ticketId).Updates(values).Error
 }
 
-func UpdateTicketStatusTx(tx *dbstore.Handle, ticketId int, fromStatus int, values map[string]any) (bool, error) {
+// updateTicketStatusTx 以工单当前的状态是 fromStatus 为条件更新工单，返回是否命中了行。
+func updateTicketStatusTx(tx *dbstore.Handle, ticketId int, fromStatus int, values map[string]any) (bool, error) {
 	result := tx.Model(&Ticket{}).Where("id = ? AND status = ?", ticketId, fromStatus).Updates(values)
 	if result.Error != nil {
 		return false, result.Error
 	}
 	return result.RowsAffected > 0, nil
-}
-
-func escapeTicketLikeValue(value string) string {
-	value = strings.ReplaceAll(value, "!", "!!")
-	value = strings.ReplaceAll(value, "%", "!%")
-	value = strings.ReplaceAll(value, "_", "!_")
-	return value
 }
 
 func NewTicket(title string, userId int, ticketType int) *Ticket {

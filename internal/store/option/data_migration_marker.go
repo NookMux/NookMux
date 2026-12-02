@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 )
 
 // One-shot, versioned data-migration markers.
@@ -32,7 +33,7 @@ func IsDataMigrationDone(marker string) (bool, error) {
 		return false, fmt.Errorf("data migration marker %s: main database is not connected", marker)
 	}
 	var count int64
-	if err := dbstore.DB.Model(&Option{}).Where(dbstore.CommonKeyCol+" = ?", marker).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&Option{}).Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: marker}).Count(&count).Error; err != nil {
 		return false, fmt.Errorf("failed to read data migration marker %s: %w", marker, err)
 	}
 	return count > 0, nil
@@ -53,7 +54,7 @@ func MarkDataMigrationDone(marker string) error {
 	if opt.Value == "true" {
 		return nil
 	}
-	if err := dbstore.DB.Model(&Option{}).Where(dbstore.CommonKeyCol+" = ?", marker).Update("value", "true").Error; err != nil {
+	if err := dbstore.DB.Model(&Option{}).Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: marker}).Update("value", "true").Error; err != nil {
 		return fmt.Errorf("failed to persist data migration marker %s: %w", marker, err)
 	}
 	return nil

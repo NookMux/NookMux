@@ -3,6 +3,7 @@ package vendormetastore
 import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"strconv"
@@ -76,8 +77,14 @@ func (mi *Model) Update() error {
 		Updates(mi).Error
 }
 
+// Delete 软删除模型，条件是主键等于 mi.Id。
 func (mi *Model) Delete() error {
-	return dbstore.DB.Delete(mi).Error
+	return dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: mi.Id}).Delete(&Model{}).Error
+}
+
+// Save 按主键整行保存模型：models 的全部列取 mi 当前的取值，零值同样写入。
+func (mi *Model) Save() error {
+	return dbstore.DB.Save(mi).Error
 }
 
 func GetVendorModelCounts() (map[int64]int64, error) {
@@ -104,6 +111,57 @@ func GetAllModels(offset int, limit int) ([]*Model, error) {
 	return models, err
 }
 
+// GetModelByID 按主键取出模型，模型不存在或已软删除时返回 dbstore.ErrNotFound。
+func GetModelByID(id int) (*Model, error) {
+	var model Model
+	if err := dbstore.DB.First(&model, id).Error; err != nil {
+		return nil, err
+	}
+	return &model, nil
+}
+
+// GetModelByName 按模型名取出模型，没有这个名字的模型时返回 dbstore.ErrNotFound。
+func GetModelByName(name string) (*Model, error) {
+	var model Model
+	if err := dbstore.DB.Where("model_name = ?", name).First(&model).Error; err != nil {
+		return nil, err
+	}
+	return &model, nil
+}
+
+// GetSyncableModelsByNames 取出名字在 names 里、且允许同步上游信息的模型（sync_official 非 0）。
+// names 里重复的名称只查询一次；IN 列表按 dbstore.MaxInListItems 分块查询，names 为空时不触库。
+func GetSyncableModelsByNames(names []string) ([]Model, error) {
+	var models []Model
+	for _, chunk := range lo.Chunk(lo.Uniq(names), dbstore.MaxInListItems) {
+		var found []Model
+		if err := dbstore.DB.Where("model_name IN ? AND sync_official <> 0", chunk).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		models = append(models, found...)
+	}
+	return models, nil
+}
+
+// ListEnabledModels 取出全部启用的模型（status 为 1）。
+func ListEnabledModels() ([]Model, error) {
+	var models []Model
+	err := dbstore.DB.Where("status = ?", 1).Find(&models).Error
+	return models, err
+}
+
+// CountAllModels 统计未删除的模型总数。
+func CountAllModels() (int64, error) {
+	var total int64
+	err := dbstore.DB.Model(&Model{}).Count(&total).Error
+	return total, err
+}
+
+// UpdateModelStatus 只把 id 所指模型的状态改成 status。
+func UpdateModelStatus(id int, status int) error {
+	return dbstore.DB.Model(&Model{}).Where("id = ?", id).Update("status", status).Error
+}
+
 func MatchModelMeta(modelName string, models []Model) *Model {
 	for i := range models {
 		if models[i].NameRule == NameRuleExact && models[i].ModelName == modelName {
@@ -128,6 +186,8 @@ func MatchModelMeta(modelName string, models []Model) *Model {
 	return nil
 }
 
+// GetBoundChannelsByModelsMap 返回每个模型名对应的渠道：提供该模型且能力已启用的渠道，同一渠道
+// 在同一模型下只出现一次。IN 列表按 dbstore.MaxInListItems 分块查询；modelNames 为空时不触库。
 func GetBoundChannelsByModelsMap(modelNames []string) (map[string][]BoundChannel, error) {
 	result := make(map[string][]BoundChannel)
 	if len(modelNames) == 0 {
@@ -138,22 +198,25 @@ func GetBoundChannelsByModelsMap(modelNames []string) (map[string][]BoundChannel
 		Name  string
 		Type  int
 	}
-	var rows []row
 	// model 是达梦的保留字：列 abilities.model 与它的别名都经 clause.Column 交给方言
 	// 引用，不直接拼进语句。
-	abilityModel := clause.Column{Table: "abilities", Name: "model"}
-	err := dbstore.DB.Table("channels").
-		// 去重标记在 Select 时写入子句，所以 Distinct 先于 Select。
-		Distinct().
-		Select("? as ?, channels.name as name, channels.type as type", abilityModel, clause.Column{Name: "model"}).
-		Joins("JOIN abilities ON abilities.channel_id = channels.id").
-		Where("? IN ? AND abilities.enabled = ?", abilityModel, modelNames, true).
-		Scan(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		result[r.Model] = append(result[r.Model], BoundChannel{Name: r.Name, Type: r.Type})
+	for _, chunk := range lo.Chunk(modelNames, dbstore.MaxInListItems) {
+		var rows []row
+		err := dbstore.DB.Table("channels").
+			// 去重标记在 Select 时写入子句，所以 Distinct 先于 Select。
+			Distinct().
+			Select("? as ?, channels.name as name, channels.type as type",
+				clause.Column{Table: "abilities", Name: "model"}, clause.Column{Name: "model"}).
+			Joins("JOIN abilities ON abilities.channel_id = channels.id").
+			Where("? IN ? AND abilities.enabled = ?",
+				clause.Column{Table: "abilities", Name: "model"}, chunk, true).
+			Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			result[r.Model] = append(result[r.Model], BoundChannel{Name: r.Name, Type: r.Type})
+		}
 	}
 	return result, nil
 }
@@ -162,14 +225,14 @@ func SearchModels(keyword string, vendor string, offset int, limit int) ([]*Mode
 	var models []*Model
 	db := dbstore.DB.Model(&Model{})
 	if keyword != "" {
-		like := "%" + keyword + "%"
-		db = db.Where("model_name LIKE ? OR tags LIKE ?", like, like)
+		like := "%" + dbstore.EscapeLike(keyword) + "%"
+		db = db.Where("model_name LIKE ? ESCAPE '!' OR tags LIKE ? ESCAPE '!'", like, like)
 	}
 	if vendor != "" {
 		if vid, err := strconv.Atoi(vendor); err == nil {
 			db = db.Where("models.vendor_id = ?", vid)
 		} else {
-			db = db.Joins("JOIN vendors ON vendors.id = models.vendor_id").Where("vendors.name LIKE ?", "%"+vendor+"%")
+			db = db.Joins("JOIN vendors ON vendors.id = models.vendor_id").Where("vendors.name LIKE ? ESCAPE '!'", "%"+dbstore.EscapeLike(vendor)+"%")
 		}
 	}
 	var total int64

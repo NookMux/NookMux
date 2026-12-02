@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config/dashboard"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"math"
@@ -376,8 +375,8 @@ func buildRankingModelMeta(modelNames []string) (map[string]rankingModelMeta, er
 		return meta, nil
 	}
 
-	var models []vendormetastore.Model
-	if err := dbstore.DB.Where("status = ?", 1).Find(&models).Error; err != nil {
+	models, err := vendormetastore.ListEnabledModels()
+	if err != nil {
 		return nil, err
 	}
 
@@ -394,8 +393,8 @@ func buildRankingModelMeta(modelNames []string) (map[string]rankingModelMeta, er
 		for id := range vendorIDs {
 			ids = append(ids, id)
 		}
-		var vendors []vendormetastore.Vendor
-		if err := dbstore.DB.Where("id IN ?", ids).Find(&vendors).Error; err != nil {
+		vendors, err := vendormetastore.GetVendorsByIDs(ids)
+		if err != nil {
 			return nil, err
 		}
 		for _, vendor := range vendors {

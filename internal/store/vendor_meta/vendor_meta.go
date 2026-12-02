@@ -3,7 +3,9 @@ package vendormetastore
 import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Vendor 用于存储供应商信息，供模型引用
@@ -49,9 +51,9 @@ func (v *Vendor) Update() error {
 	return dbstore.DB.Save(v).Error
 }
 
-// Delete 软删除供应商
+// Delete 软删除供应商，条件是主键等于 v.Id。
 func (v *Vendor) Delete() error {
-	return dbstore.DB.Delete(v).Error
+	return dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: v.Id}).Delete(&Vendor{}).Error
 }
 
 // GetVendorByID 根据 ID 获取供应商
@@ -71,12 +73,42 @@ func GetAllVendors(offset int, limit int) ([]*Vendor, error) {
 	return vendors, err
 }
 
+// GetVendorByName 按名称取出供应商，没有这个名称的供应商时返回 dbstore.ErrNotFound。
+func GetVendorByName(name string) (*Vendor, error) {
+	var v Vendor
+	if err := dbstore.DB.Where("name = ?", name).First(&v).Error; err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// GetVendorsByIDs 按主键集合取出供应商。IN 列表按 dbstore.MaxInListItems 分块查询；
+// ids 为空时不触库。
+func GetVendorsByIDs(ids []int) ([]Vendor, error) {
+	var vendors []Vendor
+	for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
+		var found []Vendor
+		if err := dbstore.DB.Where("id IN ?", chunk).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		vendors = append(vendors, found...)
+	}
+	return vendors, nil
+}
+
+// CountAllVendors 统计未删除的供应商总数。
+func CountAllVendors() (int64, error) {
+	var total int64
+	err := dbstore.DB.Model(&Vendor{}).Count(&total).Error
+	return total, err
+}
+
 // SearchVendors 按关键字搜索供应商
 func SearchVendors(keyword string, offset int, limit int) ([]*Vendor, int64, error) {
 	db := dbstore.DB.Model(&Vendor{})
 	if keyword != "" {
-		like := "%" + keyword + "%"
-		db = db.Where("name LIKE ?", like)
+		like := "%" + dbstore.EscapeLike(keyword) + "%"
+		db = db.Where("name LIKE ? ESCAPE '!'", like)
 	}
 	var total int64
 	if err := db.Count(&total).Error; err != nil {

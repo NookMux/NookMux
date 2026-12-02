@@ -6,7 +6,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/audit"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/gin-gonic/gin"
 	"strconv"
@@ -21,8 +20,8 @@ func GetAllVendors(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	var total int64
-	if err := dbstore.DB.Model(&vendormetastore.Vendor{}).Count(&total).Error; err != nil {
+	total, err := vendormetastore.CountAllVendors()
+	if err != nil {
 		common.SysError("failed to count vendors: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -106,8 +105,8 @@ func UpdateVendorMeta(c *gin.Context) {
 		return
 	}
 	// 查询更新前的原始数据用于审计差异对比
-	var origin vendormetastore.Vendor
-	if err := dbstore.DB.First(&origin, "id = ?", v.Id).Error; err != nil {
+	origin, err := vendormetastore.GetVendorByID(v.Id)
+	if err != nil {
 		common.SysError("failed to get vendor origin: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -127,7 +126,7 @@ func UpdateVendorMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	audit.RecordAudit(c, auditstore.AuditModuleVendor, auditstore.AuditActionUpdate, "修改供应商: "+v.Name, origin, v)
+	audit.RecordAudit(c, auditstore.AuditModuleVendor, auditstore.AuditActionUpdate, "修改供应商: "+v.Name, *origin, v)
 	httpapi.ApiSuccess(c, &v)
 }
 
@@ -139,7 +138,7 @@ func DeleteVendorMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	if err := dbstore.DB.Delete(&vendormetastore.Vendor{}, id).Error; err != nil {
+	if err := (&vendormetastore.Vendor{Id: id}).Delete(); err != nil {
 		common.SysError("failed to delete vendor: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return

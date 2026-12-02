@@ -7,9 +7,9 @@ import (
 	"github.com/NookMux/NookMux/internal/domain/shared"
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
-	"github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	"github.com/NookMux/NookMux/internal/store/audit"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
@@ -52,20 +52,7 @@ func GetSetup(c *gin.Context) {
 		return
 	}
 	setup.RootInit = rootInit
-	// UsingOpenGauss/UsingKingbase 时 UsingPostgreSQL 同为 true（PG 兼容内核），统一互斥分支。
-	if db.UsingMySQL {
-		setup.DatabaseType = "mysql"
-	} else if db.UsingOpenGauss {
-		setup.DatabaseType = "opengauss"
-	} else if db.UsingDM {
-		setup.DatabaseType = "dameng"
-	} else if db.UsingKingbase {
-		setup.DatabaseType = "kingbase"
-	} else if db.UsingPostgreSQL {
-		setup.DatabaseType = "postgres"
-	} else if db.UsingSQLite {
-		setup.DatabaseType = "sqlite"
-	}
+	setup.DatabaseType = string(dbstore.MainKind())
 	c.JSON(200, gin.H{
 		"success": true,
 		"data":    setup,
