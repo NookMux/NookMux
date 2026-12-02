@@ -1,0 +1,1 @@
+INSERT INTO `dialect_contract_rows` (`raw`, `key`, `group`, `model`, `name`, `count`, `active`, `seen_at`, `text`, `tags`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (`group`, `model`) DO UPDATE SET `text` = excluded.`text`

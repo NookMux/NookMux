@@ -1,0 +1,1 @@
+MERGE INTO "dialect_contract_composite_rows" t USING (SELECT ? AS c0, ? AS c1, ? AS c2 FROM DUAL UNION ALL SELECT ?, ?, ? FROM DUAL) s ON (t."group" = s.c0 AND t."model" = s.c1) WHEN NOT MATCHED THEN INSERT ("group", "model", "text") VALUES (s.c0, s.c1, s.c2)
