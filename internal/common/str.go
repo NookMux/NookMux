@@ -242,8 +242,14 @@ func MaskSensitiveInfo(str string) string {
 				// If can't parse query, just mask the whole query string
 				result += "?***"
 			} else {
-				maskedParams := make([]string, 0, len(values))
+				// 参数名按字典序输出，同一地址每次脱敏的结果一致。
+				keys := make([]string, 0, len(values))
 				for key := range values {
+					keys = append(keys, key)
+				}
+				sort.Strings(keys)
+				maskedParams := make([]string, 0, len(keys))
+				for _, key := range keys {
 					maskedParams = append(maskedParams, key+"=***")
 				}
 				if len(maskedParams) > 0 {

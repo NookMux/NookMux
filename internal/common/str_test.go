@@ -14,6 +14,7 @@ func TestMaskSensitiveInfo_URLs(t *testing.T) {
 		{"simple url", "http://example.com", "http://***.com"},
 		{"url with path", "https://api.test.org/v1/users/123", "https://***.org/***/***/***"},
 		{"url with query", "https://api.test.org/v1?key=secret", "https://***.org/***?key=***"},
+		{"url with several query params", "https://api.test.org/v1?zeta=1&beta=2&alpha=3", "https://***.org/***?alpha=***&beta=***&zeta=***"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

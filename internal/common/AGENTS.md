@@ -12,6 +12,7 @@
 | 系统日志输出 | 进程生命周期标准输出（写 Gin writer / stdout，与 `infra/log` 业务日志隔离防环） | `sys_log.go` |
 | 模型与端点 | 基础端点类型映射与常量 | `model.go`、`api_type.go`、`endpoint_type.go`、`endpoint_defaults.go`、`audio.go` |
 | 共享纯工具 | 字符串、哈希、分页、深拷贝、内存轻量限流器 | `str.go`、`utils.go`、`hash.go`、`copy.go`、`rate_limit.go`、`page_info.go` |
+| 测试辅助 `logtest/` | 截取并断言 `SysLog` / `SysError` 的输出与级别，只被 `_test.go` 导入；非测试源码只依赖标准库与 gin，各层的测试都要导入它，反向依赖任何一层都会形成导入环 | `logtest/logtest.go` |
 
 ## 依赖与设计规则
 
