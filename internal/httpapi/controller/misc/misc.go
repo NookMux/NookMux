@@ -12,12 +12,14 @@ import (
 	"github.com/NookMux/NookMux/internal/config/system"
 	"github.com/NookMux/NookMux/internal/domain/shared"
 	"github.com/NookMux/NookMux/internal/httpapi"
+	secureverificationcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/secure_verification"
 	"github.com/NookMux/NookMux/internal/httpapi/middleware"
 	"github.com/NookMux/NookMux/internal/i18n"
 	infraemail "github.com/NookMux/NookMux/internal/infra/email"
 	infraruntime "github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
@@ -249,16 +251,6 @@ func GetPrivacyPolicy(c *gin.Context) {
 	})
 }
 
-func GetMidjourney(c *gin.Context) {
-	common.OptionMapRWMutex.RLock()
-	defer common.OptionMapRWMutex.RUnlock()
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    common.OptionMap["Midjourney"],
-	})
-}
-
 func GetHomePageContent(c *gin.Context) {
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
@@ -306,7 +298,13 @@ func SendEmailVerification(c *gin.Context) {
 		}
 	}
 
-	if userstore.IsEmailAlreadyTaken(email) {
+	taken, err := userstore.IsEmailAlreadyTaken(email)
+	if err != nil {
+		common.SysError("failed to check email: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	if taken {
 		httpapi.ApiErrorI18n(c, i18n.MsgMiscEmailTaken)
 		return
 	}
@@ -316,8 +314,7 @@ func SendEmailVerification(c *gin.Context) {
 	content := fmt.Sprintf("<p>您好，你正在进行%s邮箱验证。</p>"+
 		"<p>您的验证码为: <strong>%s</strong></p>"+
 		"<p>验证码 %d 分钟内有效，如果不是本人操作，请忽略。</p>", common.SystemName, code, security.VerificationValidMinutes)
-	err := infraemail.SendEmail(subject, email, content)
-	if err != nil {
+	if err := infraemail.SendEmail(subject, email, content); err != nil {
 		common.SysError(fmt.Sprintf("failed to send email verification to %s: %v", email, err))
 		httpapi.ApiErrorI18n(c, i18n.MsgMiscEmailSendFailed)
 		return
@@ -334,7 +331,13 @@ func SendPasswordResetEmail(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	if userstore.IsEmailAlreadyTaken(email) {
+	taken, err := userstore.IsEmailAlreadyTaken(email)
+	if err != nil {
+		common.SysError("failed to check email: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	if taken {
 		code := security.GenerateVerificationCode(0)
 		security.RegisterVerificationCodeWithKey(email, code, security.PasswordResetPurpose)
 		link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", system.ServerAddress, email, code)
@@ -380,7 +383,8 @@ func ResetPassword(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgMiscPasswordInvalid)
 		return
 	}
-	if err := userstore.ResetUserPasswordByEmail(req.Email, req.NewPassword); err != nil {
+	userId, err := userstore.ResetUserPasswordByEmail(req.Email, req.NewPassword)
+	if err != nil {
 		// 唯一匹配失败（不存在/歧义）与验证凭据失败同样拒绝，
 		// 不向外部区分具体原因。
 		if errors.Is(err, userstore.ErrEmailNotFound) || errors.Is(err, userstore.ErrEmailAmbiguous) {
@@ -389,6 +393,15 @@ func ResetPassword(c *gin.Context) {
 			return
 		}
 		common.SysError("reset user password by email failed: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	// 口令与凭证版本号已提交：失效该用户的缓存与令牌缓存，凭证版本号的新值才对后续请求可见。
+	if !secureverificationcontroller.InvalidateUserCache(c, userId, fmt.Sprintf("failed to invalidate user cache after resetting password (user %d)", userId)) {
+		return
+	}
+	if err := tokenstore.InvalidateUserTokensCache(userId); err != nil {
+		common.SysError(fmt.Sprintf("failed to invalidate token cache after resetting password (user %d): %v", userId, err))
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}

@@ -53,7 +53,11 @@ func openDBByTypeUncapped(dsn string, dbType string) (*gorm.DB, error) {
 		if err != nil {
 			return nil, err
 		}
-		return gorm.Open(mysql.Open(db.EnsureMySQLParseTime(driverDSN)), &gorm.Config{
+		driverDSN, err = db.NormalizeMySQLDsn(driverDSN)
+		if err != nil {
+			return nil, err
+		}
+		return gorm.Open(mysql.Open(driverDSN), &gorm.Config{
 			PrepareStmt: common.GetEnvOrDefaultBool("SQL_PREPARE_STMT", false),
 		})
 	case db.DatabaseTypeDM:

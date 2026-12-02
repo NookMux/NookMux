@@ -45,7 +45,13 @@ func GetSetup(c *gin.Context) {
 		})
 		return
 	}
-	setup.RootInit = userstore.RootUserExists()
+	rootInit, err := userstore.RootUserExists()
+	if err != nil {
+		common.SysError("setup: failed to check root user: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	setup.RootInit = rootInit
 	// UsingOpenGauss/UsingKingbase 时 UsingPostgreSQL 同为 true（PG 兼容内核），统一互斥分支。
 	if db.UsingMySQL {
 		setup.DatabaseType = "mysql"
@@ -80,10 +86,15 @@ func PostSetup(c *gin.Context) {
 	}
 
 	// Check if root user already exists
-	rootExists := userstore.RootUserExists()
+	rootExists, err := userstore.RootUserExists()
+	if err != nil {
+		common.SysError("setup: failed to check root user: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 
 	var req SetupRequest
-	err := c.ShouldBindJSON(&req)
+	err = c.ShouldBindJSON(&req)
 	if err != nil {
 		httpapi.ApiErrorI18n(c, i18n.MsgSetupRequestInvalid)
 		return

@@ -116,7 +116,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*channelstore.Channel, s
 			priorityIndex := priorityRetry / 2
 			log.LogDebug(param.Ctx, "Auto selecting group: %s, priorityIndex: %d", autoGroup, priorityIndex)
 
-			channel, _ = channelstore.GetRandomSatisfiedChannelWithRelayFormatForRetry(
+			channel, err = channelstore.GetRandomSatisfiedChannelWithRelayFormatForRetry(
 				autoGroup,
 				param.ModelName,
 				priorityIndex,
@@ -125,6 +125,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*channelstore.Channel, s
 				param.ExcludeChannelId,
 				param.AllowExcludedChannelFallback,
 			)
+			if err != nil {
+				return nil, param.TokenGroup, err
+			}
 			if channel == nil {
 				// Current group has no available channel for this model, try next group
 				// 当前分组没有该模型的可用渠道，尝试下一个分组
@@ -147,7 +150,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*channelstore.Channel, s
 			if crossGroupRetry {
 				// Get the number of priorities for this group/model
 				// 获取该分组/模型的优先级数量
-				numPriorities := channelstore.GetPriorityCount(autoGroup, param.ModelName)
+				numPriorities, countErr := channelstore.GetPriorityCount(autoGroup, param.ModelName)
+				if countErr != nil {
+					return nil, param.TokenGroup, countErr
+				}
 				maxRetriesForGroup = numPriorities*2 - 1 // -1 because retry starts from 0
 			}
 

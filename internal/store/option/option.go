@@ -34,7 +34,12 @@ func AllOption() ([]*Option, error) {
 	return options, err
 }
 
-func InitOptionMap() {
+// InitOptionMap 用默认值重建内存里的配置映射，再从数据库加载配置覆盖；启动装配层在
+// 数据库迁移之后调用。
+//
+// 数据库里的配置读不出来、加载过程中的迁移写入失败时返回带上下文的错误，由调用方终止
+// 启动或报错：带着默认值继续运行的话，倍率、价格与安全设置都可能不是管理员保存的取值。
+func InitOptionMap() error {
 	common.OptionMapRWMutex.Lock()
 	common.OptionMap = make(map[string]string)
 
@@ -138,21 +143,33 @@ func InitOptionMap() {
 	}
 
 	common.OptionMapRWMutex.Unlock()
-	loadOptionsFromDatabase()
+	return loadOptionsFromDatabase()
 }
 
-func loadOptionsFromDatabase() {
-	options, _ := AllOption()
+// loadOptionsFromDatabase 读出数据库里的全部配置应用到内存，并完成随加载执行的几项一次性
+// 迁移：工具计费规则换成 conditions 格式、免费模型预扣开关换成额度配置行、按重试次数定下
+// 自动重试开关、数据看板的旧配置并入 dashboard_config。
+//
+// 读配置失败与迁移中的写入失败都带上下文返回错误。单个配置项的取值不合法定义时记下错误、
+// 继续加载其余配置项：一行坏的配置不能拦住后面所有配置，定时同步（SyncOptions）每一轮
+// 都走这里。
+func loadOptionsFromDatabase() error {
+	options, err := AllOption()
+	if err != nil {
+		return fmt.Errorf("读取配置失败: %w", err)
+	}
 	toolBillingMigrated, migratedToolBillingRules := migrateLegacyToolBillingRulesInOptions(options)
 
 	for _, option := range options {
 		err := updateOptionMap(option.Key, option.Value)
 		if err != nil {
-			common.SysLog("failed to update option map: " + err.Error())
+			common.SysError("failed to update option map: " + err.Error())
 		}
 	}
 	if toolBillingMigrated {
-		persistMigratedToolBillingRules(migratedToolBillingRules)
+		if err := persistMigratedToolBillingRules(migratedToolBillingRules); err != nil {
+			return err
+		}
 	}
 
 	// One-time migration: if the removed toggle "quota_setting.enable_free_model_pre_consume"
@@ -168,13 +185,16 @@ func loadOptionsFromDatabase() {
 				// Sync to OptionMap so API returns the correct value
 				common.OptionMap["quota_setting.free_model_pre_consumed_quota"] = "0"
 				// Persist the migrated quota to DB so it survives restart
-				migratedOption := Option{Key: "quota_setting.free_model_pre_consumed_quota"}
-				dbstore.DB.FirstOrCreate(&migratedOption, Option{Key: "quota_setting.free_model_pre_consumed_quota"})
-				dbstore.DB.Model(&migratedOption).Update("value", "0")
+				if err := upsertOptionValue("quota_setting.free_model_pre_consumed_quota", "0"); err != nil {
+					return err
+				}
 				common.SysLog("migrated quota_setting.enable_free_model_pre_consume=false -> free_model_pre_consumed_quota=0")
 			}
 			// Delete the stale toggle row regardless of value
-			dbstore.DB.Where(dbstore.CommonKeyCol+" = ?", "quota_setting.enable_free_model_pre_consume").Delete(&Option{})
+			const toggle = "quota_setting.enable_free_model_pre_consume"
+			if _, err := DeleteOptions([]string{toggle}); err != nil {
+				return fmt.Errorf("删除配置项 %s 失败: %w", toggle, err)
+			}
 			break
 		}
 	}
@@ -195,19 +215,11 @@ func loadOptionsFromDatabase() {
 		derivedEnabled := common.RetryTimes > 0
 		common.AutomaticRetryEnabled = derivedEnabled
 		common.OptionMap["AutomaticRetryEnabled"] = strconv.FormatBool(derivedEnabled)
-		migratedOption := Option{Key: "AutomaticRetryEnabled"}
-		dbstore.DB.FirstOrCreate(&migratedOption, Option{Key: "AutomaticRetryEnabled"})
-		dbstore.DB.Model(&migratedOption).Update("value", strconv.FormatBool(derivedEnabled))
+		if err := upsertOptionValue("AutomaticRetryEnabled", strconv.FormatBool(derivedEnabled)); err != nil {
+			return err
+		}
 	}
 
-	// One-time migration: the legacy 数据看板 options are absorbed by
-	// dashboard_config. DataExportEnabled=false previously shut down the whole
-	// quota-data pipeline, so it maps to all three metric switches off;
-	// DataExportInterval (minutes) maps to quota_data_refresh_interval and
-	// rankings_refresh_interval (seconds), preserving both consumers' cadence.
-	// DataExportDefaultTime has no successor — chart granularity is a per-user
-	// browser preference. After mapping, the stale rows are deleted so
-	// SyncOptions can never resurrect them.
 	legacyExport := map[string]string{}
 	existingConfig := map[string]bool{}
 	for _, option := range options {
@@ -220,36 +232,79 @@ func loadOptionsFromDatabase() {
 		}
 	}
 	if len(legacyExport) > 0 {
-		// 已在新面板保存过的字段以 dashboard_config 为准，旧值不回写覆盖
-		writeMigrated := func(key, value string) {
-			if existingConfig[key] {
-				return
-			}
-			migratedOption := Option{Key: key}
-			dbstore.DB.FirstOrCreate(&migratedOption, Option{Key: key})
-			dbstore.DB.Model(&migratedOption).Update("value", value)
-			if err := updateOptionMap(key, value); err != nil {
-				common.SysError("failed to apply migrated option " + key + ": " + err.Error())
-			}
+		if err := migrateLegacyDataExportOptions(legacyExport, existingConfig); err != nil {
+			return fmt.Errorf("迁移数据看板的旧配置失败: %w", err)
 		}
-		if v, ok := legacyExport["DataExportEnabled"]; ok {
-			writeMigrated("dashboard_config.quota_data_enabled", v)
-			if v == "false" {
-				writeMigrated("dashboard_config.user_analytics_enabled", "false")
-				writeMigrated("dashboard_config.rankings_enabled", "false")
-			}
-		}
-		if v, ok := legacyExport["DataExportInterval"]; ok {
-			if minutes, err := strconv.Atoi(v); err == nil {
-				seconds := min(max(minutes*60, 60), 86400)
-				writeMigrated("dashboard_config.quota_data_refresh_interval", strconv.Itoa(seconds))
-				writeMigrated("dashboard_config.rankings_refresh_interval", strconv.Itoa(seconds))
-			}
-		}
-		dbstore.DB.Where(dbstore.CommonKeyCol+" IN ?", []string{"DataExportEnabled", "DataExportInterval", "DataExportDefaultTime"}).Delete(&Option{})
 		common.SysLog("migrated legacy DataExport options to dashboard_config")
 	}
+	return nil
+}
 
+// upsertOptionValue 让 key 这一行存在并且取值为 value：行不存在时先建出，再写入取值。建行
+// 与写入失败都返回带着配置项的错误。
+func upsertOptionValue(key, value string) error {
+	option := Option{Key: key}
+	if err := dbstore.DB.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+		return fmt.Errorf("创建配置项 %s 失败: %w", key, err)
+	}
+	if err := dbstore.DB.Model(&option).Update("value", value).Error; err != nil {
+		return fmt.Errorf("写入配置项 %s 失败: %w", key, err)
+	}
+	return nil
+}
+
+// migrateLegacyDataExportOptions 把数据看板的旧配置换算成 dashboard_config 并落库，随后删除
+// 旧配置项的行：
+//   - DataExportEnabled=false 原先关掉整条 quota-data 管道，对应三项指标开关全部关闭；
+//   - DataExportInterval 的单位是分钟，换算成 quota_data_refresh_interval 与
+//     rankings_refresh_interval 的秒数，两个消费方各自保留原先的节奏；
+//   - DataExportDefaultTime 没有后继配置：图表粒度是每个用户自己的浏览器偏好。
+//
+// 已在新面板保存过的字段（existingConfig）以 dashboard_config 为准，旧值不回写覆盖。删除排在
+// 全部写入之后，写入中途失败时不会出现旧配置项已清、新配置未写的状态。旧配置项的行删除
+// 之后 SyncOptions 不会再把它们载入内存。
+func migrateLegacyDataExportOptions(legacyExport map[string]string, existingConfig map[string]bool) error {
+	writeMigrated := func(key, value string) error {
+		if existingConfig[key] {
+			return nil
+		}
+		if err := upsertOptionValue(key, value); err != nil {
+			return err
+		}
+		if err := updateOptionMap(key, value); err != nil {
+			common.SysError("failed to apply migrated option " + key + ": " + err.Error())
+		}
+		return nil
+	}
+	if v, ok := legacyExport["DataExportEnabled"]; ok {
+		if err := writeMigrated("dashboard_config.quota_data_enabled", v); err != nil {
+			return err
+		}
+		if v == "false" {
+			if err := writeMigrated("dashboard_config.user_analytics_enabled", "false"); err != nil {
+				return err
+			}
+			if err := writeMigrated("dashboard_config.rankings_enabled", "false"); err != nil {
+				return err
+			}
+		}
+	}
+	if v, ok := legacyExport["DataExportInterval"]; ok {
+		if minutes, err := strconv.Atoi(v); err == nil {
+			seconds := strconv.Itoa(min(max(minutes*60, 60), 86400))
+			if err := writeMigrated("dashboard_config.quota_data_refresh_interval", seconds); err != nil {
+				return err
+			}
+			if err := writeMigrated("dashboard_config.rankings_refresh_interval", seconds); err != nil {
+				return err
+			}
+		}
+	}
+	const legacyRows = "DataExportEnabled、DataExportInterval、DataExportDefaultTime"
+	if _, err := DeleteOptions([]string{"DataExportEnabled", "DataExportInterval", "DataExportDefaultTime"}); err != nil {
+		return fmt.Errorf("删除旧配置项 %s 失败: %w", legacyRows, err)
+	}
+	return nil
 }
 
 func migrateLegacyToolBillingRulesInOptions(options []*Option) (bool, string) {
@@ -271,24 +326,30 @@ func migrateLegacyToolBillingRulesInOptions(options []*Option) (bool, string) {
 	return false, ""
 }
 
-func persistMigratedToolBillingRules(migrated string) {
-	migratedOption := Option{Key: "tool_billing_setting.rules"}
-	if err := dbstore.DB.FirstOrCreate(&migratedOption, Option{Key: "tool_billing_setting.rules"}).Error; err != nil {
-		common.SysError("failed to create migrated tool_billing_setting.rules: " + err.Error())
-		return
-	}
-	if err := dbstore.DB.Model(&migratedOption).Update("value", migrated).Error; err != nil {
-		common.SysError("failed to persist migrated tool_billing_setting.rules: " + err.Error())
-		return
+// persistMigratedToolBillingRules 把换成 conditions 格式的工具计费规则写回配置行，建行与
+// 写入失败都返回错误。
+func persistMigratedToolBillingRules(migrated string) error {
+	if err := upsertOptionValue("tool_billing_setting.rules", migrated); err != nil {
+		return err
 	}
 	common.SysLog("migrated tool_billing_setting.rules to conditions format")
+	return nil
 }
 
+// SyncOptions 每隔 frequency 秒从数据库重新加载一次配置，让本节点跟上其它节点保存的修改。
 func SyncOptions(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
-		common.SysLog("syncing options from database")
-		loadOptionsFromDatabase()
+		syncOptions()
+	}
+}
+
+// syncOptions 从数据库重新加载一次配置。加载失败时把错误记进 SysError，返回后在下一次同步
+// 时重试。
+func syncOptions() {
+	common.SysLog("syncing options from database")
+	if err := loadOptionsFromDatabase(); err != nil {
+		common.SysError("failed to sync options from database: " + err.Error())
 	}
 }
 

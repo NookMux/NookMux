@@ -66,7 +66,7 @@ func (user *UserBase) GetSetting() shared.UserSetting {
 	if user.Setting != "" {
 		err := jsonx.Unmarshal([]byte(user.Setting), &setting)
 		if err != nil {
-			common.SysLog("failed to unmarshal setting: " + err.Error())
+			common.SysError("failed to unmarshal setting: " + err.Error())
 		}
 	}
 	return setting
@@ -108,32 +108,6 @@ func stampUserCacheMAC(base *UserBase) error {
 	}
 	base.CacheMAC = mac
 	return nil
-}
-
-// updateUserCache 刷新用户哈希的全部非配额字段并随写更新签名。配额
-// （Quota）只经 CacheIncrUserQuota 原子增量路径维护，用户记录更新路径的
-// 快照不得覆盖它；仅写已存在且带 TTL 的哈希，不复活已过期的键。
-func updateUserCache(user User) error {
-	if !redis.RedisEnabled {
-		return nil
-	}
-	base := user.ToBaseUser()
-	if err := stampUserCacheMAC(base); err != nil {
-		return err
-	}
-	return redis.RedisHSetFields(getUserCacheKey(base.Id), map[string]interface{}{
-		"Id":             fmt.Sprintf("%d", base.Id),
-		"Group":          base.Group,
-		"Email":          base.Email,
-		"Status":         fmt.Sprintf("%d", base.Status),
-		"Role":           fmt.Sprintf("%d", base.Role),
-		"Username":       base.Username,
-		"Setting":        base.Setting,
-		"AuthVersion":    fmt.Sprintf("%d", base.AuthVersion),
-		"CacheSchema":    fmt.Sprintf("%d", base.CacheSchema),
-		"CacheExpiresAt": fmt.Sprintf("%d", base.CacheExpiresAt),
-		"CacheMAC":       base.CacheMAC,
-	})
 }
 
 // initOrRepairUserCache 冷初始化或修复用户哈希：哈希缺失时以 DB 快照整体
@@ -199,7 +173,9 @@ func GetUserCache(userId int) (userCache *UserBase, err error) {
 	defer func() {
 		// 哈希缺失或签名校验不过时以 DB 快照冷初始化/修复（含配额，配额
 		// 仅在修复时保留仍为整数的原值）；已存在且健康的哈希由原子增量
-		// 路径维护，回写不得覆盖并发扣减后的值。
+		// 路径维护，回写不得覆盖并发扣减后的值。这一步是尽力而为的缓存维护：
+		// 返回给调用方的快照取自数据库，维护失败只意味着下一次读取继续回源，只记
+		// 普通日志。
 		if dbstore.ShouldUpdateRedis(fromDB, err) && user != nil {
 			u := *user
 			runtime.RelayGo(func() {

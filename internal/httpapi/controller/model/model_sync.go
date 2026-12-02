@@ -88,6 +88,12 @@ type syncRequest struct {
 	Locale    string           `json:"locale"`
 }
 
+// syncFailedModel 是一个因数据库错误而没能处理的模型及其原因。
+type syncFailedModel struct {
+	ModelName string `json:"model_name"`
+	Reason    string `json:"reason"`
+}
+
 func newHTTPClient() *http.Client {
 	timeoutSec := common.GetEnvOrDefault("SYNC_HTTP_TIMEOUT_SECONDS", 10)
 	maxIdleConns := common.GetEnvOrDefault("SYNC_HTTP_MAX_IDLE_CONNS", 10)
@@ -241,17 +247,78 @@ func fetchJSON[T any](ctx context.Context, url string, out *upstreamEnvelope[T])
 	return lastErr
 }
 
-func ensureVendorID(vendorName string, vendorByName map[string]upstreamVendor, vendorIDCache map[string]int, createdVendors *int) int {
+// fetchUpstreamCatalog 并发拉取上游的模型与供应商清单。任一清单拉取失败，或清单信封里 success
+// 为 false，即返回该错误；错误里点名失败的清单及其地址。
+func fetchUpstreamCatalog(ctx context.Context, locale string) ([]upstreamModel, []upstreamVendor, error) {
+	modelsURL, vendorsURL := getUpstreamURLs(locale)
+	var modelsEnv upstreamEnvelope[upstreamModel]
+	var vendorsEnv upstreamEnvelope[upstreamVendor]
+	var modelsErr, vendorsErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		modelsErr = fetchJSON(ctx, modelsURL, &modelsEnv)
+	}()
+	go func() {
+		defer wg.Done()
+		vendorsErr = fetchJSON(ctx, vendorsURL, &vendorsEnv)
+	}()
+	wg.Wait()
+	if modelsErr != nil {
+		return nil, nil, fmt.Errorf("models (%s): %w", modelsURL, modelsErr)
+	}
+	if vendorsErr != nil {
+		return nil, nil, fmt.Errorf("vendors (%s): %w", vendorsURL, vendorsErr)
+	}
+	if err := envelopeFailure("models", modelsURL, modelsEnv); err != nil {
+		return nil, nil, err
+	}
+	if err := envelopeFailure("vendors", vendorsURL, vendorsEnv); err != nil {
+		return nil, nil, err
+	}
+	return modelsEnv.Data, vendorsEnv.Data, nil
+}
+
+// envelopeFailure 在清单信封的 success 为 false 时返回点名该清单的错误，并带上上游给出的说明。
+func envelopeFailure[T any](list, url string, env upstreamEnvelope[T]) error {
+	if env.Success {
+		return nil
+	}
+	detail := env.Message
+	if detail == "" {
+		detail = "upstream metadata source reported failure"
+	}
+	return fmt.Errorf("%s (%s): %s", list, url, detail)
+}
+
+// upstreamFetchFailure 按拉取上游失败的样式回应：success 为 false，message 是提示与原因。
+func upstreamFetchFailure(c *gin.Context, err error, locale, modelsURL, vendorsURL string) {
+	c.JSON(http.StatusOK, gin.H{
+		"success":     false,
+		"message":     i18n.T(c, i18n.MsgModelSyncFetchUpstreamFailed) + ": " + err.Error(),
+		"locale":      locale,
+		"source_urls": gin.H{"models_url": modelsURL, "vendors_url": vendorsURL},
+	})
+}
+
+// ensureVendorID 返回名为 vendorName 的供应商的主键：本地已有则复用，否则按上游信息创建。
+// 查询与创建失败时返回错误，由调用方把该模型计入失败列表。
+func ensureVendorID(vendorName string, vendorByName map[string]upstreamVendor, vendorIDCache map[string]int, createdVendors *int) (int, error) {
 	if vendorName == "" {
-		return 0
+		return 0, nil
 	}
 	if id, ok := vendorIDCache[vendorName]; ok {
-		return id
+		return id, nil
 	}
 	var existing vendormetastore.Vendor
-	if err := dbstore.DB.Where("name = ?", vendorName).First(&existing).Error; err == nil {
+	err := dbstore.DB.Where("name = ?", vendorName).First(&existing).Error
+	switch {
+	case err == nil:
 		vendorIDCache[vendorName] = existing.Id
-		return existing.Id
+		return existing.Id, nil
+	case !errors.Is(err, dbstore.ErrNotFound):
+		return 0, err
 	}
 	uv := vendorByName[vendorName]
 	v := &vendormetastore.Vendor{
@@ -260,22 +327,27 @@ func ensureVendorID(vendorName string, vendorByName map[string]upstreamVendor, v
 		Icon:        coalesce(uv.Icon, ""),
 		Status:      chooseStatus(uv.Status, 1),
 	}
-	if err := v.Insert(); err == nil {
-		*createdVendors++
-		vendorIDCache[vendorName] = v.Id
-		return v.Id
+	if err := v.Insert(); err != nil {
+		return 0, err
 	}
-	vendorIDCache[vendorName] = 0
-	return 0
+	*createdVendors++
+	vendorIDCache[vendorName] = v.Id
+	return v.Id, nil
 }
 
 // SyncUpstreamModels 同步上游模型与供应商：
 // - 默认仅创建「未配置模型」
 // - 可通过 overwrite 选择性覆盖更新本地已有模型的字段（前提：sync_official <> 0）
+//
+// 正常跳过的模型计入 skipped_models；因数据库错误没能处理的模型计入 failed，此时以失败回应，
+// message 为 MsgModelSyncPartialFailure，data 照常给出处理结果。
 func SyncUpstreamModels(c *gin.Context) {
 	var req syncRequest
-	// 允许空体
-	_ = c.ShouldBindJSON(&req)
+	// 空请求体等同于没有参数，其余解析错误按参数错误回应
+	if err := jsonx.DecodeJson(c.Request.Body, &req); err != nil && !errors.Is(err, io.EOF) {
+		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
 	// 1) 获取未配置模型列表
 	missing, err := missingmodelstore.GetMissingModels()
 	if err != nil {
@@ -296,6 +368,7 @@ func SyncUpstreamModels(c *gin.Context) {
 				"skipped_models":  []string{},
 				"created_list":    []string{},
 				"updated_list":    []string{},
+				"failed":          []syncFailedModel{},
 				"source": gin.H{
 					"locale":      req.Locale,
 					"models_url":  modelsURL,
@@ -312,37 +385,21 @@ func SyncUpstreamModels(c *gin.Context) {
 	defer cancel()
 
 	modelsURL, vendorsURL := getUpstreamURLs(req.Locale)
-	var vendorsEnv upstreamEnvelope[upstreamVendor]
-	var modelsEnv upstreamEnvelope[upstreamModel]
-	var fetchErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		// vendor 失败不拦截
-		_ = fetchJSON(ctx, vendorsURL, &vendorsEnv)
-	}()
-	go func() {
-		defer wg.Done()
-		if err := fetchJSON(ctx, modelsURL, &modelsEnv); err != nil {
-			fetchErr = err
-		}
-	}()
-	wg.Wait()
-	if fetchErr != nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": i18n.T(c, i18n.MsgModelSyncFetchUpstreamFailed) + ": " + fetchErr.Error(), "locale": req.Locale, "source_urls": gin.H{"models_url": modelsURL, "vendors_url": vendorsURL}})
+	upstreamModels, upstreamVendors, err := fetchUpstreamCatalog(ctx, req.Locale)
+	if err != nil {
+		upstreamFetchFailure(c, err, req.Locale, modelsURL, vendorsURL)
 		return
 	}
 
 	// 建立映射
 	vendorByName := make(map[string]upstreamVendor)
-	for _, v := range vendorsEnv.Data {
+	for _, v := range upstreamVendors {
 		if v.Name != "" {
 			vendorByName[v.Name] = v
 		}
 	}
 	modelByName := make(map[string]upstreamModel)
-	for _, m := range modelsEnv.Data {
+	for _, m := range upstreamModels {
 		if m.ModelName != "" {
 			modelByName[m.ModelName] = m
 		}
@@ -355,9 +412,16 @@ func SyncUpstreamModels(c *gin.Context) {
 	skipped := make([]string, 0)
 	createdList := make([]string, 0)
 	updatedList := make([]string, 0)
+	failed := make([]syncFailedModel, 0)
 
 	// 本地缓存：vendorName -> id
 	vendorIDCache := make(map[string]int)
+
+	// failModel 把因数据库错误而没能处理的模型计入失败列表，并留下错误详情。
+	failModel := func(name string, err error) {
+		common.SysError(fmt.Sprintf("sync upstream models: failed %s: %v", name, err))
+		failed = append(failed, syncFailedModel{ModelName: name, Reason: err.Error()})
+	}
 
 	for _, name := range missing {
 		up, ok := modelByName[name]
@@ -368,15 +432,22 @@ func SyncUpstreamModels(c *gin.Context) {
 
 		// 若本地已存在且设置为不同步，则跳过（极端情况：缺失列表与本地状态不同步时）
 		var existing vendormetastore.Model
-		if err := dbstore.DB.Where("model_name = ?", name).First(&existing).Error; err == nil {
-			if existing.SyncOfficial == 0 {
-				skipped = append(skipped, name)
-				continue
-			}
+		err := dbstore.DB.Where("model_name = ?", name).First(&existing).Error
+		switch {
+		case err == nil && existing.SyncOfficial == 0:
+			skipped = append(skipped, name)
+			continue
+		case err != nil && !errors.Is(err, dbstore.ErrNotFound):
+			failModel(name, err)
+			continue
 		}
 
 		// 确保 vendor 存在
-		vendorID := ensureVendorID(up.VendorName, vendorByName, vendorIDCache, &createdVendors)
+		vendorID, err := ensureVendorID(up.VendorName, vendorByName, vendorIDCache, &createdVendors)
+		if err != nil {
+			failModel(name, err)
+			continue
+		}
 
 		// 创建模型
 		mi := &vendormetastore.Model{
@@ -388,12 +459,12 @@ func SyncUpstreamModels(c *gin.Context) {
 			Status:      chooseStatus(up.Status, 1),
 			NameRule:    up.NameRule,
 		}
-		if err := mi.Insert(); err == nil {
-			createdModels++
-			createdList = append(createdList, name)
-		} else {
-			skipped = append(skipped, name)
+		if err := mi.Insert(); err != nil {
+			failModel(name, err)
+			continue
 		}
+		createdModels++
+		createdList = append(createdList, name)
 	}
 
 	// 4) 处理可选覆盖（更新本地已有模型的差异字段）
@@ -405,7 +476,13 @@ func SyncUpstreamModels(c *gin.Context) {
 				continue
 			}
 			var local vendormetastore.Model
-			if err := dbstore.DB.Where("model_name = ?", ow.ModelName).First(&local).Error; err != nil {
+			err := dbstore.DB.Where("model_name = ?", ow.ModelName).First(&local).Error
+			switch {
+			case errors.Is(err, dbstore.ErrNotFound):
+				// 上游有、本地没有的模型不在覆盖范围内。
+				continue
+			case err != nil:
+				failModel(ow.ModelName, err)
 				continue
 			}
 
@@ -415,10 +492,14 @@ func SyncUpstreamModels(c *gin.Context) {
 			}
 
 			// 映射 vendor
-			newVendorID := ensureVendorID(up.VendorName, vendorByName, vendorIDCache, &createdVendors)
+			newVendorID, err := ensureVendorID(up.VendorName, vendorByName, vendorIDCache, &createdVendors)
+			if err != nil {
+				failModel(ow.ModelName, err)
+				continue
+			}
 
 			// 应用字段覆盖（事务）
-			_ = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+			err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
 				needUpdate := false
 				if containsField(ow.Fields, "icon") {
 					local.Icon = up.Icon
@@ -446,16 +527,25 @@ func SyncUpstreamModels(c *gin.Context) {
 				if err := tx.Save(&local).Error; err != nil {
 					return err
 				}
-				updatedModels++
-				updatedList = append(updatedList, ow.ModelName)
 				return nil
 			})
+			if err != nil {
+				failModel(ow.ModelName, err)
+				continue
+			}
+			updatedModels++
+			updatedList = append(updatedList, ow.ModelName)
 		}
 	}
 
-	audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionUpdate, "同步上游模型", nil, map[string]interface{}{"created": createdModels, "updated": updatedModels})
+	audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionUpdate, "同步上游模型", nil, map[string]interface{}{"created": createdModels, "updated": updatedModels, "failed": failed})
+	message := ""
+	if len(failed) > 0 {
+		message = i18n.T(c, i18n.MsgModelSyncPartialFailure)
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
+		"success": len(failed) == 0,
+		"message": message,
 		"data": gin.H{
 			"created_models":  createdModels,
 			"created_vendors": createdVendors,
@@ -463,6 +553,7 @@ func SyncUpstreamModels(c *gin.Context) {
 			"skipped_models":  skipped,
 			"created_list":    createdList,
 			"updated_list":    updatedList,
+			"failed":          failed,
 			"source": gin.H{
 				"locale":      req.Locale,
 				"models_url":  modelsURL,
@@ -509,36 +600,15 @@ func SyncUpstreamPreview(c *gin.Context) {
 	locale := c.Query("locale")
 	modelsURL, vendorsURL := getUpstreamURLs(locale)
 
-	var vendorsEnv upstreamEnvelope[upstreamVendor]
-	var modelsEnv upstreamEnvelope[upstreamModel]
-	var fetchErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_ = fetchJSON(ctx, vendorsURL, &vendorsEnv)
-	}()
-	go func() {
-		defer wg.Done()
-		if err := fetchJSON(ctx, modelsURL, &modelsEnv); err != nil {
-			fetchErr = err
-		}
-	}()
-	wg.Wait()
-	if fetchErr != nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": i18n.T(c, i18n.MsgModelSyncFetchUpstreamFailed) + ": " + fetchErr.Error(), "locale": locale, "source_urls": gin.H{"models_url": modelsURL, "vendors_url": vendorsURL}})
+	upstreamModels, _, err := fetchUpstreamCatalog(ctx, locale)
+	if err != nil {
+		upstreamFetchFailure(c, err, locale, modelsURL, vendorsURL)
 		return
 	}
 
-	vendorByName := make(map[string]upstreamVendor)
-	for _, v := range vendorsEnv.Data {
-		if v.Name != "" {
-			vendorByName[v.Name] = v
-		}
-	}
 	modelByName := make(map[string]upstreamModel)
-	upstreamNames := make([]string, 0, len(modelsEnv.Data))
-	for _, m := range modelsEnv.Data {
+	upstreamNames := make([]string, 0, len(upstreamModels))
+	for _, m := range upstreamModels {
 		if m.ModelName != "" {
 			modelByName[m.ModelName] = m
 			upstreamNames = append(upstreamNames, m.ModelName)
@@ -548,7 +618,11 @@ func SyncUpstreamPreview(c *gin.Context) {
 	// 2) 本地已有模型
 	var locals []vendormetastore.Model
 	if len(upstreamNames) > 0 {
-		_ = dbstore.DB.Where("model_name IN ? AND sync_official <> 0", upstreamNames).Find(&locals).Error
+		if err := dbstore.DB.Where("model_name IN ? AND sync_official <> 0", upstreamNames).Find(&locals).Error; err != nil {
+			common.SysError("failed to get local models for upstream preview: " + err.Error())
+			previewFailure(c, locale, modelsURL, vendorsURL)
+			return
+		}
 	}
 
 	// 本地 vendor 名称映射
@@ -565,14 +639,23 @@ func SyncUpstreamPreview(c *gin.Context) {
 	idToVendorName := make(map[int]string)
 	if len(vendorIDs) > 0 {
 		var dbVendors []vendormetastore.Vendor
-		_ = dbstore.DB.Where("id IN ?", vendorIDs).Find(&dbVendors).Error
+		if err := dbstore.DB.Where("id IN ?", vendorIDs).Find(&dbVendors).Error; err != nil {
+			common.SysError("failed to get vendor names for upstream preview: " + err.Error())
+			previewFailure(c, locale, modelsURL, vendorsURL)
+			return
+		}
 		for _, v := range dbVendors {
 			idToVendorName[v.Id] = v.Name
 		}
 	}
 
 	// 3) 缺失且上游存在的模型
-	missingList, _ := missingmodelstore.GetMissingModels()
+	missingList, err := missingmodelstore.GetMissingModels()
+	if err != nil {
+		common.SysError("failed to get missing models for upstream preview: " + err.Error())
+		previewFailure(c, locale, modelsURL, vendorsURL)
+		return
+	}
 	var missing []string
 	for _, name := range missingList {
 		if _, ok := modelByName[name]; ok {
@@ -631,5 +714,15 @@ func SyncUpstreamPreview(c *gin.Context) {
 				"vendors_url": vendorsURL,
 			},
 		},
+	})
+}
+
+// previewFailure 按预览接口的失败样式返回：success 为 false，message 是读取本地数据失败的提示。
+func previewFailure(c *gin.Context, locale, modelsURL, vendorsURL string) {
+	c.JSON(http.StatusOK, gin.H{
+		"success":     false,
+		"message":     i18n.T(c, i18n.MsgModelSyncGetModelsFailed),
+		"locale":      locale,
+		"source_urls": gin.H{"models_url": modelsURL, "vendors_url": vendorsURL},
 	})
 }

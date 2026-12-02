@@ -116,7 +116,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		tokenErr = s.increaseTokenQuota(-delta)
 	}
 	if tokenErr != nil {
-		common.SysLog(fmt.Sprintf(
+		common.SysError(fmt.Sprintf(
 			"error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
 			s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error(),
 		))
@@ -149,11 +149,11 @@ func (s *BillingSession) Refund(c *gin.Context) {
 
 	runtime.RelayGo(func() {
 		if err := funding.Refund(); err != nil {
-			common.SysLog("error refunding billing source: " + err.Error())
+			common.SysError("error refunding billing source: " + err.Error())
 		}
 		if tokenConsumed > 0 {
 			if err := s.increaseTokenQuotaByAmount(tokenId, tokenKey, tokenConsumed); err != nil {
-				common.SysLog("error refunding token quota: " + err.Error())
+				common.SysError("error refunding token quota: " + err.Error())
 			}
 		}
 	})
@@ -201,7 +201,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *shared.NookMuxEr
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
 		if s.tokenConsumed > 0 {
 			if rollbackErr := s.increaseTokenQuotaByAmount(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
-				common.SysLog(fmt.Sprintf(
+				common.SysError(fmt.Sprintf(
 					"error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error(),
 				))

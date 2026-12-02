@@ -30,27 +30,28 @@ var removedThirdPartyMultimodalOptionKeys = []string{
 // force a re-run (e.g. after importing legacy data).
 const markerRemovedMultimodalTextMode = "data_migration.removed_multimodal_text_mode.v1.done"
 
-// cleanupRemovedMultimodalTextMode removes the deprecated third-party
-// media-to-text configuration and normalizes channel settings to the remaining
-// MCP URL mode.
+// CleanupRemovedMultimodalTextMode 删除已下线的第三方多模态转文本配置，并把渠道设置里
+// 图片自动转地址的模式归一到仅剩的 MCP URL 模式。经一次性迁移标记只完整执行一次：标记
+// 读取失败时不执行清理；标记落库失败与清理过程中的写入失败同样返回错误，由调用方终止
+// 迁移。主库连接尚未建立时不执行清理，返回错误。
 func CleanupRemovedMultimodalTextMode() error {
 	if dbstore.DB == nil {
-		return nil
+		return mainDatabaseNotConnected("multimodal text-mode cleanup")
 	}
 
-	if optionstore.IsDataMigrationDone(markerRemovedMultimodalTextMode) {
+	done, err := optionstore.IsDataMigrationDone(markerRemovedMultimodalTextMode)
+	if err != nil {
+		return fmt.Errorf("multimodal text-mode cleanup: %w", err)
+	}
+	if done {
 		return nil
 	}
 
 	start := time.Now()
 
 	for _, key := range removedThirdPartyMultimodalOptionKeys {
-		res := dbstore.DB.Delete(&optionstore.Option{Key: key})
-		if res.Error != nil {
-			return fmt.Errorf("remove obsolete option %s failed: %w", key, res.Error)
-		}
-		if res.RowsAffected > 0 {
-			common.SysLog("removed obsolete option: " + key)
+		if err := removeOptionRow(key); err != nil {
+			return err
 		}
 	}
 
@@ -99,7 +100,9 @@ func CleanupRemovedMultimodalTextMode() error {
 	common.SysLog(fmt.Sprintf("multimodal text-mode cleanup: scanned %d channels, normalized %d channels to MCP URL mode in %s",
 		scannedChannels, updatedCount, time.Since(start).Round(time.Millisecond)))
 
-	optionstore.MarkDataMigrationDone(markerRemovedMultimodalTextMode)
+	if err := optionstore.MarkDataMigrationDone(markerRemovedMultimodalTextMode); err != nil {
+		return fmt.Errorf("multimodal text-mode cleanup: %w", err)
+	}
 	return nil
 }
 

@@ -18,12 +18,20 @@ import (
 // re-run (e.g. after importing legacy data).
 const markerRemovedChatPlayground = "data_migration.removed_chat_playground.v1.done"
 
+// CleanupRemovedChatPlaygroundData 删除已下线的聊天广场留在 options 表里的配置行，并清掉各用户
+// setting 里的 sidebar_modules。经一次性迁移标记只完整执行一次：标记读取失败时不执行清理；
+// 标记落库失败与清理过程中的写入失败同样返回错误，由调用方终止迁移。主库连接尚未建立时
+// 不执行清理，返回错误。
 func CleanupRemovedChatPlaygroundData() error {
 	if dbstore.DB == nil {
-		return nil
+		return mainDatabaseNotConnected("chat playground cleanup")
 	}
 
-	if optionstore.IsDataMigrationDone(markerRemovedChatPlayground) {
+	done, err := optionstore.IsDataMigrationDone(markerRemovedChatPlayground)
+	if err != nil {
+		return fmt.Errorf("chat playground cleanup: %w", err)
+	}
+	if done {
 		return nil
 	}
 
@@ -32,16 +40,9 @@ func CleanupRemovedChatPlaygroundData() error {
 	// ---------------------------------------------------------------------
 	// 1) Remove obsolete options: Chats / ChatLink / ChatLink2
 	// ---------------------------------------------------------------------
-	if res := dbstore.DB.Delete(&optionstore.Option{Key: "Chats"}); res.Error != nil {
-		return res.Error
-	} else if res.RowsAffected > 0 {
-		common.SysLog("removed obsolete option: Chats")
-	}
-	for _, k := range []string{"ChatLink", "ChatLink2"} {
-		if res := dbstore.DB.Delete(&optionstore.Option{Key: k}); res.Error != nil {
-			return res.Error
-		} else if res.RowsAffected > 0 {
-			common.SysLog(fmt.Sprintf("removed obsolete option: %s", k))
+	for _, key := range []string{"Chats", "ChatLink", "ChatLink2"} {
+		if err := removeOptionRow(key); err != nil {
+			return err
 		}
 	}
 
@@ -86,7 +87,9 @@ func CleanupRemovedChatPlaygroundData() error {
 	common.SysLog(fmt.Sprintf("chat playground cleanup: scanned %d users, updated %d users.setting in %s",
 		scannedUsers, updatedUsers, time.Since(start).Round(time.Millisecond)))
 
-	optionstore.MarkDataMigrationDone(markerRemovedChatPlayground)
+	if err := optionstore.MarkDataMigrationDone(markerRemovedChatPlayground); err != nil {
+		return fmt.Errorf("chat playground cleanup: %w", err)
+	}
 	return nil
 }
 

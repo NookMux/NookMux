@@ -49,16 +49,32 @@ var (
 	errOriginalPasswordMismatch = errors.New("original password mismatch")
 )
 
-func invalidateSecuritySensitiveUserCaches(userId int) {
-	if userId == 0 {
-		return
-	}
+// invalidateSecuritySensitiveUserCaches 失效用户 userId 的缓存与令牌缓存。出错时记带原因的系统错误日志、回应数据库错误并
+// 返回 false；failure 是系统错误日志里说明失效缓存这一步的文字。
+func invalidateSecuritySensitiveUserCaches(c *gin.Context, userId int, failure string) bool {
 	if err := userstore.InvalidateUserCache(userId); err != nil {
-		common.SysLog(fmt.Sprintf("failed to invalidate user cache for user %d: %v", userId, err))
+		common.SysError(fmt.Sprintf("%s (user %d): %v", failure, userId, err))
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return false
 	}
 	if err := tokenstore.InvalidateUserTokensCache(userId); err != nil {
-		common.SysLog(fmt.Sprintf("failed to invalidate user token cache for user %d: %v", userId, err))
+		common.SysError(fmt.Sprintf("%s (user %d): %v", failure, userId, err))
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return false
 	}
+	return true
+}
+
+// respondUserMissingOrDatabaseError 回应定位或写入用户时返回的错误 err：用户不在库里（没有这一行或已注销）
+// 时回应「用户不存在」，其余错误记下带原因的系统错误日志并回应数据库错误。failure 是系统错误日志里说明
+// 出错的是哪一步的文字。
+func respondUserMissingOrDatabaseError(c *gin.Context, failure string, err error) {
+	if errors.Is(err, dbstore.ErrNotFound) {
+		httpapi.ApiErrorI18n(c, i18n.MsgUserNotExists)
+		return
+	}
+	common.SysError(failure + ": " + err.Error())
+	httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 }
 
 func addWouldOverflowInt(base int, delta int) bool {
@@ -122,7 +138,7 @@ func Login(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, dbstore.ErrDatabase):
-			common.SysLog(fmt.Sprintf("Login database error for user %s: %v", username, err))
+			common.SysError(fmt.Sprintf("Login database error for user %s: %v", username, err))
 			httpapi.ApiErrorI18n(c, i18n.MsgUserLoginUnavailable)
 		case errors.Is(err, dbstore.ErrUserEmptyCredentials):
 			httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
@@ -135,7 +151,7 @@ func Login(c *gin.Context) {
 	// 检查是否启用2FA；查询失败按失败关闭处理，防止数据库故障时绕过 2FA 直接签发会话
 	twoFAEnabled, err := twofastore.IsTwoFAEnabled(user.Id)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("Login 2FA status error for user %s: %v", username, err))
+		common.SysError(fmt.Sprintf("Login 2FA status error for user %s: %v", username, err))
 		httpapi.ApiErrorI18n(c, i18n.MsgUserLoginUnavailable)
 		return
 	}
@@ -147,6 +163,7 @@ func Login(c *gin.Context) {
 		session.Set("pending_2fa_set_at", time.Now().Unix())
 		err := session.Save()
 		if err != nil {
+			common.SysError("failed to save pending 2fa session: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
 			return
 		}
@@ -177,6 +194,7 @@ func SetupLogin(user *userstore.User, c *gin.Context) {
 	session.Set("auth_version", user.AuthVersion)
 	err := session.Save()
 	if err != nil {
+		common.SysError("failed to save login session: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
 		return
 	}
@@ -253,20 +271,28 @@ func Register(c *gin.Context) {
 	exist, err := userstore.CheckUserExistOrDeleted(user.Username, user.Email)
 	if err != nil {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
-		common.SysLog(fmt.Sprintf("CheckUserExistOrDeleted error: %v", err))
+		common.SysError(fmt.Sprintf("CheckUserExistOrDeleted error: %v", err))
 		return
 	}
 	if exist {
 		httpapi.ApiErrorI18n(c, i18n.MsgUserExists)
 		return
 	}
-	affCode := user.AffCode // this code is the inviter's code, not the user's own code
-	inviterId, _ := userstore.GetUserIdByAffCode(affCode)
+	// 邀请码是邀请人的邀请码，不是用户自己的：为空或未匹配到用户时按无邀请人注册，
+	// 归属查询失败时中止注册，不留下缺少邀请人的账号。新用户行与它的邀请人、注册赠送在同一个事务里写入。
+	inviterId := 0
+	if affCode := user.AffCode; affCode != "" {
+		inviterId, err = userstore.GetUserIdByAffCode(affCode)
+		if err != nil && !errors.Is(err, dbstore.ErrNotFound) {
+			common.SysError("failed to get inviter by aff code: " + err.Error())
+			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
+	}
 	cleanUser := userstore.User{
 		Username:    user.Username,
 		Password:    user.Password,
 		DisplayName: user.Username,
-		InviterId:   inviterId,
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
 	}
 	if common.EmailVerificationEnabled {
@@ -278,23 +304,17 @@ func Register(c *gin.Context) {
 		return
 	}
 
-	// 获取插入后的用户ID
-	var insertedUser userstore.User
-	if err := dbstore.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgUserRegisterFailed)
-		return
-	}
 	// 生成默认令牌
 	if shared.GenerateDefaultToken {
 		key, err := tokenstore.GenerateFullTokenKey()
 		if err != nil {
 			httpapi.ApiErrorI18n(c, i18n.MsgUserDefaultTokenFailed)
-			common.SysLog("failed to generate token key: " + err.Error())
+			common.SysError("failed to generate token key: " + err.Error())
 			return
 		}
 		// 生成默认令牌
 		token := tokenstore.Token{
-			UserId:             insertedUser.Id, // 使用插入后的用户ID
+			UserId:             cleanUser.Id, // 建号返回的用户带主键
 			Name:               cleanUser.Username + "的初始令牌",
 			Key:                key,
 			CreatedTime:        common.GetTimestamp(),
@@ -308,6 +328,7 @@ func Register(c *gin.Context) {
 			token.Group = "auto"
 		}
 		if err := token.Insert(); err != nil {
+			common.SysError("failed to insert default token: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgUserDefaultTokenFailed)
 			return
 		}
@@ -381,8 +402,7 @@ func GetUser(c *gin.Context) {
 	}
 	user, err := userstore.GetUserById(id, false)
 	if err != nil {
-		common.SysError("failed to get user by id: " + err.Error())
-		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		respondUserMissingOrDatabaseError(c, "failed to get user by id", err)
 		return
 	}
 	myRole := c.GetInt("role")
@@ -404,13 +424,19 @@ func GenerateAccessToken(c *gin.Context) {
 	key, err := common.GenerateRandomKey(29 + randI)
 	if err != nil {
 		httpapi.ApiErrorI18n(c, i18n.MsgGenerateFailed)
-		common.SysLog("failed to generate key: " + err.Error())
+		common.SysError("failed to generate key: " + err.Error())
 		return
 	}
 
 	// 查重使用独立对象，避免把当前用户快照覆盖成撞号记录。
 	var conflict userstore.User
-	if dbstore.DB.Where("access_token = ?", key).First(&conflict).RowsAffected != 0 {
+	taken, err := dbstore.RecordExist(dbstore.DB.Where("access_token = ?", key).First(&conflict).Error)
+	if err != nil {
+		common.SysError("failed to check access token conflict: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	if taken {
 		httpapi.ApiErrorI18n(c, i18n.MsgUuidDuplicate)
 		return
 	}
@@ -449,6 +475,10 @@ func TransferAffQuota(c *gin.Context) {
 	if err != nil {
 		msg := i18n.ResolveContextError(c, err, i18n.MsgDatabaseError)
 		httpapi.ApiErrorI18n(c, i18n.MsgUserTransferFailed, map[string]any{"Error": msg})
+		return
+	}
+	// 划转已落库：失效该用户的缓存与令牌缓存，新余额对后续请求可见。
+	if !invalidateSecuritySensitiveUserCaches(c, id, "failed to invalidate user caches after transferring invite quota") {
 		return
 	}
 	httpapi.ApiSuccessI18n(c, i18n.MsgUserTransferSuccess, nil)
@@ -546,7 +576,13 @@ func GetUserModels(c *gin.Context) {
 	groups := domaingroup.GetUserUsableGroups(user.Group)
 	var models []string
 	for group := range groups {
-		for _, g := range channelstore.GetGroupEnabledModels(group) {
+		groupModels, err := channelstore.GetGroupEnabledModels(group)
+		if err != nil {
+			common.SysError("failed to get enabled models of group " + group + ": " + err.Error())
+			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
+		for _, g := range groupModels {
 			if !common.StringsContains(models, g) {
 				models = append(models, g)
 			}
@@ -589,8 +625,7 @@ func UpdateUser(c *gin.Context) {
 	}
 	originUser, err := userstore.GetUserById(req.Id, false)
 	if err != nil {
-		common.SysError("failed to get user by id: " + err.Error())
-		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		respondUserMissingOrDatabaseError(c, "failed to get user by id", err)
 		return
 	}
 	quota := originUser.Quota
@@ -627,24 +662,33 @@ func UpdateUser(c *gin.Context) {
 		updatedUser.Password = "" // rollback to what it should be
 	}
 	updatePassword := updatedUser.Password != ""
-	if err := updatedUser.Edit(updatePassword); err != nil {
-		common.SysError("failed to edit user: " + err.Error())
-		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+	// 资料写入与重置口令时的凭证版本号递增在同一个事务里完成，任一步失败整体回滚。
+	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if editErr := updatedUser.EditTx(tx, updatePassword); editErr != nil {
+			return fmt.Errorf("edit user failed: %w", editErr)
+		}
+		if updatePassword {
+			if bumpErr := userstore.BumpAuthVersionTx(tx, updatedUser.Id); bumpErr != nil {
+				return fmt.Errorf("failed to bump auth version after admin password reset: %w", bumpErr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		respondUserMissingOrDatabaseError(c, "failed to edit user", err)
 		return
 	}
-	if updatePassword {
-		// 凭证变更：失效该用户全部既有会话（全端强制下线）。
-		if err := userstore.BumpAuthVersion(updatedUser.Id); err != nil {
-			common.SysError("failed to bump auth version after admin password reset: " + err.Error())
-		}
-	}
-	invalidateSecuritySensitiveUserCaches(updatedUser.Id)
+	// 事务已提交：操作日志与审计日志先记录，再失效该用户的缓存与既有会话。
 	if originUser.Quota != updatedUser.Quota {
 		userstore.RecordLog(originUser.Id, logstore.LogTypeManage, fmt.Sprintf("管理员将用户额度从 %s修改为 %s", log.LogQuota(originUser.Quota), log.LogQuota(updatedUser.Quota)))
 	}
 	audit.RecordAudit(c, auditstore.AuditModuleUser, auditstore.AuditActionUpdate, "修改用户: "+updatedUser.Username,
 		map[string]interface{}{"id": originUser.Id, "username": originUser.Username, "display_name": originUser.DisplayName, "role": originUser.Role, "status": originUser.Status, "quota": originUser.Quota, "group": originUser.Group},
 		map[string]interface{}{"id": updatedUser.Id, "username": updatedUser.Username, "display_name": updatedUser.DisplayName, "role": updatedUser.Role, "quota": updatedUser.Quota, "group": updatedUser.Group, "remark": updatedUser.Remark})
+	if !invalidateSecuritySensitiveUserCaches(c, updatedUser.Id, "failed to invalidate user caches after admin updating user") {
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -690,18 +734,27 @@ func UpdateSelf(c *gin.Context) {
 		}
 		return
 	}
-	if err := cleanUser.Update(updatePassword); err != nil {
+	// 资料写入与改密时的凭证版本号递增在同一个事务里完成，任一步失败整体回滚。
+	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if updateErr := cleanUser.UpdateTx(tx, updatePassword); updateErr != nil {
+			return fmt.Errorf("update user failed: %w", updateErr)
+		}
+		if updatePassword {
+			if bumpErr := userstore.BumpAuthVersionTx(tx, cleanUser.Id); bumpErr != nil {
+				return fmt.Errorf("failed to bump auth version after self password change: %w", bumpErr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		common.SysError("failed to update user: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	if updatePassword {
-		// 凭证变更：失效该用户全部既有会话（全端强制下线）。
-		if err := userstore.BumpAuthVersion(cleanUser.Id); err != nil {
-			common.SysError("failed to bump auth version: " + err.Error())
-		}
+	// 事务已提交：失效该用户的缓存，凭证版本号的新值对后续请求可见，既有会话随之失效。
+	if !invalidateSecuritySensitiveUserCaches(c, cleanUser.Id, "failed to invalidate user caches after self update") {
+		return
 	}
-	invalidateSecuritySensitiveUserCaches(cleanUser.Id)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -740,8 +793,7 @@ func DeleteUser(c *gin.Context) {
 	}
 	originUser, err := userstore.GetUserById(id, false)
 	if err != nil {
-		common.SysError("failed to get user by id: " + err.Error())
-		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		respondUserMissingOrDatabaseError(c, "failed to get user by id", err)
 		return
 	}
 	myRole := c.GetInt("role")
@@ -768,9 +820,12 @@ func DeleteUser(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	invalidateSecuritySensitiveUserCaches(id)
+	// 事务已提交：审计日志先记录，再失效该用户的缓存与既有会话。
 	audit.RecordAudit(c, auditstore.AuditModuleUser, auditstore.AuditActionDelete, "删除用户: "+originUser.Username,
 		map[string]interface{}{"id": originUser.Id, "username": originUser.Username, "display_name": originUser.DisplayName, "role": originUser.Role, "status": originUser.Status}, nil)
+	if !invalidateSecuritySensitiveUserCaches(c, id, "failed to invalidate user caches after admin deleting user") {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -779,20 +834,27 @@ func DeleteUser(c *gin.Context) {
 
 func DeleteSelf(c *gin.Context) {
 	id := c.GetInt("id")
-	user, _ := userstore.GetUserById(id, false)
+	user, err := userstore.GetUserById(id, false)
+	if err != nil {
+		common.SysError("failed to get user by id: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 
 	if user.Role == common.RoleRootUser {
 		httpapi.ApiErrorI18n(c, i18n.MsgUserCannotDeleteRootUser)
 		return
 	}
 
-	err := userstore.DeleteUserById(id)
-	if err != nil {
+	if err := userstore.SoftDeleteUserByIdTx(dbstore.DB, id); err != nil {
 		common.SysError("failed to delete user: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	invalidateSecuritySensitiveUserCaches(id)
+	// 软删除已落库：失效该用户的缓存与令牌缓存，既有会话随之失效。
+	if !invalidateSecuritySensitiveUserCaches(c, id, "failed to invalidate user caches after self deletion") {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -866,12 +928,22 @@ func ManageUser(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgUserBanRemarkTooLong)
 		return
 	}
+	// 零主键不构成查询条件，会取到主键最小的一行，按参数错误拒绝。
+	if req.Id <= 0 {
+		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
 	user := userstore.User{
 		Id: req.Id,
 	}
 	// Fill attributes
-	dbstore.DB.Unscoped().Where(&user).First(&user)
-	if user.Id == 0 {
+	exists, err := dbstore.RecordExist(dbstore.DB.Unscoped().Where(&user).First(&user).Error)
+	if err != nil {
+		common.SysError("failed to get user by id: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	if !exists {
 		httpapi.ApiErrorI18n(c, i18n.MsgUserNotExists)
 		return
 	}
@@ -906,15 +978,34 @@ func ManageUser(c *gin.Context) {
 			httpapi.ApiErrorI18n(c, i18n.MsgUserCannotDeleteRootUser)
 			return
 		}
-		if err := user.Delete(); err != nil {
+		// 递增凭证版本号与软删除在同一个事务里完成，任一步失败整体回滚。凭证版本号先于软删除写入：
+		// 用户行被软删除之后，带软删除条件的更新不再命中它。
+		err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+			if bumpErr := userstore.BumpAuthVersionTx(tx, user.Id); bumpErr != nil {
+				return fmt.Errorf("failed to bump auth version for user deletion: %w", bumpErr)
+			}
+			if deleteErr := userstore.SoftDeleteUserByIdTx(tx, user.Id); deleteErr != nil {
+				return fmt.Errorf("delete user failed: %w", deleteErr)
+			}
+			return nil
+		})
+		if err != nil {
 			common.SysError("failed to delete user: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 			return
 		}
-		// 凭证面收敛：被删用户的全部会话立即失效。
-		if err := userstore.BumpAuthVersion(user.Id); err != nil {
-			common.SysError("failed to bump auth version after user deletion: " + err.Error())
+		// 事务已提交：审计日志先记录，再失效该用户的缓存与既有会话。
+		audit.RecordAudit(c, auditstore.AuditModuleUser, auditstore.AuditActionDelete, "管理用户: "+req.Action, nil,
+			map[string]interface{}{"username": user.Username, "action": req.Action, "remark": user.Remark})
+		if !invalidateSecuritySensitiveUserCaches(c, user.Id, "failed to invalidate user caches after user deletion") {
+			return
 		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data":    userstore.User{Role: user.Role, Status: user.Status},
+		})
+		return
 	case "promote":
 		if myRole != common.RoleRootUser {
 			httpapi.ApiErrorI18n(c, i18n.MsgUserAdminCannotPromote)
@@ -940,6 +1031,7 @@ func ManageUser(c *gin.Context) {
 			httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 			return
 		}
+		// 额度写入只写库：用户缓存与令牌缓存在操作日志与审计日志之后失效一次。
 		originQuota := user.Quota
 		switch req.Mode {
 		case "add":
@@ -947,7 +1039,7 @@ func ManageUser(c *gin.Context) {
 				httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 				return
 			}
-			if err := userstore.IncreaseUserQuota(user.Id, req.Value); err != nil {
+			if err := userstore.IncreaseUserQuotaTx(dbstore.DB, user.Id, req.Value); err != nil {
 				common.SysError("failed to increase user quota: " + err.Error())
 				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 				return
@@ -958,7 +1050,7 @@ func ManageUser(c *gin.Context) {
 				httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 				return
 			}
-			if err := userstore.DecreaseUserQuota(user.Id, req.Value); err != nil {
+			if err := userstore.DecreaseUserQuotaTx(dbstore.DB, user.Id, req.Value); err != nil {
 				common.SysError("failed to decrease user quota: " + err.Error())
 				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 				return
@@ -981,10 +1073,12 @@ func ManageUser(c *gin.Context) {
 			return
 		}
 		userstore.RecordLog(user.Id, logstore.LogTypeManage, fmt.Sprintf("管理员调整用户额度从 %s 到 %s", log.LogQuota(originQuota), log.LogQuota(user.Quota)))
-		invalidateSecuritySensitiveUserCaches(user.Id)
 		audit.RecordAudit(c, auditstore.AuditModuleUser, auditstore.AuditActionUpdate, "管理用户: 调整额度",
 			map[string]interface{}{"id": user.Id, "username": user.Username, "quota": originQuota},
 			map[string]interface{}{"id": user.Id, "username": user.Username, "quota": user.Quota, "mode": req.Mode, "value": req.Value})
+		if !invalidateSecuritySensitiveUserCaches(c, user.Id, "failed to invalidate user caches after admin adjusting user quota") {
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
 			"message": "",
@@ -998,21 +1092,18 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 
-	if err := user.Update(false); err != nil {
-		common.SysError("failed to update user: " + err.Error())
-		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+	if err := user.UpdateTx(dbstore.DB, false); err != nil {
+		respondUserMissingOrDatabaseError(c, "failed to update user", err)
 		return
-	}
-	invalidateSecuritySensitiveUserCaches(user.Id)
-	auditAction := auditstore.AuditActionUpdate
-	if req.Action == "delete" {
-		auditAction = auditstore.AuditActionDelete
 	}
 	var auditBefore map[string]interface{}
 	if req.Action == "disable" {
 		auditBefore = map[string]interface{}{"username": user.Username, "remark": originRemark}
 	}
-	audit.RecordAudit(c, auditstore.AuditModuleUser, auditAction, "管理用户: "+req.Action, auditBefore, map[string]interface{}{"username": user.Username, "action": req.Action, "remark": user.Remark})
+	audit.RecordAudit(c, auditstore.AuditModuleUser, auditstore.AuditActionUpdate, "管理用户: "+req.Action, auditBefore, map[string]interface{}{"username": user.Username, "action": req.Action, "remark": user.Remark})
+	if !invalidateSecuritySensitiveUserCaches(c, user.Id, "failed to invalidate user caches after admin managing user") {
+		return
+	}
 	clearUser := userstore.User{
 		Role:   user.Role,
 		Status: user.Status,
@@ -1055,8 +1146,14 @@ func EmailBind(c *gin.Context) {
 		return
 	}
 	// 绑定前复查邮箱占用（验证码申请与绑定之间存在时间窗）；
-	// 撞占用时明确拒绝，而非依赖验证码流程兜底。
-	if userstore.IsEmailAlreadyTaken(email) {
+	// 撞占用时明确拒绝，而非依赖验证码流程兜底；复查出错时按数据库错误返回，不绑定。
+	taken, err := userstore.IsEmailAlreadyTaken(email)
+	if err != nil {
+		common.SysError("failed to check email: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	if taken {
 		httpapi.ApiErrorI18n(c, i18n.MsgMiscEmailTaken)
 		return
 	}
@@ -1069,7 +1166,9 @@ func EmailBind(c *gin.Context) {
 	}
 	if statusCheck.Status != common.UserStatusEnabled {
 		session.Clear()
-		_ = session.Save()
+		if err := session.Save(); err != nil {
+			common.SysError("clear session of disabled user during email bind failed: " + err.Error())
+		}
 		httpapi.ApiErrorI18n(c, i18n.MsgUserBanned)
 		return
 	}
@@ -1078,7 +1177,9 @@ func EmailBind(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	invalidateSecuritySensitiveUserCaches(id)
+	if !invalidateSecuritySensitiveUserCaches(c, id, "failed to invalidate user caches after binding email") {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1298,7 +1399,9 @@ func UpdateUserSetting(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgUpdateFailed)
 		return
 	}
-	invalidateSecuritySensitiveUserCaches(userId)
+	if !invalidateSecuritySensitiveUserCaches(c, userId, "failed to invalidate user caches after updating user setting") {
+		return
+	}
 
 	httpapi.ApiSuccessI18n(c, i18n.MsgSettingSaved, nil)
 }

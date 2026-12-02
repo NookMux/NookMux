@@ -76,7 +76,9 @@ func TestBackfillLogChannelNamesWritesSnapshots(t *testing.T) {
 	if err := dbstore.DB.Where(&optionstore.Option{Key: logChannelNameBackfillMarker}).Delete(&optionstore.Option{}).Error; err != nil {
 		t.Fatalf("clear marker before backfill: %v", err)
 	}
-	backfillLogChannelNames()
+	if err := backfillLogChannelNames(); err != nil {
+		t.Fatalf("backfillLogChannelNames 失败: %v", err)
+	}
 
 	assertSnapshot := func(id int, want string) {
 		t.Helper()
@@ -122,7 +124,9 @@ func TestBackfillLogChannelNamesSkipsWhenMarkerSet(t *testing.T) {
 	if err := dbstore.DB.Create(&optionstore.Option{Key: logChannelNameBackfillMarker, Value: "true"}).Error; err != nil {
 		t.Fatalf("seed marker: %v", err)
 	}
-	backfillLogChannelNames()
+	if err := backfillLogChannelNames(); err != nil {
+		t.Fatalf("backfillLogChannelNames 失败: %v", err)
+	}
 
 	var stored logstore.Log
 	if err := dbstore.LOG_DB.First(&stored, l.Id).Error; err != nil {

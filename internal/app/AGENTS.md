@@ -14,6 +14,7 @@
 
 - 本层仅做依赖装配与生命周期管理，严禁侵入业务逻辑或反向依赖业务控制器。
 - 启动顺序变更必须逐项核对依赖链：确保按照数据库连接与迁移 → 配置热更新 → 渠道缓存预热 → i18n 翻译注入 → 系统监控启动的时序执行。
+- 启动期的数据库迁移与日志回填（`dbmigrate.InitDB` / `InitLogDB`）、初始化状态检查与配置加载（`loadConfiguration`：`optionstore.CheckSetup`、`InitOptionMap`）、定价缓存加载（`pricingstore.RefreshPricing`）、动态倍率缓存加载（`loadDynamicRatioCache`）与渠道缓存预热（`warmChannelCache`）任一步出错都终止启动（`Bootstrap` 返回错误，或 `Run` 以退出码 1 结束），不得只记日志后继续启动。
 - 分析脚本注入必须保持占位符替换语义，严禁破坏 `/v1`、`/api` 等后端路由的独立性，避免被前端静态路由吞掉。
 - 修改前端嵌入资产载体时，需同步检查 `web/embed.go`、`web/dist/index.html` 及 `internal/httpapi/router/web_router.go`。
 

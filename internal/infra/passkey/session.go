@@ -12,6 +12,8 @@ import (
 
 var errSessionNotFound = errors.New("Passkey 会话不存在或已过期")
 
+// SaveSessionData 把 WebAuthn 仪式数据 data 存进会话的 key 下并保存；data 为 nil 时删除 key 下的数据。
+// 保存没有成功时返回会话存储的错误。
 func SaveSessionData(c *gin.Context, key string, data *webauthn.SessionData) error {
 	session := sessions.Default(c)
 	if data == nil {
@@ -26,6 +28,8 @@ func SaveSessionData(c *gin.Context, key string, data *webauthn.SessionData) err
 	return session.Save()
 }
 
+// PopSessionData 取走会话里 key 下的 WebAuthn 仪式数据，每份仪式数据只可用一次。key 下没有数据时返回
+// errSessionNotFound；删除没能保存进会话时返回会话存储的错误，不交出仪式数据。
 func PopSessionData(c *gin.Context, key string) (*webauthn.SessionData, error) {
 	session := sessions.Default(c)
 	raw := session.Get(key)
@@ -33,7 +37,9 @@ func PopSessionData(c *gin.Context, key string) (*webauthn.SessionData, error) {
 		return nil, errSessionNotFound
 	}
 	session.Delete(key)
-	_ = session.Save()
+	if err := session.Save(); err != nil {
+		return nil, err
+	}
 	var data webauthn.SessionData
 	switch value := raw.(type) {
 	case string:

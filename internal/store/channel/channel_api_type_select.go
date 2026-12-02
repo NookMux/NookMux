@@ -7,9 +7,26 @@ import (
 	"github.com/NookMux/NookMux/internal/config/ratio"
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 	"math/rand"
 	"sort"
 )
+
+// enabledAbilityOnEnabledChannelCondition 返回「分组 group 下模型 model 的启用能力，且渠道本身
+// 启用、类型属于 allowedTypes」的查询条件与参数，供连接 channels 表的查询使用。group、model 都是
+// 保留字列：前者取 dbstore.CommonGroupCol 的引用形式，后者经占位符交给方言引用，两者都限定在
+// abilities 表上。
+func enabledAbilityOnEnabledChannelCondition(group string, model string, allowedTypes []int) (string, []any) {
+	return "abilities." + dbstore.CommonGroupCol + " = ? AND ? = ? AND abilities.enabled = ? AND channels.status = ? AND channels.type IN (?)",
+		[]any{
+			group,
+			clause.Column{Table: "abilities", Name: abilityModelColumn},
+			model,
+			true,
+			common.ChannelStatusEnabled,
+			allowedTypes,
+		}
+}
 
 type RandomSatisfiedChannelByAPITypeParams struct {
 	Group     string
@@ -205,13 +222,12 @@ func getChannelByAPITypeDBWithModelName(q channelByAPITypeDBQuery) (*Channel, er
 	}
 	priorityToUse := priorities[retryIndex]
 
+	condition, args := enabledAbilityOnEnabledChannelCondition(q.group, q.modelName, q.allowedTypes)
 	var abilities []Ability
 	err = dbstore.DB.Model(&Ability{}).
 		Select("abilities.*").
 		Joins("JOIN channels ON channels.id = abilities.channel_id").
-		Where("abilities."+dbstore.CommonGroupCol+" = ? AND abilities.model = ? AND abilities.enabled = ? AND abilities.priority = ? AND channels.status = ? AND channels.type IN (?)",
-			q.group, q.modelName, true, priorityToUse, common.ChannelStatusEnabled, q.allowedTypes,
-		).
+		Where(condition+" AND abilities.priority = ?", append(args, priorityToUse)...).
 		Order("weight DESC").
 		Find(&abilities).Error
 	if err != nil {
@@ -235,13 +251,12 @@ func getChannelByAPITypeDBWithModelName(q channelByAPITypeDBQuery) (*Channel, er
 }
 
 func listPrioritiesByAPIType(group string, modelName string, allowedTypes []int) ([]int, error) {
+	condition, args := enabledAbilityOnEnabledChannelCondition(group, modelName, allowedTypes)
 	var priorities []int
 	err := dbstore.DB.Model(&Ability{}).
 		Select("DISTINCT(abilities.priority)").
 		Joins("JOIN channels ON channels.id = abilities.channel_id").
-		Where("abilities."+dbstore.CommonGroupCol+" = ? AND abilities.model = ? AND abilities.enabled = ? AND channels.status = ? AND channels.type IN (?)",
-			group, modelName, true, common.ChannelStatusEnabled, allowedTypes,
-		).
+		Where(condition, args...).
 		Order("abilities.priority DESC").
 		Pluck("abilities.priority", &priorities).Error
 	return priorities, err

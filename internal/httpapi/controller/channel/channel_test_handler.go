@@ -48,10 +48,13 @@ const (
 	channelTestToolNotSupported = i18n.MsgChannelTestToolNotSupported
 )
 
+// testResult 是一次渠道测试的结果。requestSent 为 true 表示测试请求已经发往上游，此后的成功与
+// 失败都反映上游的表现；为 false 表示测试在发请求之前就结束了，localErr 给出原因。
 type testResult struct {
 	context     *gin.Context
 	localErr    error
 	newAPIError *shared.NookMuxError
+	requestSent bool
 }
 
 type channelTestPrompt struct {
@@ -187,7 +190,12 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("channel", channel.Type)
 	c.Set("base_url", channel.GetBaseURL())
-	group, _ := userstore.GetUserGroup(testUserID, false)
+	group, err := userstore.GetUserGroup(testUserID, false)
+	if err != nil {
+		return testResult{
+			localErr: err,
+		}
+	}
 	c.Set("group", group)
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, testModel)
@@ -452,6 +460,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 			context:     c,
 			localErr:    err,
 			newAPIError: shared.NewOpenAIError(err, shared.ErrorCodeDoRequestFailed, http.StatusInternalServerError),
+			requestSent: true,
 		}
 	}
 	var httpResp *http.Response
@@ -473,6 +482,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 				context:     c,
 				localErr:    err,
 				newAPIError: shared.NewOpenAIError(err, shared.ErrorCodeBadResponse, http.StatusInternalServerError),
+				requestSent: true,
 			}
 		}
 	}
@@ -482,6 +492,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 			context:     c,
 			localErr:    respErr,
 			newAPIError: respErr,
+			requestSent: true,
 		}
 	}
 	usage, usageErr := coerceTestUsage(usageA, isStream, info.GetEstimatePromptTokens())
@@ -490,6 +501,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 			context:     c,
 			localErr:    usageErr,
 			newAPIError: shared.NewOpenAIError(usageErr, shared.ErrorCodeBadResponseBody, http.StatusInternalServerError),
+			requestSent: true,
 		}
 	}
 	result := w.Result()
@@ -499,6 +511,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 			context:     c,
 			localErr:    err,
 			newAPIError: shared.NewOpenAIError(err, shared.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError),
+			requestSent: true,
 		}
 	}
 	if bodyErr := detectErrorFromTestResponseBody(respBody); bodyErr != nil {
@@ -506,6 +519,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 			context:     c,
 			localErr:    bodyErr,
 			newAPIError: shared.NewOpenAIError(bodyErr, shared.ErrorCodeBadResponseBody, http.StatusInternalServerError),
+			requestSent: true,
 		}
 	}
 	if validateErr := validateChannelTestResponse(c, respBody, testPrompt); validateErr != nil {
@@ -513,6 +527,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 			context:     c,
 			localErr:    validateErr,
 			newAPIError: shared.NewError(validateErr, classifyChannelTestValidationError(validateErr, testPrompt)),
+			requestSent: true,
 		}
 	}
 	info.SetEstimatePromptTokens(usage.PromptTokens)
@@ -555,6 +570,7 @@ func testChannelWithLang(lang string, channel *channelstore.Channel, testUserID 
 		context:     c,
 		localErr:    nil,
 		newAPIError: nil,
+		requestSent: true,
 	}
 }
 
@@ -1511,8 +1527,16 @@ func TestChannel(c *gin.Context) {
 	}
 	testModel := c.Query("model")
 	endpointType := c.Query("endpoint_type")
-	isStream, _ := strconv.ParseBool(c.Query("stream"))
-	isTool, _ := strconv.ParseBool(c.Query("tool"))
+	isStream, err := strconv.ParseBool(c.DefaultQuery("stream", "false"))
+	if err != nil {
+		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	isTool, err := strconv.ParseBool(c.DefaultQuery("tool", "false"))
+	if err != nil {
+		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
 	testUserID, err := resolveChannelTestUserID(c)
 	if err != nil {
 		common.SysError("failed to resolve channel test user: " + err.Error())
@@ -1540,6 +1564,51 @@ func TestChannel(c *gin.Context) {
 	writeChannelTestJSON(c, true, "", "", consumedTime)
 }
 
+// settleChannelTest 把一次渠道测试的结果落到渠道上。
+//
+// 请求发出之前就结束的测试（result.requestSent 为 false）不反映上游的表现：渠道状态、响应时间与
+// 测试时间都保持不变，只记一条含渠道号、名称与原因的系统日志。
+// 请求发出之后，失败的按自动禁用规则处理，成功的按自动启用规则处理，并记录响应时间；
+// disableThreshold 是触发自动禁用的响应时间上限（毫秒）。
+func settleChannelTest(channel *channelstore.Channel, result testResult, milliseconds int64, lang string, disableThreshold int64) {
+	if !result.requestSent {
+		common.SysError(fmt.Sprintf("channel test not sent: channel_id=%d name=%s err=%v", channel.Id, channel.Name, result.localErr))
+		return
+	}
+
+	isChannelEnabled := channel.Status == common.ChannelStatusEnabled
+	shouldBanChannel := false
+	newAPIError := result.newAPIError
+	// request error disables the channel
+	if newAPIError != nil {
+		shouldBanChannel = domainchannel.ShouldDisableChannel(channel.Type, result.newAPIError)
+	}
+
+	// 当错误检查通过，才检查响应时间
+	if common.AutomaticDisableChannelEnabled && !shouldBanChannel {
+		if milliseconds > disableThreshold {
+			err := fmt.Errorf("%s", i18n.Translate(lang, i18n.MsgChannelResponseTimeExceeded, map[string]any{
+				"Response":  fmt.Sprintf("%.2f", float64(milliseconds)/1000.0),
+				"Threshold": fmt.Sprintf("%.2f", float64(disableThreshold)/1000.0),
+			}))
+			newAPIError = shared.NewOpenAIError(err, shared.ErrorCodeChannelResponseTimeExceeded, http.StatusRequestTimeout)
+			shouldBanChannel = true
+		}
+	}
+
+	// disable channel
+	if isChannelEnabled && shouldBanChannel && channel.GetAutoBan() {
+		relaycontroller.ProcessChannelError(result.context, *domainchannel.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, httpapi.GetContextKeyString(result.context, common.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
+	}
+
+	// enable channel
+	if !isChannelEnabled && domainchannel.ShouldEnableChannel(newAPIError, channel.Status) {
+		domainchannel.EnableChannel(channel.Id, httpapi.GetContextKeyString(result.context, common.ContextKeyChannelKey), channel.Name, lang)
+	}
+
+	channel.UpdateResponseTime(milliseconds)
+}
+
 var testAllChannelsLock sync.Mutex
 var testAllChannelsRunning bool = false
 
@@ -1549,6 +1618,12 @@ func testAllChannels(c *gin.Context, notify bool) error {
 		return err
 	}
 
+	channels, err := channelstore.GetAllChannels(0, 0, true, false)
+	if err != nil {
+		return err
+	}
+
+	// 渠道读取成功之后才登记「正在运行」：登记之前的失败不留运行状态，下一次请求照常发起
 	testAllChannelsLock.Lock()
 	if testAllChannelsRunning {
 		testAllChannelsLock.Unlock()
@@ -1556,10 +1631,7 @@ func testAllChannels(c *gin.Context, notify bool) error {
 	}
 	testAllChannelsRunning = true
 	testAllChannelsLock.Unlock()
-	channels, getChannelErr := channelstore.GetAllChannels(0, 0, true, false)
-	if getChannelErr != nil {
-		return getChannelErr
-	}
+
 	var disableThreshold = int64(common.ChannelDisableThreshold * 1000)
 	if disableThreshold == 0 {
 		disableThreshold = 10000000 // a impossible value
@@ -1576,42 +1648,9 @@ func testAllChannels(c *gin.Context, notify bool) error {
 		}()
 
 		for _, channel := range channels {
-			isChannelEnabled := channel.Status == common.ChannelStatusEnabled
 			tik := time.Now()
 			result := testChannelWithLang(lang, channel, testUserID, "", "", false, false)
-			tok := time.Now()
-			milliseconds := tok.Sub(tik).Milliseconds()
-
-			shouldBanChannel := false
-			newAPIError := result.newAPIError
-			// request error disables the channel
-			if newAPIError != nil {
-				shouldBanChannel = domainchannel.ShouldDisableChannel(channel.Type, result.newAPIError)
-			}
-
-			// 当错误检查通过，才检查响应时间
-			if common.AutomaticDisableChannelEnabled && !shouldBanChannel {
-				if milliseconds > disableThreshold {
-					err := fmt.Errorf("%s", i18n.Translate(lang, i18n.MsgChannelResponseTimeExceeded, map[string]any{
-						"Response":  fmt.Sprintf("%.2f", float64(milliseconds)/1000.0),
-						"Threshold": fmt.Sprintf("%.2f", float64(disableThreshold)/1000.0),
-					}))
-					newAPIError = shared.NewOpenAIError(err, shared.ErrorCodeChannelResponseTimeExceeded, http.StatusRequestTimeout)
-					shouldBanChannel = true
-				}
-			}
-
-			// disable channel
-			if isChannelEnabled && shouldBanChannel && channel.GetAutoBan() {
-				relaycontroller.ProcessChannelError(result.context, *domainchannel.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, httpapi.GetContextKeyString(result.context, common.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
-			}
-
-			// enable channel
-			if !isChannelEnabled && domainchannel.ShouldEnableChannel(newAPIError, channel.Status) {
-				domainchannel.EnableChannel(channel.Id, httpapi.GetContextKeyString(result.context, common.ContextKeyChannelKey), channel.Name, lang)
-			}
-
-			channel.UpdateResponseTime(milliseconds)
+			settleChannelTest(channel, result, time.Since(tik).Milliseconds(), lang, disableThreshold)
 			time.Sleep(common.RequestInterval)
 		}
 
@@ -1660,7 +1699,9 @@ func AutomaticallyTestChannels() {
 				time.Sleep(time.Duration(int(math.Round(frequency))) * time.Minute)
 				common.SysLog(fmt.Sprintf("automatically test channels with interval %f minutes", frequency))
 				common.SysLog("automatically testing all channels")
-				_ = testAllChannels(nil, false)
+				if err := testAllChannels(nil, false); err != nil {
+					common.SysError("failed to test all channels: " + err.Error())
+				}
 				common.SysLog("automatically channel test finished")
 				if !operation.GetMonitorSetting().AutoTestChannelEnabled {
 					break

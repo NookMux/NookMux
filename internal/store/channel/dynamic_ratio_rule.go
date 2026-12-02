@@ -99,12 +99,13 @@ func GetDynamicRatioRuleById(id int64) (*DynamicRatioRule, error) {
 	return &rule, err
 }
 
-// CreateDynamicRatioRule 创建规则
+// CreateDynamicRatioRule 创建规则。enable 等取值按调用方给定的值落库，停用的规则
+// 不会被默认值改成启用。
 func CreateDynamicRatioRule(rule *DynamicRatioRule) error {
 	now := time.Now().Unix()
 	rule.CreatedAt = now
 	rule.UpdatedAt = now
-	return dbstore.DB.Create(rule).Error
+	return dbstore.CreateExact(dbstore.DB, rule)
 }
 
 // UpdateDynamicRatioRule 更新规则

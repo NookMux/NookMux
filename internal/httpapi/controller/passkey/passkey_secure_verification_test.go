@@ -11,7 +11,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,7 +23,7 @@ func TestPasskeyDeleteRequiresTwoFAMethodWhenTwoFAEnabled(t *testing.T) {
 	testsupport.CreateSecureVerificationTestTwoFA(t, user.Id)
 
 	router := gin.New()
-	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("test-secret"))))
+	router.Use(sessions.Sessions("session", testsupport.NewCookieSessionStore()))
 	router.Use(testsupport.SecureVerificationSessionMiddleware(user.Id, secureverificationcontroller.SecureVerificationMethodPasskey))
 	router.DELETE("/passkey", PasskeyDelete)
 
@@ -51,7 +50,7 @@ func TestPasskeyDeleteAllowsTwoFAMethodWhenTwoFAEnabled(t *testing.T) {
 	testsupport.CreateSecureVerificationTestTwoFA(t, user.Id)
 
 	router := gin.New()
-	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("test-secret"))))
+	router.Use(sessions.Sessions("session", testsupport.NewCookieSessionStore()))
 	router.Use(testsupport.SecureVerificationSessionMiddleware(user.Id, secureverificationcontroller.SecureVerificationMethod2FA))
 	router.DELETE("/passkey", PasskeyDelete)
 
@@ -84,7 +83,7 @@ func TestPasskeyRegisterBeginRequiresTwoFAMethodWhenTwoFAEnabled(t *testing.T) {
 	testsupport.CreateSecureVerificationTestTwoFA(t, user.Id)
 
 	router := gin.New()
-	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("test-secret"))))
+	router.Use(sessions.Sessions("session", testsupport.NewCookieSessionStore()))
 	router.Use(testsupport.SecureVerificationSessionMiddleware(user.Id, secureverificationcontroller.SecureVerificationMethodPasskey))
 	router.POST("/passkey/register/begin", PasskeyRegisterBegin)
 

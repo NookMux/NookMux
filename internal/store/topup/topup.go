@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/log"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/token"
@@ -57,13 +56,13 @@ func (topUp *TopUp) Update() error {
 	return err
 }
 
-func GetTopUpById(id int) *TopUp {
+// GetTopUpById 按主键查询充值订单；订单不存在时返回未找到错误，其余数据库错误原样返回。
+func GetTopUpById(id int) (*TopUp, error) {
 	var topUp *TopUp
-	err := dbstore.DB.Where("id = ?", id).First(&topUp).Error
-	if err != nil {
-		return nil
+	if err := dbstore.DB.Where("id = ?", id).First(&topUp).Error; err != nil {
+		return nil, err
 	}
-	return topUp
+	return topUp, nil
 }
 
 // GetTopUpByTradeNo 按订单号查询充值订单；订单不存在时返回 (nil, nil)，
@@ -73,6 +72,20 @@ func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
 	err := dbstore.DB.Where("trade_no = ?", tradeNo).First(&topUp).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return topUp, nil
+}
+
+// loadTopUpForUpdate 在事务内加行锁按订单号读出订单。订单不存在时返回 ErrTopUpNotFound，
+// 其余数据库错误原样返回。
+func loadTopUpForUpdate(tx *gorm.DB, tradeNo string) (*TopUp, error) {
+	topUp := &TopUp{}
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("trade_no = ?", tradeNo).First(topUp).Error
+	if errors.Is(err, dbstore.ErrNotFound) {
+		return nil, ErrTopUpNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -108,15 +121,10 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 		return errors.New("未提供支付单号")
 	}
 
-	refCol := "`trade_no`"
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		refCol = `"trade_no"`
-	}
-
 	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
-		topUp := &TopUp{}
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
-			return ErrTopUpNotFound
+		topUp, err := loadTopUpForUpdate(tx, tradeNo)
+		if err != nil {
+			return err
 		}
 		if err := validateTopUpCallback(topUp, expectedPaymentProvider, "", ""); err != nil {
 			return err
@@ -145,17 +153,10 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 	var quotaToAdd int
 	topUp := &TopUp{}
 
-	refCol := "`trade_no`"
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		refCol = `"trade_no"`
-	}
-
 	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(refCol+" = ?", referenceId).First(topUp).Error
+		var err error
+		topUp, err = loadTopUpForUpdate(tx, referenceId)
 		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrTopUpNotFound
-			}
 			return err
 		}
 
@@ -221,20 +222,15 @@ func CompleteEpayTopUp(tradeNo string, paymentMethod string, paidMoney string, c
 		return errors.New("未提供订单号")
 	}
 
-	refCol := "`trade_no`"
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		refCol = `"trade_no"`
-	}
-
 	var userId int
 	var quotaToAdd int
 	var payMoney float64
 	var orderPaymentMethod string
 
 	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
-		topUp := &TopUp{}
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
-			return ErrTopUpNotFound
+		topUp, err := loadTopUpForUpdate(tx, tradeNo)
+		if err != nil {
+			return err
 		}
 		if err := validateTopUpCallback(topUp, PaymentProviderEpay, paymentMethod, paidMoney); err != nil {
 			return err
@@ -294,65 +290,38 @@ func topUpQueryCutoff() int64 {
 // 但待支付订单不受窗口限制——回调丢失的滞留订单需保持可见，供用户自查支付状态。
 const userTopUpListWhere = "user_id = ? AND (create_time >= ? OR status = ?)"
 
-func GetUserTopUps(userId int, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
-	// Start transaction
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
+// GetUserTopUps 分页列出某用户的充值记录，按 id 倒序。总数与当前页各是一条独立的
+// 查询，不开事务，读取不占用写锁。
+func GetUserTopUps(userId int, pageInfo *common.PageInfo) ([]*TopUp, int64, error) {
+	var topups []*TopUp
+	var total int64
 
 	cutoff := topUpQueryCutoff()
 
-	// Get total count within transaction
-	err = tx.Model(&TopUp{}).Where(userTopUpListWhere, userId, cutoff, common.TopUpStatusPending).Count(&total).Error
-	if err != nil {
-		tx.Rollback()
+	if err := dbstore.DB.Model(&TopUp{}).Where(userTopUpListWhere, userId, cutoff, common.TopUpStatusPending).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	// Get paginated topups within same transaction
-	err = tx.Where(userTopUpListWhere, userId, cutoff, common.TopUpStatusPending).Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error
+	err := dbstore.DB.Where(userTopUpListWhere, userId, cutoff, common.TopUpStatusPending).Order("id desc").
+		Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error
 	if err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	// Commit transaction
-	if err = tx.Commit().Error; err != nil {
 		return nil, 0, err
 	}
 
 	return topups, total, nil
 }
 
-// GetAllTopUps 获取全平台的充值记录（管理员使用，不限制时间窗口）
-func GetAllTopUps(pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
+// GetAllTopUps 获取全平台的充值记录（管理员使用，不限制时间窗口），按 id 倒序。总数与
+// 当前页各是一条独立的查询，不开事务，读取不占用写锁。
+func GetAllTopUps(pageInfo *common.PageInfo) ([]*TopUp, int64, error) {
+	var topups []*TopUp
+	var total int64
 
-	if err = tx.Model(&TopUp{}).Count(&total).Error; err != nil {
-		tx.Rollback()
+	if err := dbstore.DB.Model(&TopUp{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	if err = tx.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	if err = tx.Commit().Error; err != nil {
+	if err := dbstore.DB.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -361,83 +330,59 @@ func GetAllTopUps(pageInfo *common.PageInfo) (topups []*TopUp, total int64, err 
 
 const searchTopUpCountHardLimit = 10000
 
-// SearchUserTopUps 按订单号搜索某用户的充值记录
-func SearchUserTopUps(userId int, keyword string, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
+// SearchUserTopUps 按订单号搜索某用户的充值记录，按 id 倒序。总数与当前页各是一条独立的
+// 查询，不开事务，读取不占用写锁。
+func SearchUserTopUps(userId int, keyword string, pageInfo *common.PageInfo) ([]*TopUp, int64, error) {
+	var topups []*TopUp
+	var total int64
 
-	query := tx.Model(&TopUp{}).Where(userTopUpListWhere, userId, topUpQueryCutoff(), common.TopUpStatusPending)
+	query := dbstore.DB.Model(&TopUp{}).Where(userTopUpListWhere, userId, topUpQueryCutoff(), common.TopUpStatusPending)
 	if keyword != "" {
-		pattern, perr := tokenstore.SanitizeLikePattern(keyword)
-		if perr != nil {
-			tx.Rollback()
-			return nil, 0, perr
+		pattern, err := tokenstore.SanitizeLikePattern(keyword)
+		if err != nil {
+			return nil, 0, err
 		}
 		query = query.Where("trade_no LIKE ? ESCAPE '!'", pattern)
 	}
 
-	if err = query.Limit(searchTopUpCountHardLimit).Count(&total).Error; err != nil {
-		tx.Rollback()
+	if err := query.Limit(searchTopUpCountHardLimit).Count(&total).Error; err != nil {
 		common.SysError("failed to count search topups: " + err.Error())
-		return nil, 0, errors.New("搜索充值记录失败")
+		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
 
-	if err = query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
-		tx.Rollback()
+	if err := query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
 		common.SysError("failed to search topups: " + err.Error())
-		return nil, 0, errors.New("搜索充值记录失败")
+		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
 
-	if err = tx.Commit().Error; err != nil {
-		return nil, 0, err
-	}
 	return topups, total, nil
 }
 
-// SearchAllTopUps 按订单号搜索全平台充值记录（管理员使用，不限制时间窗口）
-func SearchAllTopUps(keyword string, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
+// SearchAllTopUps 按订单号搜索全平台充值记录（管理员使用，不限制时间窗口），按 id 倒序。
+// 总数与当前页各是一条独立的查询，不开事务，读取不占用写锁。
+func SearchAllTopUps(keyword string, pageInfo *common.PageInfo) ([]*TopUp, int64, error) {
+	var topups []*TopUp
+	var total int64
 
-	query := tx.Model(&TopUp{})
+	query := dbstore.DB.Model(&TopUp{})
 	if keyword != "" {
-		pattern, perr := tokenstore.SanitizeLikePattern(keyword)
-		if perr != nil {
-			tx.Rollback()
-			return nil, 0, perr
+		pattern, err := tokenstore.SanitizeLikePattern(keyword)
+		if err != nil {
+			return nil, 0, err
 		}
 		query = query.Where("trade_no LIKE ? ESCAPE '!'", pattern)
 	}
 
-	if err = query.Limit(searchTopUpCountHardLimit).Count(&total).Error; err != nil {
-		tx.Rollback()
+	if err := query.Limit(searchTopUpCountHardLimit).Count(&total).Error; err != nil {
 		common.SysError("failed to count search topups: " + err.Error())
-		return nil, 0, errors.New("搜索充值记录失败")
+		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
 
-	if err = query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
-		tx.Rollback()
+	if err := query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
 		common.SysError("failed to search topups: " + err.Error())
-		return nil, 0, errors.New("搜索充值记录失败")
+		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
 
-	if err = tx.Commit().Error; err != nil {
-		return nil, 0, err
-	}
 	return topups, total, nil
 }
 
@@ -447,11 +392,6 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		return errors.New("未提供订单号")
 	}
 
-	refCol := "`trade_no`"
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		refCol = `"trade_no"`
-	}
-
 	var userId int
 	var quotaToAdd int
 	var payMoney float64
@@ -459,10 +399,10 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var credited bool
 
 	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
-		topUp := &TopUp{}
 		// 行级锁，避免并发补单
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
-			return errors.New("充值订单不存在")
+		topUp, err := loadTopUpForUpdate(tx, tradeNo)
+		if err != nil {
+			return err
 		}
 
 		// 幂等处理：已成功直接返回

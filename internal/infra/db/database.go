@@ -20,7 +20,9 @@ var LogSqlType = DatabaseTypeSQLite // Default to SQLite for logging SQL queries
 var UsingMySQL = false
 var UsingClickHouse = false
 
-var SQLitePath = "one-api.db?_busy_timeout=30000"
+// SQLitePath 是主库为 SQLite 时的库文件路径，可带 ? 之后的驱动参数，由 SQLITE_PATH
+// 覆盖；打开连接时经 NormalizeSQLiteDsn 补齐连接参数。
+var SQLitePath = "one-api.db"
 
 // IntegerDivisionTruncates 报告当前主库的整数除法是否向零截断。
 // PostgreSQL/SQLite/DM 截断（DM8 原生模式实测 7/2=3、-7/2=-3，向零截断）；

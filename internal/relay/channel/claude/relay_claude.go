@@ -562,7 +562,7 @@ func RequestOpenAI2ClaudeMessage(c *gin.Context, info *relaycommon.RelayInfo, te
 						inputObj := make(map[string]any)
 						if args := toolCall.Function.Arguments; args != "" {
 							if err := jsonx.Unmarshal([]byte(args), &inputObj); err != nil {
-								common.SysLog("tool call function arguments is not a map[string]any: " + fmt.Sprintf("%v", toolCall.Function.Arguments))
+								common.SysError("tool call function arguments is not a map[string]any: " + fmt.Sprintf("%v", toolCall.Function.Arguments))
 							}
 						}
 						claudeMediaMessages = append(claudeMediaMessages, shared.ClaudeMediaMessage{
@@ -943,7 +943,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	var claudeResponse shared.ClaudeResponse
 	err := jsonx.UnmarshalJsonStr(data, &claudeResponse)
 	if err != nil {
-		common.SysLog("error unmarshalling stream response: " + err.Error())
+		common.SysError("error unmarshalling stream response: " + err.Error())
 		return shared.NewError(err, shared.ErrorCodeBadResponseBody)
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
@@ -1059,13 +1059,13 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 			response := helper.GenerateFinalUsageResponse(claudeInfo.ResponseId, claudeInfo.Created, info.GetResponseModelName(), *claudeInfo.Usage)
 			err := helper.ObjectData(c, response)
 			if err != nil {
-				common.SysLog("send final response failed: " + err.Error())
+				common.SysError("send final response failed: " + err.Error())
 			}
 		}
 		helper.Done(c)
 	} else if info.RelayFormat == relayconstant.RelayFormatOpenAIResponses {
 		if err := writeClaudeResponsesFinalEvent(c, info, claudeInfo); err != nil {
-			common.SysLog("send final responses response failed: " + err.Error())
+			common.SysError("send final responses response failed: " + err.Error())
 		}
 	} else if info.RelayFormat == relayconstant.RelayFormatGemini {
 		response := helper.GenerateFinalUsageResponse(claudeInfo.ResponseId, claudeInfo.Created, info.GetResponseModelName(), *claudeInfo.Usage)
@@ -1075,7 +1075,7 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 		}
 		geminiResponseStr, err := jsonx.Marshal(geminiResponse)
 		if err != nil {
-			common.SysLog("send final gemini response failed: " + err.Error())
+			common.SysError("send final gemini response failed: " + err.Error())
 			return
 		}
 		c.Render(-1, &common.CustomEvent{Data: "data: " + string(geminiResponseStr)})

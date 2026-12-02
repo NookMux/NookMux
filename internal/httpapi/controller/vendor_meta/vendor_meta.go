@@ -22,7 +22,11 @@ func GetAllVendors(c *gin.Context) {
 		return
 	}
 	var total int64
-	dbstore.DB.Model(&vendormetastore.Vendor{}).Count(&total)
+	if err := dbstore.DB.Model(&vendormetastore.Vendor{}).Count(&total).Error; err != nil {
+		common.SysError("failed to count vendors: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(vendors)
 	httpapi.ApiSuccess(c, pageInfo)

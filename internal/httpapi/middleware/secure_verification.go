@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
@@ -62,38 +63,20 @@ func secureVerificationRequiredFor(expectedScope string) gin.HandlerFunc {
 
 		verifiedAt, ok := verifiedAtRaw.(int64)
 		if !ok {
-			clearSecureVerificationSession(session)
-			c.JSON(http.StatusForbidden, gin.H{
-				"success": false,
-				"message": i18n.T(c, i18n.MsgSecureVerifyInvalid),
-				"code":    "VERIFICATION_INVALID",
-			})
-			c.Abort()
+			rejectStaleVerification(c, session, i18n.MsgSecureVerifyInvalid, "VERIFICATION_INVALID")
 			return
 		}
 
 		verifiedUserId, ok := sessionInt(session.Get(SecureVerificationUserIDSessionKey))
 		if !ok || verifiedUserId != userId {
-			clearSecureVerificationSession(session)
-			c.JSON(http.StatusForbidden, gin.H{
-				"success": false,
-				"message": i18n.T(c, i18n.MsgSecureVerifyInvalid),
-				"code":    "VERIFICATION_INVALID",
-			})
-			c.Abort()
+			rejectStaleVerification(c, session, i18n.MsgSecureVerifyInvalid, "VERIFICATION_INVALID")
 			return
 		}
 
 		// 检查验证是否过期
 		elapsed := time.Now().Unix() - verifiedAt
 		if elapsed >= SecureVerificationTimeout {
-			clearSecureVerificationSession(session)
-			c.JSON(http.StatusForbidden, gin.H{
-				"success": false,
-				"message": i18n.T(c, i18n.MsgSecureVerifyExpired),
-				"code":    "VERIFICATION_EXPIRED",
-			})
-			c.Abort()
+			rejectStaleVerification(c, session, i18n.MsgSecureVerifyExpired, "VERIFICATION_EXPIRED")
 			return
 		}
 
@@ -115,71 +98,27 @@ func secureVerificationRequiredFor(expectedScope string) gin.HandlerFunc {
 	}
 }
 
-// OptionalSecureVerification 可选的安全验证中间件
-// 如果用户已验证，则在 context 中设置标记，但不阻止请求继续
-// 用于某些需要区分是否已验证的场景
-func OptionalSecureVerification() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		userId := c.GetInt("id")
-		if userId == 0 {
-			c.Set("secure_verified", false)
-			c.Next()
-			return
-		}
-
-		session := sessions.Default(c)
-		verifiedAtRaw := session.Get(SecureVerificationSessionKey)
-
-		if verifiedAtRaw == nil {
-			c.Set("secure_verified", false)
-			c.Next()
-			return
-		}
-
-		verifiedAt, ok := verifiedAtRaw.(int64)
-		if !ok {
-			clearSecureVerificationSession(session)
-			c.Set("secure_verified", false)
-			c.Next()
-			return
-		}
-
-		verifiedUserId, ok := sessionInt(session.Get(SecureVerificationUserIDSessionKey))
-		if !ok || verifiedUserId != userId {
-			clearSecureVerificationSession(session)
-			c.Set("secure_verified", false)
-			c.Next()
-			return
-		}
-
-		elapsed := time.Now().Unix() - verifiedAt
-		if elapsed >= SecureVerificationTimeout {
-			clearSecureVerificationSession(session)
-			c.Set("secure_verified", false)
-			c.Next()
-			return
-		}
-
-		c.Set("secure_verified", true)
-		c.Set("secure_verified_at", verifiedAt)
-		c.Next()
+// rejectStaleVerification 清除会话里已经失效的安全验证状态，再以 msgKey 的提示与 code 拒绝请求。
+// 清除没能保存时记带原因的系统错误日志：留在会话里的失效状态在后续请求中同样不被采信。
+func rejectStaleVerification(c *gin.Context, session sessions.Session, msgKey, code string) {
+	if err := clearSecureVerificationSession(session); err != nil {
+		common.SysError("clear secure verification session failed: " + err.Error())
 	}
+	c.JSON(http.StatusForbidden, gin.H{
+		"success": false,
+		"message": i18n.T(c, msgKey),
+		"code":    code,
+	})
+	c.Abort()
 }
 
-// ClearSecureVerification 清除安全验证状态
-// 用于用户登出或需要强制重新验证的场景
-func ClearSecureVerification(c *gin.Context) {
-	session := sessions.Default(c)
-	clearSecureVerificationSession(session)
-}
-
-func clearSecureVerificationSession(session sessions.Session) {
+func clearSecureVerificationSession(session sessions.Session) error {
 	session.Delete(SecureVerificationSessionKey)
 	session.Delete(SecureVerificationUserIDSessionKey)
 	session.Delete(secureVerificationMethodSessionKey)
 	session.Delete(secureVerificationScopeSessionKey)
 	session.Delete(passkeyReadySessionKey)
-	_ = session.Save()
+	return session.Save()
 }
 
 func sessionInt(raw interface{}) (int, bool) {

@@ -38,7 +38,7 @@ func (p *oauthBindTestProvider) GetUserInfo(ctx context.Context, token *oauth.OA
 	}, nil
 }
 
-func (p *oauthBindTestProvider) IsUserIDTaken(providerUserID string) bool { return false }
+func (p *oauthBindTestProvider) IsUserIDTaken(providerUserID string) (bool, error) { return false, nil }
 
 func (p *oauthBindTestProvider) FillUserByProviderID(user *userstore.User, providerUserID string) error {
 	return nil
@@ -128,7 +128,7 @@ func (p *oauthLoginTestProvider) GetUserInfo(ctx context.Context, token *oauth.O
 	return p.userInfo, nil
 }
 
-func (p *oauthLoginTestProvider) IsUserIDTaken(providerUserID string) bool {
+func (p *oauthLoginTestProvider) IsUserIDTaken(providerUserID string) (bool, error) {
 	return userstore.IsGitHubIdAlreadyTaken(providerUserID)
 }
 

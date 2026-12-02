@@ -6,7 +6,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/log"
 	"gorm.io/gorm"
 	"strings"
 )
@@ -46,16 +45,16 @@ func runDBSameTypeMigrateJobWithContext(ctx context.Context, job *DBSameTypeMigr
 
 	// 校验目标主库 != 源主库（P1: 连接级标识，不依赖 DSN 字符串）
 	// 在建表之前校验，避免对源库误执行 AutoMigrate
-	if err := checkNotSameDB(job, dbstore.DB, targetMainDB, targetType, i18n.MsgDBMigrateMainLabel); err != nil {
+	if err := checkNotSameDB(job, dbstore.DB, targetType, targetMainDB, targetType, i18n.MsgDBMigrateMainLabel); err != nil {
 		return err
 	}
 
-	// 校验通过后再建表 + 空库检查
+	// 校验通过后再确认目标库是空库、建表
 	if err := prepareSameTypeTargetMainDBAfterCheck(ctx, job, targetMainDB, params); err != nil {
 		return err
 	}
 
-	// 连接目标日志库（可选），同样先校验再建表
+	// 连接目标日志库（可选），同样先校验、确认空库，再建表
 	targetLogDB, needCloseLogDB, err := openAndCheckTargetLogDB(ctx, job, params, targetMainDB, targetType)
 	if err != nil {
 		return err
@@ -86,11 +85,20 @@ func runDBSameTypeMigrateJobWithContext(ctx context.Context, job *DBSameTypeMigr
 	return nil
 }
 
-// checkNotSameDB 通过连接级数据库标识比较两个连接是否指向同一个库
-func checkNotSameDB(job *DBSameTypeMigrateJob, src *gorm.DB, dst *gorm.DB, dbType string, labelKey string) error {
+// checkNotSameDB 通过连接级数据库标识比较两个连接是否指向同一个库，是同一个库时返回 same_db
+// 错误。srcType 与 dstType 是两个连接各自按 DSN 识别出的类型；同类型迁移与数据库预迁移的每
+// 一个目标库都在打开之后、执行任何 DDL 之前经过这项校验。
+//
+// 源库为 SQLite 时不比较：SQLite 库是本地文件，只经 SQLite 驱动访问，目标是另一种数据库、经
+// 另一种驱动打开，两者不可能是同一个库。
+func checkNotSameDB(job migrateJobRecorder, src *gorm.DB, srcType string, dst *gorm.DB, dstType string, labelKey string) error {
+	if srcType == infradb.DatabaseTypeSQLite {
+		return nil
+	}
 	label := i18n.Translate(job.jobLang(), labelKey, nil)
-	srcID, srcErr := dbstore.GetDBIdentity(src, dbType)
-	dstID, dstErr := dbstore.GetDBIdentity(dst, dbType)
+	srcIdentityType, dstIdentityType := sameDBIdentityTypes(srcType, dstType)
+	srcID, srcErr := dbstore.GetDBIdentity(src, srcIdentityType)
+	dstID, dstErr := dbstore.GetDBIdentity(dst, dstIdentityType)
 	if srcErr != nil || dstErr != nil {
 		return i18n.NewError(i18n.MsgDBMigrateVerifySameDBFail, map[string]any{
 			"Label":     label,
@@ -102,7 +110,7 @@ func checkNotSameDB(job *DBSameTypeMigrateJob, src *gorm.DB, dst *gorm.DB, dbTyp
 	// 在两次探测之间重启/主备切换，前后源指纹会不一致——此时目标指纹同样
 	// 取自新周期，"不同指纹"不再能证明是两个库，继续迁移可能覆盖正在服务
 	// 的库；一律中止并要求重新发起。
-	srcID2, srcErr2 := dbstore.GetDBIdentity(src, dbType)
+	srcID2, srcErr2 := dbstore.GetDBIdentity(src, srcIdentityType)
 	if srcErr2 != nil {
 		return i18n.NewError(i18n.MsgDBMigrateRecheckSrcIDFail, map[string]any{"Label": label}).WithCause(srcErr2)
 	}
@@ -128,6 +136,21 @@ func checkNotSameDB(job *DBSameTypeMigrateJob, src *gorm.DB, dst *gorm.DB, dbTyp
 	return nil
 }
 
+// sameDBIdentityTypes 给出同库判定时两侧的连接标识各按哪种类型取得，依次对应 srcType 与 dstType。
+// 两侧按同一种查询取得的标识才能相互比较：类型相同时各按这种类型取；两侧同属 PostgreSQL 系
+// 而只有一侧是 openGauss 时都按 openGauss 取——openGauss 内核没有 system_identifier，它的实例
+// 指纹要由它支持的那组查询取得，这组查询在 PostgreSQL 系的各个内核上都能执行。
+func sameDBIdentityTypes(srcType, dstType string) (srcIdentityType string, dstIdentityType string) {
+	inPostgreSQLFamily := func(dbType string) bool {
+		return dbType == infradb.DatabaseTypePostgreSQL || dbType == infradb.DatabaseTypeKingbase || dbType == infradb.DatabaseTypeOpenGauss
+	}
+	if inPostgreSQLFamily(srcType) && inPostgreSQLFamily(dstType) &&
+		(srcType == infradb.DatabaseTypeOpenGauss) != (dstType == infradb.DatabaseTypeOpenGauss) {
+		return infradb.DatabaseTypeOpenGauss, infradb.DatabaseTypeOpenGauss
+	}
+	return srcType, dstType
+}
+
 func openTargetMainDB(job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartParams, targetType string) (*gorm.DB, error) {
 	appendMigrateLog(job, i18n.MsgDBMigrateLogConnMain)
 	targetMainDB, err := openDBByType(params.TargetDSN, targetType)
@@ -137,12 +160,11 @@ func openTargetMainDB(job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartPa
 	return targetMainDB, nil
 }
 
+// prepareSameTypeTargetMainDBAfterCheck 让已确认不是源库的目标主库就绪：先确认它是空库（或已带
+// Force），通过之后才建图。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。
 func prepareSameTypeTargetMainDBAfterCheck(ctx context.Context, job *DBSameTypeMigrateJob, targetMainDB *gorm.DB, params DBSameTypeMigrateStartParams) error {
 	appendMigrateLog(job, i18n.MsgDBMigrateLogSchemaMain)
-	if err := autoMigrateTargetMainSchema(targetMainDB); err != nil {
-		return i18n.NewError(i18n.MsgDBMigrateSchemaTargetMainFail).WithCause(err)
-	}
-	if err := ensureTargetMainDBEmptyOrForce(ctx, targetMainDB, params.Force); err != nil {
+	if err := readyTargetMainDB(ctx, targetMainDB, params.Force); err != nil {
 		return err
 	}
 	appendMigrateLog(job, i18n.MsgDBMigrateLogMainReady)
@@ -176,26 +198,15 @@ func openAndCheckTargetLogDB(ctx context.Context, job *DBSameTypeMigrateJob, par
 		return nil, false, i18n.NewError(i18n.MsgDBMigrateConnectTargetLogFail).WithCause(err)
 	}
 
-	// 先校验是否同一个库，再建表
-	if err := checkNotSameDB(job, dbstore.LOG_DB, targetLogDB, targetType, i18n.MsgDBMigrateLogLabel); err != nil {
+	// 先校验是否同一个库，再确认空库、建表
+	if err := checkNotSameDB(job, dbstore.LOG_DB, targetType, targetLogDB, targetType, i18n.MsgDBMigrateLogLabel); err != nil {
 		_ = closeGormDB(targetLogDB)
 		return nil, false, err
 	}
 
-	if err := autoMigrateTargetLogSchema(targetLogDB); err != nil {
+	if err := readyTargetLogDB(ctx, targetLogDB, params.Force); err != nil {
 		_ = closeGormDB(targetLogDB)
-		return nil, false, i18n.NewError(i18n.MsgDBMigrateSchemaTargetLogFail).WithCause(err)
-	}
-	if !params.Force {
-		has, err := hasAnyRow(ctx, targetLogDB, &logstore.Log{})
-		if err != nil {
-			_ = closeGormDB(targetLogDB)
-			return nil, false, i18n.NewError(i18n.MsgDBMigrateCheckEmptyLogFail).WithCause(err)
-		}
-		if has {
-			_ = closeGormDB(targetLogDB)
-			return nil, false, i18n.NewError(i18n.MsgDBMigrateTargetLogNotEmpty)
-		}
+		return nil, false, err
 	}
 	appendMigrateLog(job, i18n.MsgDBMigrateLogLogReady)
 	return targetLogDB, true, nil

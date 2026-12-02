@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"strings"
 	"testing"
 	"time"
 )
@@ -114,18 +115,19 @@ func TestDeleteExpiredVoicePreviews_BoundaryKeepsExactlyCutoffAge(t *testing.T) 
 	}
 }
 
-func TestDeleteExpiredVoicePreviews_NoopOnNilDB(t *testing.T) {
-	// DB 未初始化时应安全跳过，不 panic。
+// TestDeleteExpiredVoicePreviews_RequiresConnectedDB 主库连接尚未建立时不执行清理：返回写明
+// 主库未连接的错误，删除的行数为 0。
+func TestDeleteExpiredVoicePreviews_RequiresConnectedDB(t *testing.T) {
 	oldDB := dbstore.DB
 	dbstore.DB = nil
 	t.Cleanup(func() { dbstore.DB = oldDB })
 
 	affected, err := DeleteExpiredVoicePreviews(time.Now().Unix())
-	if err != nil {
-		t.Fatalf("unexpected error on nil DB: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "main database is not connected") {
+		t.Fatalf("没有主库连接时 DeleteExpiredVoicePreviews = (%d, %v), want 写明主库未连接的错误", affected, err)
 	}
 	if affected != 0 {
-		t.Fatalf("affected = %d, want 0 on nil DB", affected)
+		t.Fatalf("affected = %d, want 0", affected)
 	}
 }
 

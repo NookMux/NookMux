@@ -140,7 +140,7 @@ func BatchUpdate() {
 			continue
 		}
 		if err := batchFlushers.TokenUsedQuota(key, value); err != nil {
-			common.SysLog("failed to batch update token used quota: " + err.Error())
+			common.SysError("failed to batch update token used quota: " + err.Error())
 		}
 	}
 

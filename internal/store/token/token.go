@@ -191,8 +191,8 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 	if hasFuzzy {
 		count, err := CountUserTokens(userId)
 		if err != nil {
-			common.SysLog("failed to count user tokens: " + err.Error())
-			return nil, 0, errors.New("获取令牌数量失败")
+			common.SysError("failed to count user tokens: " + err.Error())
+			return nil, 0, fmt.Errorf("获取令牌数量失败: %w", err)
 		}
 		if int(count) > maxUserTokens {
 			return nil, 0, errors.New("令牌数量超过上限，仅允许精确搜索，请勿使用 % 通配符")
@@ -203,7 +203,7 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 
 	// group 非空才加等值过滤，空字符串保留原有不过滤行为
 	if group != "" {
-		baseQuery = baseQuery.Where("group = ?", group)
+		baseQuery = baseQuery.Where(dbstore.CommonGroupCol+" = ?", group)
 	}
 
 	// status > 0 时按等值过滤（1=启用 2=禁用 3=过期 4=额度耗尽）；
@@ -244,14 +244,14 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 	err = baseQuery.Limit(maxUserTokens).Count(&total).Error
 	if err != nil {
 		common.SysError("failed to count search tokens: " + err.Error())
-		return nil, 0, errors.New("搜索令牌失败")
+		return nil, 0, fmt.Errorf("搜索令牌失败: %w", err)
 	}
 
 	// 再分页查数据
 	err = baseQuery.Order("id desc").Offset(offset).Limit(limit).Find(&tokens).Error
 	if err != nil {
 		common.SysError("failed to search tokens: " + err.Error())
-		return nil, 0, errors.New("搜索令牌失败")
+		return nil, 0, fmt.Errorf("搜索令牌失败: %w", err)
 	}
 	return tokens, total, nil
 }
@@ -275,7 +275,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 				token.Status = common.TokenStatusExpired
 				err := token.SelectUpdate()
 				if err != nil {
-					common.SysLog("failed to update token status" + err.Error())
+					common.SysError("failed to update token status: " + err.Error())
 				}
 			}
 			return token, dbstore.ErrTokenInvalid
@@ -308,7 +308,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 					token.Status = common.TokenStatusExhausted
 					err := token.SelectUpdate()
 					if err != nil {
-						common.SysLog("failed to update token status" + err.Error())
+						common.SysError("failed to update token status: " + err.Error())
 					}
 				}
 				return token, dbstore.ErrTokenInvalid
@@ -321,7 +321,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 					if fresh, loadErr := GetTokenByKey(key, true); loadErr == nil && fresh != nil {
 						token = fresh
 					} else {
-						common.SysLog("failed to reset window quota: " + err.Error())
+						common.SysError(fmt.Sprintf("failed to reset window quota: %v; reload token: %v", err, loadErr))
 						return token, fmt.Errorf("%w: reset window quota: %v", dbstore.ErrDatabase, err)
 					}
 				} else {
@@ -340,7 +340,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 					if fresh, loadErr := GetTokenByKey(key, true); loadErr == nil && fresh != nil {
 						token = fresh
 					} else {
-						common.SysLog("failed to reset window quota: " + err.Error())
+						common.SysError(fmt.Sprintf("failed to reset window quota: %v; reload token: %v", err, loadErr))
 						return token, fmt.Errorf("%w: reset window quota: %v", dbstore.ErrDatabase, err)
 					}
 				} else {
@@ -355,7 +355,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 					if fresh, loadErr := GetTokenByKey(key, true); loadErr == nil && fresh != nil {
 						token = fresh
 					} else {
-						common.SysLog("failed to reset cycle quota: " + err.Error())
+						common.SysError(fmt.Sprintf("failed to reset cycle quota: %v; reload token: %v", err, loadErr))
 						return token, fmt.Errorf("%w: reset cycle quota: %v", dbstore.ErrDatabase, err)
 					}
 				} else {
@@ -373,10 +373,12 @@ func ValidateUserToken(key string) (token *Token, err error) {
 		}
 		return token, nil
 	}
-	common.SysLog("ValidateUserToken: failed to get token: " + err.Error())
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// 令牌不存在是调用方拿了无效的令牌发起请求，不属于系统故障，只记普通日志。
+		common.SysLog("ValidateUserToken: failed to get token: " + err.Error())
 		return nil, dbstore.ErrTokenInvalid
 	}
+	common.SysError("ValidateUserToken: failed to get token: " + err.Error())
 	return nil, fmt.Errorf("%w: %v", dbstore.ErrDatabase, err)
 }
 
@@ -396,6 +398,8 @@ func GetTokenById(id int) (*Token, error) {
 	token := Token{Id: id}
 	err := dbstore.DB.First(&token, "id = ?", id).Error
 	if dbstore.ShouldUpdateRedis(true, err) {
+		// 读库成功后以数据库快照冷初始化或修复缓存是尽力而为的缓存维护：返回给调用方的令牌
+		// 取自数据库，维护失败只意味着下一次读取继续回源，只记普通日志。
 		t := token
 		runtime.RelayGo(func() {
 			if err := initOrRepairTokenCache(t); err != nil {
@@ -410,7 +414,9 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	defer func() {
 		// 冷缓存初始化与损坏修复：哈希缺失时以 DB 快照建哈希；已存在但签
 		// 名校验不过（篡改/旧格式/字段损坏）时保留仍为整数的配额计数并整
-		// 组重写元数据，原子增量维护的配额不被快照回滚。
+		// 组重写元数据，原子增量维护的配额不被快照回滚。这一步是尽力而为的缓存
+		// 维护：返回给调用方的令牌取自数据库，维护失败只意味着下一次读取继续回源，
+		// 只记普通日志。
 		if dbstore.ShouldUpdateRedis(fromDB, err) && token != nil {
 			t := *token
 			runtime.RelayGo(func() {
@@ -457,7 +463,7 @@ func (token *Token) Update() (err error) {
 			// 消除"写库后用调用方快照覆写缓存"与原子增量的交错窗口；配额
 			// 模式切换同样在下一次读取立即生效。
 			if cacheErr := cacheDeleteToken(token.Key); cacheErr != nil {
-				common.SysLog("failed to invalidate token cache: " + cacheErr.Error())
+				common.SysError("failed to invalidate token cache: " + cacheErr.Error())
 			}
 		}
 	}()
@@ -475,7 +481,7 @@ func (token *Token) SelectUpdate() (err error) {
 			runtime.RelayGo(func() {
 				err := cacheSetToken(*token)
 				if err != nil {
-					common.SysLog("failed to update token cache: " + err.Error())
+					common.SysError("failed to update token cache: " + err.Error())
 				}
 			})
 		}
@@ -490,7 +496,7 @@ func (token *Token) Delete() (err error) {
 			runtime.RelayGo(func() {
 				err := cacheDeleteToken(token.Key)
 				if err != nil {
-					common.SysLog("failed to delete token cache: " + err.Error())
+					common.SysError("failed to delete token cache: " + err.Error())
 				}
 			})
 		}
@@ -588,10 +594,10 @@ func IncreaseTokenQuota(id int, key string, quota int) (err error) {
 	if redis.RedisEnabled {
 		runtime.RelayGo(func() {
 			if cacheErr := cacheIncrTokenQuota(key, int64(quota)); cacheErr != nil {
-				common.SysLog("failed to increase token quota: " + cacheErr.Error())
+				common.SysError("failed to increase token quota: " + cacheErr.Error())
 			}
 			if cacheErr := cacheIncrTokenUsedQuota(key, -int64(quota)); cacheErr != nil {
-				common.SysLog("failed to decrease token used quota: " + cacheErr.Error())
+				common.SysError("failed to decrease token used quota: " + cacheErr.Error())
 			}
 		})
 	}
@@ -621,10 +627,10 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 	if redis.RedisEnabled {
 		runtime.RelayGo(func() {
 			if cacheErr := cacheDecrTokenQuota(key, int64(quota)); cacheErr != nil {
-				common.SysLog("failed to decrease token quota: " + cacheErr.Error())
+				common.SysError("failed to decrease token quota: " + cacheErr.Error())
 			}
 			if cacheErr := cacheIncrTokenUsedQuota(key, int64(quota)); cacheErr != nil {
-				common.SysLog("failed to increase token used quota: " + cacheErr.Error())
+				common.SysError("failed to increase token used quota: " + cacheErr.Error())
 			}
 		})
 	}
@@ -657,7 +663,7 @@ func UpdateTokenUsedQuota(id int, key string, delta int) error {
 	if redis.RedisEnabled {
 		runtime.RelayGo(func() {
 			if cacheErr := cacheIncrTokenUsedQuota(key, int64(delta)); cacheErr != nil {
-				common.SysLog("failed to update token used quota: " + cacheErr.Error())
+				common.SysError("failed to update token used quota: " + cacheErr.Error())
 			}
 		})
 	}
@@ -690,7 +696,7 @@ func IncreaseWindowQuota(id int, key string, quota int) (err error) {
 		runtime.RelayGo(func() {
 			err := cacheIncrWindowUsedQuota(key, -int64(quota))
 			if err != nil {
-				common.SysLog("failed to increase window quota: " + err.Error())
+				common.SysError("failed to increase window quota: " + err.Error())
 			}
 		})
 	}
@@ -709,7 +715,7 @@ func DecreaseWindowQuota(id int, key string, quota int) (err error) {
 	if redis.RedisEnabled {
 		runtime.RelayGo(func() {
 			if cacheErr := cacheIncrWindowUsedQuota(key, int64(quota)); cacheErr != nil {
-				common.SysLog("failed to increase window used quota: " + cacheErr.Error())
+				common.SysError("failed to increase window used quota: " + cacheErr.Error())
 			}
 		})
 	}
@@ -754,7 +760,7 @@ func IncreaseCycleQuota(id int, key string, quota int) (err error) {
 		runtime.RelayGo(func() {
 			err := cacheIncrCycleUsedQuota(key, -int64(quota))
 			if err != nil {
-				common.SysLog("failed to increase cycle quota: " + err.Error())
+				common.SysError("failed to increase cycle quota: " + err.Error())
 			}
 		})
 	}
@@ -773,7 +779,7 @@ func DecreaseCycleQuota(id int, key string, quota int) (err error) {
 	if redis.RedisEnabled {
 		runtime.RelayGo(func() {
 			if cacheErr := cacheIncrCycleUsedQuota(key, int64(quota)); cacheErr != nil {
-				common.SysLog("failed to increase cycle used quota: " + cacheErr.Error())
+				common.SysError("failed to increase cycle used quota: " + cacheErr.Error())
 			}
 		})
 	}

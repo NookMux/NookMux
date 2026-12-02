@@ -175,7 +175,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 	case relayconstant.RelayFormatClaude:
 		var streamResponse shared.ChatCompletionsStreamResponse
 		if err := jsonx.Unmarshal(jsonx.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
-			common.SysLog("error unmarshalling stream response: " + err.Error())
+			common.SysError("error unmarshalling stream response: " + err.Error())
 			return
 		}
 		helper.MaskChatStreamResponseModel(&streamResponse, info)
@@ -191,7 +191,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 	case relayconstant.RelayFormatGemini:
 		var streamResponse shared.ChatCompletionsStreamResponse
 		if err := jsonx.Unmarshal(jsonx.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
-			common.SysLog("error unmarshalling stream response: " + err.Error())
+			common.SysError("error unmarshalling stream response: " + err.Error())
 			return
 		}
 		helper.MaskChatStreamResponseModel(&streamResponse, info)
@@ -210,7 +210,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 
 		geminiResponseStr, err := jsonx.Marshal(geminiResponse)
 		if err != nil {
-			common.SysLog("error marshalling gemini response: " + err.Error())
+			common.SysError("error marshalling gemini response: " + err.Error())
 			return
 		}
 

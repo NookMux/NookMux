@@ -18,7 +18,8 @@ func formatNotifyType(channelId int, status int) string {
 	return fmt.Sprintf("%s_%d_%d", shared.NotifyTypeChannelUpdate, channelId, status)
 }
 
-// disable & notify
+// DisableChannel 把发生错误的渠道切换为自动禁用并通知 root 用户。渠道未启用自动禁用时不做
+// 任何改动；状态写入失败时原因记入系统错误日志，不发送通知。
 func DisableChannel(channelError ChannelError, reason string) {
 	lang := channelError.Lang
 	if lang == "" {
@@ -33,26 +34,37 @@ func DisableChannel(channelError ChannelError, reason string) {
 		return
 	}
 
-	success := channelstore.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reasonPreview)
-	if success {
-		args := map[string]any{"Name": channelError.ChannelName, "Id": channelError.ChannelId, "Reason": reasonPreview}
-		subject := i18n.Translate(lang, i18n.MsgChannelNotifyDisabledTitle, args)
-		content := i18n.Translate(lang, i18n.MsgChannelNotifyDisabledBody, args)
-		notify.NotifyRootUser(formatNotifyType(channelError.ChannelId, common.ChannelStatusAutoDisabled), subject, content)
+	updated, err := channelstore.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reasonPreview)
+	if err != nil {
+		common.SysError(fmt.Sprintf("通道「%s」（#%d）自动禁用失败：%v", channelError.ChannelName, channelError.ChannelId, err))
+		return
 	}
+	if !updated {
+		return
+	}
+	args := map[string]any{"Name": channelError.ChannelName, "Id": channelError.ChannelId, "Reason": reasonPreview}
+	subject := i18n.Translate(lang, i18n.MsgChannelNotifyDisabledTitle, args)
+	content := i18n.Translate(lang, i18n.MsgChannelNotifyDisabledBody, args)
+	notify.NotifyRootUser(formatNotifyType(channelError.ChannelId, common.ChannelStatusAutoDisabled), subject, content)
 }
 
+// EnableChannel 把渠道切换为启用并通知 root 用户；状态写入失败时原因记入系统错误日志，不发送通知。
 func EnableChannel(channelId int, usingKey string, channelName string, lang string) {
 	if lang == "" {
 		lang = i18n.DefaultLang
 	}
-	success := channelstore.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "")
-	if success {
-		args := map[string]any{"Name": channelName, "Id": channelId}
-		subject := i18n.Translate(lang, i18n.MsgChannelNotifyEnabledTitle, args)
-		content := i18n.Translate(lang, i18n.MsgChannelNotifyEnabledBody, args)
-		notify.NotifyRootUser(formatNotifyType(channelId, common.ChannelStatusEnabled), subject, content)
+	updated, err := channelstore.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "")
+	if err != nil {
+		common.SysError(fmt.Sprintf("通道「%s」（#%d）自动启用失败：%v", channelName, channelId, err))
+		return
 	}
+	if !updated {
+		return
+	}
+	args := map[string]any{"Name": channelName, "Id": channelId}
+	subject := i18n.Translate(lang, i18n.MsgChannelNotifyEnabledTitle, args)
+	content := i18n.Translate(lang, i18n.MsgChannelNotifyEnabledBody, args)
+	notify.NotifyRootUser(formatNotifyType(channelId, common.ChannelStatusEnabled), subject, content)
 }
 
 func ShouldDisableChannel(channelType int, err *shared.NookMuxError) bool {

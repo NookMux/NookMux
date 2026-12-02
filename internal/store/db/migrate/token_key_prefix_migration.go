@@ -24,10 +24,14 @@ const tokenKeyPrefixMigrationMarker = "data_migration.token_key_prefix.v1.done"
 // 判定依据：随机部分字符集为纯字母数字、不含 '-'，且任何合法前缀均以 '-'
 // 结尾，因此「key 不含 '-'」即视为尚未迁移。
 //
-// 幂等性：通过 options 表 marker 保证整体只执行一次；单行更新失败时立即返回
-// 错误且不写 marker，下次启动重试。已补前缀的行含 '-'，重复执行会自动跳过。
+// 幂等性：通过 options 表 marker 保证整体只执行一次；marker 读取失败时不执行迁移，单行更新
+// 失败时立即返回错误且不写 marker，下次启动重试。已补前缀的行含 '-'，重复执行会自动跳过。
 func migrateTokenKeyPrefixes() error {
-	if optionstore.IsDataMigrationDone(tokenKeyPrefixMigrationMarker) {
+	done, err := optionstore.IsDataMigrationDone(tokenKeyPrefixMigrationMarker)
+	if err != nil {
+		return fmt.Errorf("migrateTokenKeyPrefixes: %w", err)
+	}
+	if done {
 		return nil
 	}
 
@@ -71,6 +75,8 @@ func migrateTokenKeyPrefixes() error {
 	if updated > 0 {
 		common.SysLog(fmt.Sprintf("migrateTokenKeyPrefixes: prefixed %d legacy token keys", updated))
 	}
-	optionstore.MarkDataMigrationDone(tokenKeyPrefixMigrationMarker)
+	if err := optionstore.MarkDataMigrationDone(tokenKeyPrefixMigrationMarker); err != nil {
+		return fmt.Errorf("migrateTokenKeyPrefixes: %w", err)
+	}
 	return nil
 }

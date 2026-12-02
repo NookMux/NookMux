@@ -3,6 +3,7 @@ package middleware
 import (
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
@@ -191,95 +192,82 @@ func TestUserAuthHidesAccessTokenDatabaseErrors(t *testing.T) {
 
 	router.ServeHTTP(recorder, req)
 
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d, body = %s", recorder.Code, http.StatusOK, recorder.Body.String())
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d, body = %s", recorder.Code, http.StatusInternalServerError, recorder.Body.String())
 	}
 	body := recorder.Body.String()
-	if !strings.Contains(body, "Access Token 无效") {
-		t.Fatalf("expected generic invalid access token response, got: %s", body)
+	if !strings.Contains(body, "数据库错误，请稍后重试") {
+		t.Fatalf("expected generic database error, got: %s", body)
 	}
-	if strings.Contains(body, "database") || strings.Contains(body, "数据库错误") || strings.Contains(body, "sql: database is closed") {
+	if strings.Contains(body, "Access Token 无效") {
+		t.Fatalf("database error was reported as an invalid access token: %s", body)
+	}
+	if strings.Contains(body, "database") || strings.Contains(body, "sql: database is closed") {
 		t.Fatalf("response leaked backend database details: %s", body)
 	}
 }
 
+// 令牌认证读取令牌所属的用户：用户已不存在时按无效令牌回应，读取被数据库拒绝时回应数据库错误；两种响应都
+// 不带出用户查不到或数据库返回的细节。
 func TestTokenAuthHidesUserCacheErrors(t *testing.T) {
-	setupAuthAccessTokenTestDB(t)
-	gin.SetMode(gin.TestMode)
-
-	token := tokenstore.Token{
-		UserId:         404,
-		Key:            "tokenauthhiddenusererror",
-		Name:           "hidden-error",
-		Status:         common.TokenStatusEnabled,
-		ExpiredTime:    -1,
-		RemainQuota:    100,
-		UnlimitedQuota: true,
-	}
-	if err := dbstore.DB.Create(&token).Error; err != nil {
-		t.Fatalf("create token: %v", err)
-	}
-
-	router := gin.New()
-	router.GET("/relay", TokenAuth(), func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"success": true})
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/relay", nil)
-	req.Header.Set("Authorization", "Bearer "+token.Key)
-	recorder := httptest.NewRecorder()
-
-	router.ServeHTTP(recorder, req)
-
-	if recorder.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d, body = %s", recorder.Code, http.StatusInternalServerError, recorder.Body.String())
-	}
-	body := recorder.Body.String()
-	if !strings.Contains(body, "数据库错误，请稍后重试") {
-		t.Fatalf("expected generic database error, got: %s", body)
-	}
-	if strings.Contains(body, "record not found") || strings.Contains(body, "404") {
-		t.Fatalf("response leaked backend lookup details: %s", body)
-	}
+	assertTokenAuthHidesUserLookupDetails(t, TokenAuth, "/relay", "token-auth-hides")
 }
 
+// 只读令牌认证读取令牌所属的用户：用户已不存在时按无效令牌回应，读取被数据库拒绝时回应数据库错误；两种响应都
+// 不带出用户查不到或数据库返回的细节。
 func TestTokenAuthReadOnlyHidesUserCacheErrors(t *testing.T) {
+	assertTokenAuthHidesUserLookupDetails(t, TokenAuthReadOnly, "/readonly", "token-auth-readonly-hides")
+}
+
+// assertTokenAuthHidesUserLookupDetails 经 auth 访问 path：令牌属于已不存在的用户时按无效令牌回应，读取令牌所属的
+// 用户被数据库拒绝时回应通用的数据库错误；两种响应里都不带出用户查不到或数据库返回的原因。
+func assertTokenAuthHidesUserLookupDetails(t *testing.T, auth func() func(c *gin.Context), path string, tag string) {
+	t.Helper()
+
 	setupAuthAccessTokenTestDB(t)
 	gin.SetMode(gin.TestMode)
 
-	token := tokenstore.Token{
-		UserId:         405,
-		Key:            "readonlyhiddenusererror",
-		Name:           "readonly-hidden-error",
-		Status:         common.TokenStatusEnabled,
-		ExpiredTime:    -1,
-		RemainQuota:    100,
-		UnlimitedQuota: true,
-	}
-	if err := dbstore.DB.Create(&token).Error; err != nil {
-		t.Fatalf("create token: %v", err)
-	}
+	ownedTokenKey, orphanTokenKey := tag+"-owned-token", tag+"-orphan-token"
+	seedEnabledToken(t, testsupport.SeedUser(t, tag+"-owner", nil), ownedTokenKey)
+	// 令牌属于库里不存在的用户。
+	seedEnabledToken(t, 40400, orphanTokenKey)
 
 	router := gin.New()
-	router.GET("/readonly", TokenAuthReadOnly(), func(c *gin.Context) {
+	router.GET(path, auth(), func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true})
 	})
+	visit := func(key string) tokenAuthReply {
+		t.Helper()
 
-	req := httptest.NewRequest(http.MethodGet, "/readonly", nil)
-	req.Header.Set("Authorization", "Bearer "+token.Key)
-	recorder := httptest.NewRecorder()
-
-	router.ServeHTTP(recorder, req)
-
-	if recorder.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d, body = %s", recorder.Code, http.StatusInternalServerError, recorder.Body.String())
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Authorization", "Bearer "+key)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		return decodeTokenAuthReply(t, recorder)
 	}
-	body := recorder.Body.String()
-	if !strings.Contains(body, "数据库错误，请稍后重试") {
-		t.Fatalf("expected generic database error, got: %s", body)
+
+	missing := visit(orphanTokenKey)
+	if missing.status != http.StatusUnauthorized {
+		t.Fatalf("用户不存在时的状态码 = %d, want %d（提示 %q）", missing.status, http.StatusUnauthorized, missing.message)
 	}
-	if strings.Contains(body, "record not found") || strings.Contains(body, "405") {
-		t.Fatalf("response leaked backend lookup details: %s", body)
+	if !strings.Contains(missing.message, "无效的令牌") {
+		t.Fatalf("用户不存在时应按无效令牌回应，得到: %q", missing.message)
+	}
+	if strings.Contains(missing.message, "record not found") || strings.Contains(missing.message, "404") {
+		t.Fatalf("用户不存在时的响应带出了用户查不到的细节: %q", missing.message)
+	}
+
+	stop := testsupport.FailReads(t, testsupport.TableOf("users"))
+	failed := visit(ownedTokenKey)
+	stop()
+	if failed.status != http.StatusInternalServerError {
+		t.Fatalf("读取用户被拒绝时的状态码 = %d, want %d（提示 %q）", failed.status, http.StatusInternalServerError, failed.message)
+	}
+	if !strings.Contains(failed.message, "数据库错误，请稍后重试") {
+		t.Fatalf("读取用户被拒绝时应回应通用的数据库错误，得到: %q", failed.message)
+	}
+	if strings.Contains(failed.message, testsupport.FaultError.Error()) {
+		t.Fatalf("读取用户被拒绝时的响应带出了数据库返回的原因: %q", failed.message)
 	}
 }
 

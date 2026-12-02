@@ -1,19 +1,20 @@
 package secureverificationcontroller
 
 import (
+	"errors"
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
-	"github.com/NookMux/NookMux/internal/config/system"
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
-	passkeysvc "github.com/NookMux/NookMux/internal/infra/passkey"
 	"github.com/NookMux/NookMux/internal/infra/security"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/twofa"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
+	"math"
 	"net/http"
 	"time"
 )
@@ -83,7 +84,12 @@ func UniversalVerify(c *gin.Context) {
 	// 获取用户信息
 	user := &userstore.User{Id: userId}
 	if err := user.FillUserById(); err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgPasskeyUserInfoFailed)
+		common.SysError("fill user by id failed: " + err.Error())
+		if errors.Is(err, dbstore.ErrNotFound) {
+			httpapi.ApiErrorI18n(c, i18n.MsgPasskeyUserInfoFailed)
+			return
+		}
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
 
@@ -93,16 +99,19 @@ func UniversalVerify(c *gin.Context) {
 	}
 
 	// 检查用户的验证方式
-	twoFA, _ := twofastore.GetTwoFAByUserId(userId)
+	twoFA, twoFAErr := twofastore.GetTwoFAByUserId(userId)
+	if twoFAErr != nil {
+		common.SysError("get twofa by user id failed: " + twoFAErr.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	has2FA := twoFA != nil && twoFA.IsEnabled
-
-	passkey, passkeyErr := passkeystore.GetPasskeyByUserID(userId)
-	hasPasskey := passkeyErr == nil && passkey != nil
 
 	// 根据验证方式进行验证
 	var verified bool
 	var verifyMethod string
 	var err error
+	var locked bool
 
 	switch req.Method {
 	case "2fa":
@@ -114,11 +123,26 @@ func UniversalVerify(c *gin.Context) {
 			httpapi.ApiErrorI18n(c, i18n.MsgSecureVerifyCodeRequired)
 			return
 		}
-		verified = validateTwoFactorAuth(twoFA, req.Code)
+		verified, locked, err = ValidateTwoFactorCode(twoFA, req.Code)
+		switch {
+		case locked:
+			RespondTwoFALocked(c, twoFA)
+			return
+		case err != nil:
+			common.SysError("validate 2fa code failed: " + err.Error())
+			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
 		verifyMethod = "2FA"
 
 	case "passkey":
-		if !hasPasskey {
+		// 只有 passkey 方式需要知道账户是否绑定了 Passkey。
+		if _, passkeyErr := passkeystore.GetPasskeyByUserID(userId); passkeyErr != nil {
+			if !errors.Is(passkeyErr, dbstore.ErrNotFound) {
+				common.SysError("get passkey by user id failed: " + passkeyErr.Error())
+				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+				return
+			}
 			httpapi.ApiErrorI18n(c, i18n.MsgSecureVerifyPasskeyNotEnabled)
 			return
 		}
@@ -159,6 +183,7 @@ func UniversalVerify(c *gin.Context) {
 	// 验证成功，在 session 中记录时间戳、绑定当前用户与验证用途作用域
 	now, err := setSecureVerificationSession(c, userId, req.Method, req.Scope)
 	if err != nil {
+		common.SysError("save secure verification session failed: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgPasskeySaveVerifyFailed)
 		return
 	}
@@ -226,12 +251,12 @@ func RequireScopeVerification(c *gin.Context, scope string, allowedMethods ...st
 	}
 	verifiedUserId, ok := sessionInt(session.Get(SecureVerificationUserIDSessionKey))
 	if !ok || verifiedUserId != userId {
-		ClearSecureVerification(c)
+		clearStaleVerification(c)
 		respondScopeVerificationError(c, i18n.MsgSecureVerifyInvalid)
 		return false
 	}
 	if time.Now().Unix()-verifiedAt >= SecureVerificationTimeout {
-		ClearSecureVerification(c)
+		clearStaleVerification(c)
 		respondScopeVerificationError(c, i18n.MsgSecureVerifyExpired)
 		return false
 	}
@@ -249,7 +274,7 @@ func RequireScopeVerification(c *gin.Context, scope string, allowedMethods ...st
 			}
 		}
 		if !allowed {
-			ClearSecureVerification(c)
+			clearStaleVerification(c)
 			respondScopeVerificationError(c, i18n.MsgSecureVerifyInvalid)
 			return false
 		}
@@ -267,15 +292,31 @@ func respondScopeVerificationError(c *gin.Context, msgKey string) {
 	c.Abort()
 }
 
-// ClearSecureVerification 清除安全验证态（含作用域），用于登出或验证失效。
-func ClearSecureVerification(c *gin.Context) {
+// clearStaleVerification 清除会话里对当前用户已经失效的安全验证态：验证时间、所属用户、验证方式、作用域与 Passkey
+// 就绪标记一并删除。清除没能保存时记带原因的系统错误日志：调用方照常拒绝这次请求，留在会话里的失效状态在
+// 后续请求中同样不被采信。
+func clearStaleVerification(c *gin.Context) {
 	session := sessions.Default(c)
 	session.Delete(SecureVerificationSessionKey)
 	session.Delete(SecureVerificationUserIDSessionKey)
 	session.Delete(SecureVerificationMethodSessionKey)
 	session.Delete(SecureVerificationScopeSessionKey)
 	session.Delete(PasskeyReadySessionKey)
-	_ = session.Save()
+	if err := session.Save(); err != nil {
+		common.SysError("clear secure verification session failed: " + err.Error())
+	}
+}
+
+// InvalidateUserCache 在登录凭证（两步验证、备用码、Passkey）的变更落库之后失效用户 userId 的缓存，凭证版本号的
+// 新值才对后续请求可见。出错时记带原因的系统错误日志、回应数据库错误并返回 false；failure 是系统错误日志里
+// 说明这一步的文字。
+func InvalidateUserCache(c *gin.Context, userId int, failure string) bool {
+	if err := userstore.InvalidateUserCache(userId); err != nil {
+		common.SysError(failure + ": " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return false
+	}
+	return true
 }
 
 func sessionInt(raw interface{}) (int, bool) {
@@ -318,23 +359,59 @@ func HasSecureVerificationMethodForUser(c *gin.Context, userId int, method strin
 	return ok && verifiedMethod == method
 }
 
-// validateTwoFactorAuth 统一的2FA验证函数
-func validateTwoFactorAuth(twoFA *twofastore.TwoFA, code string) bool {
-	// 尝试验证TOTP
-	if cleanCode, err := security.ValidateNumericCode(code); err == nil {
-		if isValid, _ := twoFA.ValidateTOTPAndUpdateUsage(cleanCode); isValid {
-			return true
+// ValidateTOTPCode 以 TOTP 校验 6 位数字验证码 cleanCode。返回是否验证通过；locked 为 true 表示账户处于
+// 锁定期内：账户此前已被锁定而验证码没有被校验，或这一次失败恰好达到失败次数上限而触发锁定；err 只会
+// 是数据库错误。
+func ValidateTOTPCode(twoFA *twofastore.TwoFA, cleanCode string) (bool, bool, error) {
+	valid, err := twoFA.ValidateTOTPAndUpdateUsage(cleanCode)
+	switch {
+	case !valid && twoFA.IsLocked():
+		return false, true, nil
+	case err != nil:
+		return false, false, err
+	}
+	return valid, false, nil
+}
+
+// ValidateBackupCode 校验备用码，匹配时核销。locked 为 true 表示账户处于锁定期内：账户此前已被锁定而
+// 备用码没有被校验，或这一次失败恰好达到失败次数上限而触发锁定。err 只会是数据库错误：不是备用码
+// 格式的验证码、不匹配的备用码都返回 (false, false, nil)。
+func ValidateBackupCode(twoFA *twofastore.TwoFA, code string) (bool, bool, error) {
+	valid, err := twoFA.ValidateBackupCodeAndUpdateUsage(code)
+	switch {
+	case !valid && twoFA.IsLocked():
+		return false, true, nil
+	case err != nil && !security.ValidateBackupCode(code):
+		return false, false, nil
+	}
+	return valid, false, err
+}
+
+// ValidateTwoFactorCode 依次以 TOTP 与备用码校验 code：验证码不是 6 位数字或 TOTP 不对时，同一枚验证码
+// 再按备用码校验。返回是否验证通过；locked 为 true 表示账户处于锁定期内，包括这一次失败恰好达到失败
+// 次数上限而触发锁定；err 只会是数据库错误。
+func ValidateTwoFactorCode(twoFA *twofastore.TwoFA, code string) (bool, bool, error) {
+	if cleanCode, numericErr := security.ValidateNumericCode(code); numericErr == nil {
+		valid, locked, err := ValidateTOTPCode(twoFA, cleanCode)
+		if valid || locked || err != nil {
+			return valid, locked, err
 		}
 	}
 
-	// 尝试验证备用码
-	if isValid, err := twoFA.ValidateBackupCodeAndUpdateUsage(code); err == nil && isValid {
-		return true
-	}
-
-	return false
+	// TOTP 不对：同一枚验证码再按备用码校验
+	return ValidateBackupCode(twoFA, code)
 }
 
+// RespondTwoFALocked 回应两步验证账户的锁定状态与剩余等待秒数，供校验两步验证码的处理器在账户
+// 处于锁定期内时使用。
+func RespondTwoFALocked(c *gin.Context, twoFA *twofastore.TwoFA) {
+	seconds := int64(math.Ceil(time.Until(*twoFA.LockedUntil).Seconds()))
+	httpapi.ApiErrorI18n(c, i18n.MsgTwoFALocked, map[string]any{"Seconds": seconds})
+}
+
+// consumePasskeyReady 取走用户的 Passkey 就绪标记：标记由该用户在 PasskeyReadyTimeout 秒内写入时返回
+// true。标记不属于该用户时取走并返回 false。标记的格式不对时取走并返回错误；取走标记没能保存进会话时
+// 返回会话存储的错误，这时不判定验证是否通过。
 func consumePasskeyReady(c *gin.Context, userId int) (bool, error) {
 	session := sessions.Default(c)
 	readyAtRaw := session.Get(PasskeyReadySessionKey)
@@ -344,20 +421,19 @@ func consumePasskeyReady(c *gin.Context, userId int) (bool, error) {
 
 	readyAt, ok := readyAtRaw.(int64)
 	if !ok {
-		session.Delete(PasskeyReadySessionKey)
-		_ = session.Save()
+		if err := discardPasskeyReady(c); err != nil {
+			return false, err
+		}
 		return false, fmt.Errorf("%s", i18n.T(c, i18n.MsgSecureVerifyInvalidPasskeyState))
 	}
 
 	verifiedUserId, ok := sessionInt(session.Get(SecureVerificationUserIDSessionKey))
 	if !ok || verifiedUserId != userId {
-		session.Delete(PasskeyReadySessionKey)
-		_ = session.Save()
-		return false, nil
+		err := discardPasskeyReady(c)
+		return false, err
 	}
 
-	session.Delete(PasskeyReadySessionKey)
-	if err := session.Save(); err != nil {
+	if err := discardPasskeyReady(c); err != nil {
 		return false, err
 	}
 	if time.Now().Unix()-readyAt >= PasskeyReadyTimeout {
@@ -366,80 +442,14 @@ func consumePasskeyReady(c *gin.Context, userId int) (bool, error) {
 	return true, nil
 }
 
-// PasskeyVerifyForSecure 用于安全验证的 Passkey 验证流程
-// 整合了 begin 和 finish 流程
-func PasskeyVerifyForSecure(c *gin.Context) {
-	if !system.GetPasskeySettings().Enabled {
-		httpapi.ApiErrorI18n(c, i18n.MsgPasskeyLoginDisabled)
-		return
+// discardPasskeyReady 取走会话里的 Passkey 就绪标记：删除之后保存。保存没有成功时记带原因的系统错误日志
+// 并返回会话存储的错误。
+func discardPasskeyReady(c *gin.Context) error {
+	session := sessions.Default(c)
+	session.Delete(PasskeyReadySessionKey)
+	if err := session.Save(); err != nil {
+		common.SysError("delete passkey ready session failed: " + err.Error())
+		return err
 	}
-
-	userId := c.GetInt("id")
-	if userId == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": i18n.T(c, i18n.MsgNotLoggedIn),
-		})
-		return
-	}
-
-	user := &userstore.User{Id: userId}
-	if err := user.FillUserById(); err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgPasskeyUserInfoFailed)
-		return
-	}
-
-	if user.Status != common.UserStatusEnabled {
-		httpapi.ApiErrorI18n(c, i18n.MsgPasskeyUserDisabled)
-		return
-	}
-
-	credential, err := passkeystore.GetPasskeyByUserID(userId)
-	if err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgPasskeyNotBound)
-		return
-	}
-
-	wa, err := passkeysvc.BuildWebAuthn(c.Request)
-	if err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgSecureVerifyFailed)
-		return
-	}
-
-	waUser := passkeysvc.NewWebAuthnUser(user, credential)
-	sessionData, err := passkeysvc.PopSessionData(c, passkeysvc.VerifySessionKey)
-	if err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgPasskeyInvalidSession)
-		return
-	}
-
-	_, err = wa.FinishLogin(waUser, *sessionData, c.Request)
-	if err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgSecureVerifyFailed)
-		return
-	}
-
-	// 更新凭证的最后使用时间
-	usedAt := time.Now()
-	credential.LastUsedAt = &usedAt
-	if err := passkeystore.UpsertPasskeyCredential(credential); err != nil {
-		common.SysError("upsert passkey credential failed: " + err.Error())
-		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
-		return
-	}
-
-	// 验证成功，设置 session
-	_, err = PasskeyVerifyAndMarkReadySession(c, userId)
-	if err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgPasskeySaveVerifyFailed)
-		return
-	}
-
-	// 记录日志
-	userstore.RecordLog(userId, logstore.LogTypeSystem, "Passkey 安全验证成功")
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": i18n.T(c, i18n.MsgPasskeyVerifyOK),
-	})
+	return nil
 }

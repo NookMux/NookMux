@@ -14,7 +14,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/NookMux/NookMux/internal/store/user"
-	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"net"
@@ -41,7 +40,7 @@ func validUserInfo(username string, role int) bool {
 func clearAndReject(c *gin.Context, session sessions.Session, status int, message string) {
 	session.Clear()
 	if err := session.Save(); err != nil {
-		common.SysLog("failed to save cleared session: " + err.Error())
+		common.SysError("failed to save cleared session: " + err.Error())
 	}
 	c.JSON(status, gin.H{
 		"success": false,
@@ -74,7 +73,14 @@ func authHelper(c *gin.Context, minRole int) {
 		user, authErr := userstore.ValidateAccessToken(accessToken)
 		if authErr != nil {
 			if errors.Is(authErr, dbstore.ErrDatabase) {
-				common.SysLog("ValidateAccessToken database error: " + authErr.Error())
+				// 读取账户失败的原因在数据库：回应数据库错误，不按访问令牌无效回应。
+				common.SysError("ValidateAccessToken database error: " + authErr.Error())
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"success": false,
+					"message": i18n.T(c, i18n.MsgDatabaseError),
+				})
+				c.Abort()
+				return
 			}
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
@@ -122,11 +128,19 @@ func authHelper(c *gin.Context, minRole int) {
 			return
 		}
 		latestUser, dbErr := userstore.GetUserById(userId, false)
-		if dbErr != nil || latestUser == nil || latestUser.Id == 0 {
-			// User likely deleted, or DB unavailable. Fail closed: drop the
-			// stale session and force re-login.
-			common.SysLog(fmt.Sprintf("authHelper session re-validation failed for user %d: %v", userId, dbErr))
-			clearAndReject(c, session, http.StatusUnauthorized, i18n.T(c, i18n.MsgAuthSessionExpired))
+		if dbErr != nil {
+			if errors.Is(dbErr, dbstore.ErrNotFound) {
+				// 用户已不存在：这段会话不再对应任何用户，清掉它并要求重新登录。
+				clearAndReject(c, session, http.StatusUnauthorized, i18n.T(c, i18n.MsgAuthSessionExpired))
+				return
+			}
+			// 读取用户失败的原因在数据库，会话本身仍然可信：保留会话，这次请求按数据库错误拒绝。
+			common.SysError(fmt.Sprintf("authHelper session re-validation failed for user %d: %v", userId, dbErr))
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"success": false,
+				"message": i18n.T(c, i18n.MsgDatabaseError),
+			})
+			c.Abort()
 			return
 		}
 		// Override the session snapshot with the authoritative values.
@@ -241,33 +255,6 @@ func TryUserAuth() func(c *gin.Context) {
 	}
 }
 
-// PricingAuth 根据模型广场的 requireAuth 配置动态决定认证策略：
-// 如果开启了 requireAuth，则强制校验用户登录态（token/session 必须有效）；
-// 如果未开启，则使用宽松认证（TryUserAuth），不强制登录。
-func PricingAuth() func(c *gin.Context) {
-	return func(c *gin.Context) {
-		common.OptionMapRWMutex.RLock()
-		headerNavModulesStr := common.OptionMap["HeaderNavModules"]
-		common.OptionMapRWMutex.RUnlock()
-
-		if headerNavModulesStr != "" {
-			var modules struct {
-				Pricing struct {
-					RequireAuth bool `json:"requireAuth"`
-				} `json:"pricing"`
-			}
-			if err := jsonx.Unmarshal([]byte(headerNavModulesStr), &modules); err == nil {
-				if modules.Pricing.RequireAuth {
-					authHelper(c, common.RoleCommonUser)
-					return
-				}
-			}
-		}
-		// 未开启 requireAuth 或配置解析失败，使用宽松认证
-		TryUserAuth()(c)
-	}
-}
-
 func UserAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		authHelper(c, common.RoleCommonUser)
@@ -286,14 +273,10 @@ func RootAuth() func(c *gin.Context) {
 	}
 }
 
-func WssAuth(c *gin.Context) {
-
-}
-
 // TokenAuthReadOnly 宽松版本的令牌认证中间件，用于只读查询接口。
 // 只验证令牌 key 是否存在，不检查令牌状态、过期时间、额度和 IP 限制。
 // 即使令牌已过期、已耗尽或已禁用，也允许访问。
-// 仍然检查用户是否被封禁。
+// 仍然检查用户是否存在且未被封禁：用户已不存在的令牌照按无效令牌回应。
 func TokenAuthReadOnly() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		key := c.Request.Header.Get("Authorization")
@@ -311,23 +294,35 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		// 完整密钥（密钥前缀 + 随机串）即数据库存储形态，直接查库匹配；
 		// 未命中时剥离「-渠道ID」样式后缀重试，兼容密钥随机部分不含 '-' 之外的旧用法。
 		token, err := tokenstore.GetTokenByKey(key, false)
-		if err != nil {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			if baseKey, _ := splitTokenChannelSuffix(key); baseKey != key {
 				token, err = tokenstore.GetTokenByKey(baseKey, false)
 			}
 		}
 		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": i18n.T(c, i18n.MsgInvalidToken),
-			})
-			c.Abort()
+			if !errors.Is(err, dbstore.ErrNotFound) {
+				// 查询令牌失败的原因在数据库：回应数据库错误，不按令牌无效回应。
+				common.SysError("TokenAuthReadOnly token lookup error: " + err.Error())
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"success": false,
+					"message": i18n.T(c, i18n.MsgDatabaseError),
+				})
+				c.Abort()
+				return
+			}
+			rejectInvalidToken(c)
 			return
 		}
 
 		userCache, err := userstore.GetUserCache(token.UserId)
 		if err != nil {
-			common.SysLog("TokenAuthReadOnly user cache error: " + err.Error())
+			if errors.Is(err, dbstore.ErrNotFound) {
+				// 令牌所属的用户已不存在：令牌随之失效，按无效令牌回应。
+				rejectInvalidToken(c)
+				return
+			}
+			// 读取用户失败的原因在数据库：回应数据库错误，不按令牌无效回应。
+			common.SysError("TokenAuthReadOnly user cache error: " + err.Error())
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
 				"message": i18n.T(c, i18n.MsgDatabaseError),
@@ -420,7 +415,7 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		if err != nil {
 			if errors.Is(err, dbstore.ErrDatabase) {
-				common.SysLog("ValidateUserToken database error: " + err.Error())
+				common.SysError("ValidateUserToken database error: " + err.Error())
 				abortWithOpenAiMessage(c, http.StatusInternalServerError, i18n.T(c, i18n.MsgDatabaseError))
 			} else {
 				abortWithOpenAiMessage(c, http.StatusUnauthorized, i18n.T(c, i18n.MsgInvalidToken))
@@ -446,7 +441,13 @@ func TokenAuth() func(c *gin.Context) {
 
 		userCache, err := userstore.GetUserCache(token.UserId)
 		if err != nil {
-			common.SysLog("TokenAuth user cache error: " + err.Error())
+			if errors.Is(err, dbstore.ErrNotFound) {
+				// 令牌所属的用户已不存在：令牌随之失效，按无效令牌回应。
+				abortWithOpenAiMessage(c, http.StatusUnauthorized, i18n.T(c, i18n.MsgInvalidToken))
+				return
+			}
+			// 读取用户失败的原因在数据库：回应数据库错误，不按令牌无效回应。
+			common.SysError("TokenAuth user cache error: " + err.Error())
 			abortWithOpenAiMessage(c, http.StatusInternalServerError, i18n.T(c, i18n.MsgDatabaseError))
 			return
 		}
@@ -483,6 +484,15 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		c.Next()
 	}
+}
+
+// rejectInvalidToken 按无效令牌拒绝只读接口的请求：状态码 401，提示为令牌无效。
+func rejectInvalidToken(c *gin.Context) {
+	c.JSON(http.StatusUnauthorized, gin.H{
+		"success": false,
+		"message": i18n.T(c, i18n.MsgInvalidToken),
+	})
+	c.Abort()
 }
 
 // splitTokenChannelSuffix 将「完整密钥-渠道ID」形态的请求密钥拆为完整密钥与渠道 ID。
@@ -552,12 +562,29 @@ func SetupContextForToken(c *gin.Context, token *tokenstore.Token, specificChann
 	httpapi.SetContextKey(c, common.ContextKeyTokenGroup, token.Group)
 	httpapi.SetContextKey(c, common.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
 	if specificChannelId != "" {
-		if userstore.IsAdmin(token.UserId) {
-			c.Set("specific_channel_id", specificChannelId)
-		} else {
+		isAdmin, err := tokenOwnerIsAdmin(token.UserId)
+		if err != nil {
+			common.SysError("TokenAuth admin check for specifying a channel failed: " + err.Error())
+			abortWithOpenAiMessage(c, http.StatusInternalServerError, i18n.T(c, i18n.MsgDatabaseError))
+			return err
+		}
+		if !isAdmin {
 			abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthSpecificChannelDenied))
 			return fmt.Errorf("%s", i18n.T(c, i18n.MsgAuthSpecificChannelDenied))
 		}
+		c.Set("specific_channel_id", specificChannelId)
 	}
 	return nil
+}
+
+// tokenOwnerIsAdmin 报告令牌所属的用户是否是管理员。用户已不存在时不是管理员；读取用户出错时返回错误。
+func tokenOwnerIsAdmin(userId int) (bool, error) {
+	owner, err := userstore.GetUserById(userId, false)
+	if errors.Is(err, dbstore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return owner.Role >= common.RoleAdminUser, nil
 }

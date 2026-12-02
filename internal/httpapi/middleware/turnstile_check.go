@@ -39,7 +39,7 @@ func TurnstileCheck() gin.HandlerFunc {
 				"remoteip": {c.ClientIP()},
 			})
 			if err != nil {
-				common.SysLog(err.Error())
+				common.SysError("turnstile verify request failed: " + err.Error())
 				c.JSON(http.StatusOK, gin.H{
 					"success": false,
 					"message": i18n.T(c, i18n.MsgAuthTurnstileRequestFailed),
@@ -51,7 +51,7 @@ func TurnstileCheck() gin.HandlerFunc {
 			var res turnstileCheckResponse
 			err = jsonx.DecodeJson(rawRes.Body, &res)
 			if err != nil {
-				common.SysLog(err.Error())
+				common.SysError("failed to decode turnstile verify response: " + err.Error())
 				c.JSON(http.StatusOK, gin.H{
 					"success": false,
 					"message": i18n.T(c, i18n.MsgAuthTurnstileRequestFailed),
@@ -70,6 +70,7 @@ func TurnstileCheck() gin.HandlerFunc {
 			session.Set("turnstile", true)
 			err = session.Save()
 			if err != nil {
+				common.SysError("failed to save turnstile session: " + err.Error())
 				c.JSON(http.StatusOK, gin.H{
 					"message": i18n.T(c, i18n.MsgUserSessionSaveFailed),
 					"success": false,

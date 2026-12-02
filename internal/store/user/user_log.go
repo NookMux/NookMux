@@ -25,7 +25,7 @@ func RecordLog(userId int, logType int, content string) {
 	}
 	err := dbstore.LOG_DB.Create(logEntry).Error
 	if err != nil {
-		common.SysLog("failed to record log: " + err.Error())
+		common.SysError("failed to record log: " + err.Error())
 	}
 }
 
@@ -48,7 +48,7 @@ func RecordLogWithAdminInfo(userId int, logType int, content string, adminInfo m
 	}
 	err := dbstore.LOG_DB.Create(logEntry).Error
 	if err != nil {
-		common.SysLog("failed to record log: " + err.Error())
+		common.SysError("failed to record log: " + err.Error())
 	}
 }
 

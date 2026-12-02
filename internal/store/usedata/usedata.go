@@ -2,7 +2,11 @@ package usedatastore
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
+	"strings"
+
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"gorm.io/gorm"
@@ -67,6 +71,10 @@ type QuotaData struct {
 	Count     int    `json:"count" gorm:"default:0"`
 	FailCount int    `json:"fail_count" gorm:"default:0"`
 	Quota     int    `json:"quota" gorm:"default:0"`
+
+	// flushFailures 是这一行连续落库失败的轮数，只在内存缓存里有意义。字段不导出，
+	// 落库与 JSON 序列化都不会带上它。
+	flushFailures int
 }
 
 func UpdateQuotaData() {
@@ -75,7 +83,9 @@ func UpdateQuotaData() {
 		interval := quotaDataFlushInterval()
 		if QuotaDataWriteEnabled() && time.Since(lastUpdatedAt) >= interval {
 			common.SysLog("正在更新数据看板数据...")
-			SaveQuotaDataCache()
+			if err := SaveQuotaDataCache(); err != nil {
+				common.SysError(err.Error())
+			}
 			lastUpdatedAt = time.Now()
 		}
 		// When the data pipeline is disabled there is nothing to do. Sleep in
@@ -99,8 +109,14 @@ func UpdateQuotaData() {
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
 
+// quotaDataCacheKey 是内存缓存里一行聚合数据的键：同一（用户、用户名、模型、平台、
+// 小时桶）的数据在缓存里累加到同一个键上。
+func quotaDataCacheKey(userId int, username string, modelName string, platform string, createdAt int64) string {
+	return fmt.Sprintf("%d-%s-%s-%s-%d", userId, username, modelName, platform, createdAt)
+}
+
 func logQuotaDataCache(userId int, username string, modelName string, platform string, quota int, createdAt int64, tokenUsed int) {
-	key := fmt.Sprintf("%d-%s-%s-%s-%d", userId, username, modelName, platform, createdAt)
+	key := quotaDataCacheKey(userId, username, modelName, platform, createdAt)
 	quotaData, ok := CacheQuotaData[key]
 	if ok {
 		quotaData.Count += 1
@@ -167,7 +183,7 @@ func LogQuotaErrorData(userId int, username string, modelName string, platform s
 
 	CacheQuotaDataLock.Lock()
 	defer CacheQuotaDataLock.Unlock()
-	key := fmt.Sprintf("%d-%s-%s-%s-%d", userId, username, modelName, platform, createdAt)
+	key := quotaDataCacheKey(userId, username, modelName, platform, createdAt)
 	quotaData, ok := CacheQuotaData[key]
 	if ok {
 		quotaData.FailCount += 1
@@ -187,7 +203,30 @@ func LogQuotaErrorData(userId int, username string, modelName string, platform s
 	CacheQuotaData[key] = quotaData
 }
 
-func SaveQuotaDataCache() {
+// quotaDataRowCondition 按聚合维度（用户、用户名、模型、平台、小时桶）定位 quota_data 行。
+const quotaDataRowCondition = "user_id = ? and username = ? and model_name = ? and platform = ? and created_at = ?"
+
+// QuotaDataMaxRetries 是一行聚合数据连续落库失败的上限：连续失败这么多轮即丢弃该行。
+//
+// 依据是按落库间隔折算出来的保留时长。落库间隔取
+// dashboard_config.quota_data_refresh_interval，默认 3600 秒、下限 60 秒：一行从第一次
+// 失败到被丢弃跨 24 轮落库，默认间隔下约 23 小时，下限间隔下约 23 分钟。数据库的短时
+// 故障在这段时间内恢复时，留待重试的行都能落库且计数不丢；持续更久时这些行不再无限期
+// 占用内存，丢弃时记一条系统错误日志。
+const QuotaDataMaxRetries = 24
+
+// quotaDataFailureKinds 是一轮落库的错误里最多逐条列出的种类数，超出的种类只计数。
+const quotaDataFailureKinds = 5
+
+// SaveQuotaDataCache 把内存缓存里的数据看板聚合行逐行落库，全部成功返回 nil。
+// quota_data 没有唯一键，做不了原子 upsert，每一行都是先查后写：库里已有同一
+// （用户、用户名、模型、平台、小时桶）的行就累加，没有就插入。
+//
+// 各行互不影响，一行出错不耽误其余行。出错的行连同它本轮的计数放回内存缓存，与随后
+// 新写入的数据合在一起，等下一次落库重试；同一个键连续失败 QuotaDataMaxRetries 轮即
+// 丢弃，并记一条系统错误日志。全部行处理完之后，只要有出错或丢弃就返回错误，错误里
+// 带成功、留待重试、丢弃的条数。
+func SaveQuotaDataCache() error {
 	// 先在锁内换出待落盘快照，数据库 I/O 在锁外执行，避免长时间持锁
 	// 阻塞请求路径的 LogQuotaData / LogQuotaErrorData 写缓存。
 	CacheQuotaDataLock.Lock()
@@ -195,34 +234,193 @@ func SaveQuotaDataCache() {
 	CacheQuotaData = make(map[string]*QuotaData)
 	CacheQuotaDataLock.Unlock()
 
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range pending {
-		quotaDataDB := &QuotaData{}
-		dbstore.DB.Table("quota_data").Where("user_id = ? and username = ? and model_name = ? and platform = ? and created_at = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.Platform, quotaData.CreatedAt).First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			increaseQuotaData(quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.Platform, quotaData.Count, quotaData.Quota, quotaData.CreatedAt, quotaData.TokenUsed, quotaData.FailCount)
-		} else {
-			dbstore.DB.Table("quota_data").Create(quotaData)
+	// 键有序：错误与日志里作为样例的行是确定的。
+	keys := make([]string, 0, len(pending))
+	for key := range pending {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var (
+		saved    int
+		retrying []string
+		failures quotaDataWriteFailures
+		dropped  quotaDataDrop
+	)
+	for _, key := range keys {
+		row := pending[key]
+		err := saveQuotaData(row)
+		switch {
+		case err == nil:
+			saved++
+		case row.flushFailures+1 >= QuotaDataMaxRetries:
+			dropped.add(row)
+		default:
+			row.flushFailures++
+			retrying = append(retrying, key)
+		}
+		if err != nil {
+			failures.add(err, row)
 		}
 	}
-	common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", len(pending)))
+	requeueQuotaData(pending, retrying)
+
+	if failures.empty() {
+		common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", len(keys)))
+		return nil
+	}
+	if dropped.rows > 0 {
+		common.SysError(fmt.Sprintf("数据看板数据连续 %d 轮落库失败，丢弃 %s；原因: %s", QuotaDataMaxRetries, dropped.describe(), failures.describe()))
+	}
+	return fmt.Errorf("保存数据看板数据失败，已保存 %d 条、%d 条留待下次落库、%d 条丢弃: %w", saved, len(retrying), dropped.rows, failures.joined())
 }
 
-func increaseQuotaData(userId int, username string, modelName string, platform string, count int, quota int, createdAt int64, tokenUsed int, failCount int) {
-	err := dbstore.DB.Table("quota_data").Where("user_id = ? and username = ? and model_name = ? and platform = ? and created_at = ?",
-		userId, username, modelName, platform, createdAt).Updates(map[string]interface{}{
-		"count":      gorm.Expr("count + ?", count),
-		"quota":      gorm.Expr("quota + ?", quota),
-		"token_used": gorm.Expr("token_used + ?", tokenUsed),
-		"fail_count": gorm.Expr("fail_count + ?", failCount),
+// requeueQuotaData 把没能落库的聚合行放回内存缓存：缓存里已有同一键的新数据时
+// 把两边的计数相加。连续失败的轮数属于这个键，合并后由缓存里的行带着。
+func requeueQuotaData(pending map[string]*QuotaData, keys []string) {
+	CacheQuotaDataLock.Lock()
+	defer CacheQuotaDataLock.Unlock()
+	for _, key := range keys {
+		row := pending[key]
+		cached, ok := CacheQuotaData[key]
+		if !ok {
+			CacheQuotaData[key] = row
+			continue
+		}
+		cached.Count += row.Count
+		cached.Quota += row.Quota
+		cached.TokenUsed += row.TokenUsed
+		cached.FailCount += row.FailCount
+		cached.flushFailures = row.flushFailures
+	}
+}
+
+// quotaDataWriteFailure 是一轮落库里的同一种出错：这种错涉及的行数，与第一处出错的行。
+type quotaDataWriteFailure struct {
+	err    error
+	rows   int
+	sample *QuotaData
+}
+
+// quotaDataWriteFailures 是一轮落库里出过的错，按错误文本归并：同一种错只列一次。
+// 最多逐条记录 quotaDataFailureKinds 种，超出的种类只计数。
+type quotaDataWriteFailures struct {
+	kinds  []*quotaDataWriteFailure
+	byText map[string]int
+	others int
+}
+
+// empty 报告这一轮是否有行出错。
+func (f *quotaDataWriteFailures) empty() bool {
+	return len(f.kinds) == 0
+}
+
+// add 记下 row 落库时出的错 err。
+func (f *quotaDataWriteFailures) add(err error, row *QuotaData) {
+	if index, ok := f.byText[err.Error()]; ok {
+		f.kinds[index].rows++
+		return
+	}
+	if len(f.kinds) >= quotaDataFailureKinds {
+		f.others++
+		return
+	}
+	if f.byText == nil {
+		f.byText = make(map[string]int)
+	}
+	f.byText[err.Error()] = len(f.kinds)
+	f.kinds = append(f.kinds, &quotaDataWriteFailure{err: err, rows: 1, sample: row})
+}
+
+// annotated 把每种错写成带涉及行数与样例行的错误，保留原有的错误链。
+func (f *quotaDataWriteFailures) annotated() []error {
+	errs := make([]error, 0, len(f.kinds))
+	for _, kind := range f.kinds {
+		errs = append(errs, fmt.Errorf("%w（%d 行，如 %s）", kind.err, kind.rows, describeQuotaDataRow(kind.sample)))
+	}
+	return errs
+}
+
+// joined 把各种错合并成一个错误，供调用方按错误链识别每一种错。
+func (f *quotaDataWriteFailures) joined() error {
+	return errors.Join(f.annotated()...)
+}
+
+// describe 把各种错写成一行文字。
+func (f *quotaDataWriteFailures) describe() string {
+	annotated := f.annotated()
+	parts := make([]string, 0, len(annotated)+1)
+	for _, err := range annotated {
+		parts = append(parts, err.Error())
+	}
+	if f.others > 0 {
+		parts = append(parts, fmt.Sprintf("另有 %d 种错误", f.others))
+	}
+	return strings.Join(parts, "；")
+}
+
+// quotaDataDrop 汇总一轮里被丢弃的聚合行：行数、合计的计数与其中的一行（样例）。
+type quotaDataDrop struct {
+	rows      int
+	count     int
+	quota     int
+	tokenUsed int
+	failCount int
+	sample    *QuotaData
+}
+
+// add 计入一行被丢弃的聚合数据。
+func (d *quotaDataDrop) add(row *QuotaData) {
+	if d.rows == 0 {
+		d.sample = row
+	}
+	d.rows++
+	d.count += row.Count
+	d.quota += row.Quota
+	d.tokenUsed += row.TokenUsed
+	d.failCount += row.FailCount
+}
+
+// describe 写出被丢弃的行数、合计的计数与样例行。
+func (d *quotaDataDrop) describe() string {
+	return fmt.Sprintf("%d 行（请求数 %d、额度 %d、token %d、失败数 %d），如 %s", d.rows, d.count, d.quota, d.tokenUsed, d.failCount, describeQuotaDataRow(d.sample))
+}
+
+// describeQuotaDataRow 写出一行聚合数据的定位信息：用户、模型、平台与小时桶。
+func describeQuotaDataRow(row *QuotaData) string {
+	return fmt.Sprintf("用户 %d（%s）的模型 %q、平台 %q、小时桶 %d", row.UserID, row.Username, row.ModelName, row.Platform, row.CreatedAt)
+}
+
+// saveQuotaData 落库一行聚合数据（先查后写，见 SaveQuotaDataCache）。
+func saveQuotaData(quotaData *QuotaData) error {
+	args := []any{quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.Platform, quotaData.CreatedAt}
+	existing := &QuotaData{}
+	err := dbstore.DB.Table("quota_data").Where(quotaDataRowCondition, args...).First(existing).Error
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		if err := dbstore.DB.Table("quota_data").Create(quotaData).Error; err != nil {
+			return fmt.Errorf("插入 quota_data 失败: %w", err)
+		}
+		return nil
+	case err != nil:
+		return fmt.Errorf("查询 quota_data 失败: %w", err)
+	default:
+		return increaseQuotaData(existing.Id, quotaData)
+	}
+}
+
+// increaseQuotaData 把一行缓存的计数累加到 id 对应的 quota_data 行上。
+func increaseQuotaData(id int, quotaData *QuotaData) error {
+	err := dbstore.DB.Table("quota_data").Where("id = ?", id).Updates(map[string]any{
+		"count":      gorm.Expr("count + ?", quotaData.Count),
+		"quota":      gorm.Expr("quota + ?", quotaData.Quota),
+		"token_used": gorm.Expr("token_used + ?", quotaData.TokenUsed),
+		"fail_count": gorm.Expr("fail_count + ?", quotaData.FailCount),
 	}).Error
 	if err != nil {
-		common.SysLog(fmt.Sprintf("increaseQuotaData error: %s", err))
+		return fmt.Errorf("累加 quota_data 行 %d 失败: %w", id, err)
 	}
+	return nil
 }
 
 const quotaDataAggregateSelect = "model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(fail_count) as fail_count, created_at"
@@ -358,43 +556,43 @@ func GetAllQuotaStat(startTime int64, endTime int64) (QuotaStat, error) {
 }
 
 // DeleteQuotaDataInRange 删除 created_at 在 [startTimestamp, endTimestamp] 区间内的
-// quota_data 聚合行。startTimestamp 为 0 表示不限下界，endTimestamp 为 0 表示不限上界。
-// 分批删除避免单次事务过大；完成后清空用户分析内存缓存，保证统计口径与库内数据一致。
+// quota_data 聚合行，返回删除的行数。startTimestamp 为 0 表示不限下界，endTimestamp 为 0
+// 表示不限上界；两者都为 0 时没有删除范围，返回 gorm.ErrMissingWhereClause。
+// limit 是每条语句最多删除的行数（小于等于 0 时取 100）：按主键分批、
+// 循环到区间内的聚合行清空为止，各批自行提交；中途出错时返回已删除的行数与错误。
+// 全部删除后清空用户分析内存缓存，保证统计口径与库内数据一致。
 // 基于 quota_data 的排行榜缓存（domain/rankings）由调用方负责失效。
 func DeleteQuotaDataInRange(ctx context.Context, startTimestamp, endTimestamp int64, limit int) (int64, error) {
+	if startTimestamp <= 0 && endTimestamp <= 0 {
+		return 0, gorm.ErrMissingWhereClause
+	}
 	if limit <= 0 {
 		limit = 100
 	}
-	var total int64 = 0
-
-	for {
-		if nil != ctx.Err() {
-			return total, ctx.Err()
-		}
-
-		tx := dbstore.DB.Where("created_at <= ?", endTimestamp)
-		if startTimestamp > 0 {
-			tx = tx.Where("created_at >= ?", startTimestamp)
-		}
-		result := tx.Limit(limit).Delete(&QuotaData{})
-		if nil != result.Error {
-			return total, result.Error
-		}
-
-		total += result.RowsAffected
-
-		if result.RowsAffected < int64(limit) {
-			break
-		}
+	tx := dbstore.DB.WithContext(ctx).Model(&QuotaData{})
+	if startTimestamp > 0 {
+		tx = tx.Where("created_at >= ?", startTimestamp)
+	}
+	if endTimestamp > 0 {
+		tx = tx.Where("created_at <= ?", endTimestamp)
+	}
+	deleted, err := dbstore.DeleteInBatches(tx, limit)
+	if err != nil {
+		return deleted, err
 	}
 
 	ClearUserAnalyticsCache()
-	return total, nil
+	return deleted, nil
 }
 
 // RecalculateQuotaData 从 logs 表重新聚合指定时间范围的 quota_data（先删后插）。
 // 聚合以 SQL GROUP BY 在日志库内完成，内存占用与聚合结果行数成正比，而非
 // 时间范围内的日志原始行数。
+//
+// 同一时间范围的并发重算不串行化、不保证结果。MySQL 默认的可重复读下，本地事务里取
+// 主键的查询看不到并发事务已提交的删除，删除对那些行不生效，分批删除以
+// dbstore.ErrDeleteStalled 结束并整体回滚，本次重算不留下任何改动（quota_data 是并发
+// 那次提交后的样子），调用方重试即可完成。
 func RecalculateQuotaData(startTime int64, endTime int64) error {
 	// 对齐到小时桶边界，避免部分小时数据不一致
 	startTime = startTime - (startTime % 3600)
@@ -410,7 +608,9 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 		Username  string
 		ModelName string
 		Platform  string
-		CreatedAt int64
+		// CreatedAt 是分桶表达式的结果。整数除法不截断的日志库上该表达式带 FLOOR，
+		// 结果是浮点数，按浮点数读出，使用时转成整数。
+		CreatedAt float64
 		Count     int
 		Quota     int
 		TokenUsed int
@@ -466,7 +666,7 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 	for _, r := range successRows {
 		// 根据写入层聚合粒度配置调整 key 维度和 token 记录
 		userId, username, modelName, tokenUsed := applyTrackingConfig(r.UserId, r.Username, r.ModelName, r.TokenUsed)
-		v := ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: r.CreatedAt})
+		v := ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: int64(r.CreatedAt)})
 		v.Count += r.Count
 		v.Quota += r.Quota
 		v.TokenUsed += tokenUsed
@@ -474,7 +674,7 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 	for _, r := range failRows {
 		// 失败日志按同一配置聚合 key 维度（不记录 token）
 		userId, username, modelName, _ := applyTrackingConfig(r.UserId, r.Username, r.ModelName, 0)
-		ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: r.CreatedAt}).FailCount += r.Count
+		ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: int64(r.CreatedAt)}).FailCount += r.Count
 	}
 
 	// 构建批量插入数据
@@ -493,9 +693,11 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 		})
 	}
 
-	// 事务保护：先删后插
+	// 事务保护：先删后插，删除与插入同一个事务；删除按主键分批，每条语句最多删
+	// DefaultDeleteBatchSize 行，各批都落在这个事务里，随它一起提交或回滚。
 	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Table("quota_data").Where("created_at >= ? and created_at <= ?", startTime, endTime).Delete(nil).Error; err != nil {
+		scope := tx.Model(&QuotaData{}).Where("created_at >= ? and created_at <= ?", startTime, endTime)
+		if _, err := dbstore.DeleteInBatches(scope, dbstore.DefaultDeleteBatchSize); err != nil {
 			return fmt.Errorf("删除旧 quota_data 失败: %w", err)
 		}
 		if len(batch) > 0 {

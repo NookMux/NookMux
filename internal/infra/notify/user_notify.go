@@ -17,10 +17,15 @@ import (
 )
 
 func NotifyRootUser(t string, subject string, content string) {
-	user := userstore.GetRootUser().ToBaseUser()
-	err := NotifyUser(user.Id, user.Email, user.GetSetting(), shared.NewNotify(t, subject, content, nil))
+	user, err := userstore.GetRootUser()
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to notify root user: %s", err.Error()))
+		common.SysError(fmt.Sprintf("failed to load root user: %s", err.Error()))
+		return
+	}
+	base := user.ToBaseUser()
+	err = NotifyUser(base.Id, base.Email, base.GetSetting(), shared.NewNotify(t, subject, content, nil))
+	if err != nil {
+		common.SysError(fmt.Sprintf("failed to notify root user: %s", err.Error()))
 	}
 }
 
@@ -33,7 +38,7 @@ func NotifyUser(userId int, userEmail string, userSetting shared.UserSetting, da
 	// Check notification limit
 	canSend, err := CheckNotificationLimit(userId, data.Type)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to check notification limit: %s", err.Error()))
+		common.SysError(fmt.Sprintf("failed to check notification limit: %s", err.Error()))
 		return err
 	}
 	if !canSend {

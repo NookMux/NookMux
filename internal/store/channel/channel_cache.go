@@ -2,6 +2,7 @@ package channelstore
 
 import (
 	"errors"
+	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config/ratio"
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
@@ -19,18 +20,24 @@ var group2model2channels map[string]map[string][]int // enabled channel
 var channelsIDM map[int]*Channel                     // all channels include disabled
 var channelSyncLock sync.RWMutex
 
-func InitChannelCache() {
+// InitChannelCache 用数据库里的渠道与能力重建内存渠道缓存。两份缓存内容全部构建成功之后才
+// 整体替换现有缓存；读取失败时返回错误，现有缓存保持不变。
+func InitChannelCache() error {
 	if !common.MemoryCacheEnabled {
-		return
+		return nil
 	}
 	newChannelId2channel := make(map[int]*Channel)
 	var channels []*Channel
-	dbstore.DB.Find(&channels)
+	if err := dbstore.DB.Find(&channels).Error; err != nil {
+		return fmt.Errorf("failed to query channels: %w", err)
+	}
 	for _, channel := range channels {
 		newChannelId2channel[channel.Id] = channel
 	}
 	var abilities []*Ability
-	dbstore.DB.Find(&abilities)
+	if err := dbstore.DB.Find(&abilities).Error; err != nil {
+		return fmt.Errorf("failed to query abilities: %w", err)
+	}
 	groups := make(map[string]bool)
 	for _, ability := range abilities {
 		groups[ability.Group] = true
@@ -84,13 +91,18 @@ func InitChannelCache() {
 	channelsIDM = newChannelId2channel
 	channelSyncLock.Unlock()
 	common.SysLog("channels synced from database")
+	return nil
 }
 
+// SyncChannelCache 每隔 frequency 秒按数据库重建一次内存渠道缓存。重建失败时保留现有缓存，
+// 错误记入系统日志，下一轮继续同步。
 func SyncChannelCache(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog("syncing channels from database")
-		InitChannelCache()
+		if err := InitChannelCache(); err != nil {
+			common.SysError(fmt.Sprintf("failed to sync channel cache: %v", err))
+		}
 	}
 }
 
@@ -271,8 +283,8 @@ func preferChannelsByAPIType(channels []*Channel, preferredAPIType int) []*Chann
 	return channels
 }
 
-// GetPriorityCount returns the number of distinct priority levels for a group/model pair.
-func GetPriorityCount(group string, model string) int {
+// GetPriorityCount 返回某分组/模型下的优先级档数。内存缓存关闭时读数据库，统计失败时返回错误。
+func GetPriorityCount(group string, model string) (int, error) {
 	if !common.MemoryCacheEnabled {
 		return getPriorityCountDB(group, model)
 	}
@@ -292,7 +304,15 @@ func GetPriorityCount(group string, model string) int {
 			uniquePriorities[int(channel.GetPriority())] = true
 		}
 	}
-	return len(uniquePriorities)
+	return len(uniquePriorities), nil
+}
+
+// cachedChannel 返回内存缓存里的渠道，缓存里没有这个渠道时 found 为 false。
+func cachedChannel(id int) (channel *Channel, found bool) {
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	channel, found = channelsIDM[id]
+	return channel, found
 }
 
 func CacheGetChannel(id int) (*Channel, error) {

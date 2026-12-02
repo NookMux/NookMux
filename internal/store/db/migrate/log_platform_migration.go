@@ -1,7 +1,9 @@
 package dbmigrate
 
 import (
+	"errors"
 	"fmt"
+
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
@@ -22,18 +24,22 @@ const logPlatformBackfillMarker = "data_migration.log_platform.v4.done"
 // 历史行（三头尚在 Other JSON 中）已完成列回填，否则会被本迁移跳过且
 // marker 落地后不再补跑。
 //
-// 幂等性：通过 options 表的 data-migration marker 保证只完整执行一次。
-// 迁移按 id 游标分批推进，同批识别结果按平台分组后整组批量更新（每组一条
-// `UPDATE ... WHERE id IN (...)`），避免逐行更新的往返与提交开销。任意批次
-// 查询失败，或任意分组更新失败时，均不写 marker，下次启动会重试未完成的行
-// （迁移本身幂等）。marker 存于主库 DB，日志数据在 LOG_DB，二者可分离
-// （marker 仅作全局开关）。
-func backfillLogPlatforms() {
+// 幂等性：通过 options 表的 data-migration marker 保证只完整执行一次。marker 读取失败时不执行
+// 回填；迁移按 id 游标分批推进，同批识别结果按平台分组后整组批量更新（每组一条
+// `UPDATE ... WHERE id IN (...)`），避免逐行更新的往返与提交开销。任意一批查询失败或任意一组
+// 更新失败都立即返回带着出错位置与原因的错误，不写 marker，由调用方终止启动，下次启动重试
+// 尚未处理的行（迁移本身幂等）；迁移跑完之后写 marker，写入失败同样返回错误。marker 存于
+// 主库 DB，日志数据在 LOG_DB，二者可分离（marker 仅作全局开关）。
+func backfillLogPlatforms() error {
 	if dbstore.LOG_DB == nil {
-		return
+		return errors.New("backfillLogPlatforms: log database is not connected")
 	}
-	if optionstore.IsDataMigrationDone(logPlatformBackfillMarker) {
-		return
+	done, err := optionstore.IsDataMigrationDone(logPlatformBackfillMarker)
+	if err != nil {
+		return fmt.Errorf("backfillLogPlatforms: %w", err)
+	}
+	if done {
+		return nil
 	}
 
 	const batchSize = 1000
@@ -41,7 +47,6 @@ func backfillLogPlatforms() {
 	// 绑定参数与 Oracle 系（DM8）1000 元素 IN 列表的上限。
 	const updateChunkSize = 500
 	updated := 0
-	failed := 0
 	maxId := 0
 	for {
 		type logHeaderRow struct {
@@ -51,16 +56,14 @@ func backfillLogPlatforms() {
 			HttpReferer string `gorm:"column:http_referer"`
 		}
 		var rows []logHeaderRow
-		err := dbstore.LOG_DB.Model(&logstore.Log{}).
+		err = dbstore.LOG_DB.Model(&logstore.Log{}).
 			Select("id, ua, x_title, http_referer").
 			Where("id > ? AND platform = '' AND (ua <> '-' OR x_title <> '-' OR http_referer <> '-')", maxId).
 			Order("id asc").
 			Limit(batchSize).
 			Find(&rows).Error
 		if err != nil {
-			// 查询失败保守终止且不写 marker，下次启动重试。
-			common.SysError(fmt.Sprintf("backfillLogPlatforms: query batch failed (maxId=%d): %v", maxId, err))
-			return
+			return fmt.Errorf("backfillLogPlatforms: query batch failed (maxId=%d): %w", maxId, err)
 		}
 		if len(rows) == 0 {
 			break
@@ -81,10 +84,7 @@ func backfillLogPlatforms() {
 					Where("id IN ?", ids[start:end]).
 					Updates(map[string]interface{}{"platform": platform})
 				if result.Error != nil {
-					// 分组更新失败：计数并继续，但最终不写 marker，保证下次启动可重试。
-					failed += end - start
-					common.SysError(fmt.Sprintf("backfillLogPlatforms: update platform=%s ids[%d:%d) failed: %v", platform, start, end, result.Error))
-					continue
+					return fmt.Errorf("backfillLogPlatforms: update platform=%s ids[%d:%d) failed: %w", platform, start, end, result.Error)
 				}
 				updated += int(result.RowsAffected)
 			}
@@ -96,11 +96,9 @@ func backfillLogPlatforms() {
 		}
 	}
 
-	// 仅当所有候选行都成功更新时才写 marker；存在失败时让下次启动补跑。
-	if failed > 0 {
-		common.SysError(fmt.Sprintf("backfillLogPlatforms: finished with %d rows updated, %d failed; marker not set, will retry next startup", updated, failed))
-		return
+	if err := optionstore.MarkDataMigrationDone(logPlatformBackfillMarker); err != nil {
+		return fmt.Errorf("backfillLogPlatforms: %w", err)
 	}
-	optionstore.MarkDataMigrationDone(logPlatformBackfillMarker)
 	common.SysLog(fmt.Sprintf("backfillLogPlatforms: completed, %d rows updated", updated))
+	return nil
 }

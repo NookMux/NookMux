@@ -23,14 +23,14 @@ func ModelRequestRateLimitGroup2JSONString() string {
 
 	jsonBytes, err := jsonx.Marshal(ModelRequestRateLimitGroup)
 	if err != nil {
-		common.SysLog("error marshalling model ratio: " + err.Error())
+		common.SysError("error marshalling model request rate limit group: " + err.Error())
 	}
 	return string(jsonBytes)
 }
 
 func UpdateModelRequestRateLimitGroupByJSONString(jsonStr string) error {
-	ModelRequestRateLimitMutex.RLock()
-	defer ModelRequestRateLimitMutex.RUnlock()
+	ModelRequestRateLimitMutex.Lock()
+	defer ModelRequestRateLimitMutex.Unlock()
 
 	ModelRequestRateLimitGroup = make(map[string][2]int)
 	return jsonx.Unmarshal([]byte(jsonStr), &ModelRequestRateLimitGroup)

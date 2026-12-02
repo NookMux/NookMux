@@ -396,6 +396,7 @@ func updateAllChannelsBalance() error {
 		//}
 		balance, _, _, _, err := updateChannelBalance(nil, channel)
 		if err != nil {
+			common.SysError(fmt.Sprintf("failed to update balance of channel #%d (%s): %v", channel.Id, channel.Name, err))
 			continue
 		} else {
 			// err is nil & balance <= 0 means quota is used up
@@ -427,7 +428,9 @@ func AutomaticallyUpdateChannels(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Minute)
 		common.SysLog("updating all channels")
-		_ = updateAllChannelsBalance()
+		if err := updateAllChannelsBalance(); err != nil {
+			common.SysError("failed to update all channels balance: " + err.Error())
+		}
 		common.SysLog("channels update done")
 	}
 }

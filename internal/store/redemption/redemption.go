@@ -31,53 +31,32 @@ type Redemption struct {
 	ExpiredTime  int64          `json:"expired_time" gorm:"bigint"` // 过期时间，0 表示不过期
 }
 
-func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
-	// 开始事务
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
+// GetAllRedemptions 分页列出未软删除的兑换码，按 id 倒序。总数与当前页各是一条独立的
+// 查询，不开事务，读取不占用写锁。
+func GetAllRedemptions(startIdx int, num int) ([]*Redemption, int64, error) {
+	var redemptions []*Redemption
+	var total int64
 
-	// 获取总数
-	err = tx.Model(&Redemption{}).Count(&total).Error
-	if err != nil {
-		tx.Rollback()
+	if err := dbstore.DB.Model(&Redemption{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	// 获取分页数据
-	err = tx.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
-	if err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	// 提交事务
-	if err = tx.Commit().Error; err != nil {
+	if err := dbstore.DB.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error; err != nil {
 		return nil, 0, err
 	}
 
 	return redemptions, total, nil
 }
 
-func SearchRedemptions(keyword string, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
+// SearchRedemptions 按关键词搜索未软删除的兑换码：关键词是整数时按 id 精确或名称前缀
+// 匹配，否则按名称前缀匹配，结果按 id 倒序。总数与当前页各是一条独立的查询，不开事务，
+// 读取不占用写锁。
+func SearchRedemptions(keyword string, startIdx int, num int) ([]*Redemption, int64, error) {
+	var redemptions []*Redemption
+	var total int64
 
 	// Build query based on keyword type
-	query := tx.Model(&Redemption{})
+	query := dbstore.DB.Model(&Redemption{})
 
 	// Only try to convert to ID if the string represents a valid integer
 	if id, err := strconv.Atoi(keyword); err == nil {
@@ -86,21 +65,11 @@ func SearchRedemptions(keyword string, startIdx int, num int) (redemptions []*Re
 		query = query.Where("name LIKE ?", keyword+"%")
 	}
 
-	// Get total count
-	err = query.Count(&total).Error
-	if err != nil {
-		tx.Rollback()
+	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	// Get paginated data
-	err = query.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
-	if err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	if err = tx.Commit().Error; err != nil {
+	if err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -129,8 +98,11 @@ func Redeem(key string, userId int) (quota int, err error) {
 	common.RandomSleep()
 	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(keyCol+" = ?", key).First(redemption).Error
-		if err != nil {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			return errors.New("无效的兑换码")
+		}
+		if err != nil {
+			return err
 		}
 		if redemption.Status != common.RedemptionCodeStatusEnabled {
 			return errors.New("该兑换码已被使用")
@@ -207,8 +179,14 @@ func DeleteRedemptionById(id int) (err error) {
 	return redemption.Delete()
 }
 
+// DeleteInvalidRedemptions 删除全部无效兑换码（已使用、已禁用、已过期），返回删除的行数。
+// 兑换码带软删除字段，删除即写入 deleted_at。按主键分批（每批 DefaultDeleteBatchSize 行）
+// 循环到无效兑换码清空为止，各批自行提交；中途出错时返回已删除的行数与错误。
 func DeleteInvalidRedemptions() (int64, error) {
 	now := common.GetTimestamp()
-	result := dbstore.DB.Where("status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?)", []int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled}, common.RedemptionCodeStatusEnabled, now).Delete(&Redemption{})
-	return result.RowsAffected, result.Error
+	invalid := dbstore.DB.Model(&Redemption{}).
+		Where("status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?)",
+			[]int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled},
+			common.RedemptionCodeStatusEnabled, now)
+	return dbstore.DeleteInBatches(invalid, dbstore.DefaultDeleteBatchSize)
 }

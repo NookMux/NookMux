@@ -725,7 +725,7 @@ func UpdateOption(c *gin.Context) {
 		}
 	case "general_setting.token_key_prefix":
 		if err := operation.ValidateTokenKeyPrefix(option.Value.(string)); err != nil {
-			common.SysLog("invalid token key prefix option: " + err.Error())
+			common.SysError("invalid token key prefix option: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgOptionTokenKeyPrefixInvalid)
 			return
 		}
@@ -786,7 +786,7 @@ func UpdateOption(c *gin.Context) {
 		}
 	case "SidebarModulesAdmin":
 		// No additional validation needed; frontend manages the config.
-	case "console.api_info":
+	case "console_setting.api_info":
 		err = console.ValidateConsoleSettings(i18n.GetLangFromContext(c), option.Value.(string), "ApiInfo")
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
@@ -795,7 +795,7 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
-	case "console.announcements":
+	case "console_setting.announcements":
 		err = console.ValidateConsoleSettings(i18n.GetLangFromContext(c), option.Value.(string), "Announcements")
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
@@ -804,7 +804,7 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
-	case "console.faq":
+	case "console_setting.faq":
 		err = console.ValidateConsoleSettings(i18n.GetLangFromContext(c), option.Value.(string), "FAQ")
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
@@ -813,7 +813,7 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
-	case "console.uptime_kuma_groups":
+	case "console_setting.uptime_kuma_groups":
 		err = console.ValidateConsoleSettings(i18n.GetLangFromContext(c), option.Value.(string), "UptimeKumaGroups")
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
@@ -822,7 +822,7 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
-	case "console.usage_log_fields":
+	case "console_setting.usage_log_fields":
 		err = console.ValidateConsoleSettings(i18n.GetLangFromContext(c), option.Value.(string), "UsageLogFields")
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{

@@ -15,14 +15,13 @@ import (
 	"time"
 )
 
-var (
-	ErrPasskeyNotFound         = errors.New("passkey credential not found")
-	ErrFriendlyPasskeyNotFound = errors.New("Passkey 验证失败，请重试或联系管理员")
-)
+// ErrPasskeyNotFound 表示没有查到 Passkey 凭据，等同 dbstore.ErrNotFound：调用方用
+// errors.Is 判定「确实没有」，与查询出错的其它错误区分开。
+var ErrPasskeyNotFound = dbstore.ErrNotFound
 
 type PasskeyCredential struct {
 	ID              int            `json:"id" gorm:"primaryKey"`
-	UserID          int            `json:"user_id" gorm:"index;not null"`
+	UserID          int            `json:"user_id" gorm:"index:idx_passkey_credentials_by_user;not null"`
 	CredentialID    string         `json:"credential_id" gorm:"type:varchar(512);uniqueIndex;not null"` // base64 encoded
 	PublicKey       string         `json:"public_key" gorm:"type:text;not null"`                        // base64 encoded
 	DeviceName      string         `json:"device_name" gorm:"type:varchar(255)"`
@@ -140,22 +139,25 @@ func (p *PasskeyCredential) ApplyValidatedCredential(credential *webauthn.Creden
 	p.SetTransports(credential.Transport)
 }
 
+// GetPasskeyByUserID 返回用户的 Passkey 凭据：用户没有凭据时返回 ErrPasskeyNotFound，
+// 查询出错时原样返回数据库错误。
 func GetPasskeyByUserID(userID int) (*PasskeyCredential, error) {
 	if userID == 0 {
 		common.SysLog("GetPasskeyByUserID: empty user ID")
-		return nil, ErrFriendlyPasskeyNotFound
+		return nil, ErrPasskeyNotFound
 	}
 	var credential PasskeyCredential
 	if err := dbstore.DB.Where("user_id = ?", userID).First(&credential).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, ErrPasskeyNotFound
 		}
-		common.SysLog(fmt.Sprintf("GetPasskeyByUserID: database error for user %d: %v", userID, err))
-		return nil, ErrFriendlyPasskeyNotFound
+		return nil, err
 	}
 	return &credential, nil
 }
 
+// GetPasskeysByUserID 按最近使用时间从新到旧列出用户的全部 Passkey 凭据，没有凭据时是空列表，
+// 查询出错时原样返回数据库错误。
 func GetPasskeysByUserID(userID int) ([]*PasskeyCredential, error) {
 	if userID == 0 {
 		return nil, fmt.Errorf("无效的用户 ID")
@@ -168,131 +170,148 @@ func GetPasskeysByUserID(userID int) ([]*PasskeyCredential, error) {
 		query = query.Order("last_used_at DESC NULLS LAST, created_at DESC")
 	}
 	if err := query.Find(&credentials).Error; err != nil {
-		common.SysLog(fmt.Sprintf("GetPasskeysByUserID: database error for user %d: %v", userID, err))
-		return nil, fmt.Errorf("获取 Passkey 列表失败")
+		return nil, err
 	}
 	return credentials, nil
 }
 
+// GetPasskeyByID 按主键返回 Passkey 凭据：没有这个主键时返回 ErrPasskeyNotFound，
+// 查询出错时原样返回数据库错误。
 func GetPasskeyByID(id int) (*PasskeyCredential, error) {
 	if id == 0 {
 		return nil, fmt.Errorf("无效的 Passkey ID")
 	}
 	var credential PasskeyCredential
 	if err := dbstore.DB.Where("id = ?", id).First(&credential).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("Passkey 不存在")
+		if errors.Is(err, dbstore.ErrNotFound) {
+			return nil, ErrPasskeyNotFound
 		}
-		common.SysLog(fmt.Sprintf("GetPasskeyByID: database error for id %d: %v", id, err))
-		return nil, fmt.Errorf("获取 Passkey 失败")
+		return nil, err
 	}
 	return &credential, nil
 }
 
+// CountPasskeysByUserID 返回用户绑定的 Passkey 凭据条数，查询出错时原样返回数据库错误。
 func CountPasskeysByUserID(userID int) (int64, error) {
 	if userID == 0 {
 		return 0, fmt.Errorf("无效的用户 ID")
 	}
 	var count int64
 	if err := dbstore.DB.Model(&PasskeyCredential{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
-		common.SysLog(fmt.Sprintf("CountPasskeysByUserID: database error for user %d: %v", userID, err))
-		return 0, fmt.Errorf("获取 Passkey 数量失败")
+		return 0, err
 	}
 	return count, nil
 }
 
+// GetPasskeyByCredentialID 按凭证 ID 返回 Passkey 凭据：没有登记这个凭证时返回
+// ErrPasskeyNotFound，查询出错时原样返回数据库错误。日志只记凭证 ID 的长度，不记凭证 ID 本身。
 func GetPasskeyByCredentialID(credentialID []byte) (*PasskeyCredential, error) {
 	if len(credentialID) == 0 {
 		common.SysLog("GetPasskeyByCredentialID: empty credential ID")
-		return nil, ErrFriendlyPasskeyNotFound
+		return nil, ErrPasskeyNotFound
 	}
 
 	credIDStr := base64.StdEncoding.EncodeToString(credentialID)
 	var credential PasskeyCredential
 	if err := dbstore.DB.Where("credential_id = ?", credIDStr).First(&credential).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			common.SysLog(fmt.Sprintf("GetPasskeyByCredentialID: passkey not found for credential ID length %d", len(credentialID)))
-			return nil, ErrFriendlyPasskeyNotFound
+			return nil, ErrPasskeyNotFound
 		}
-		common.SysLog(fmt.Sprintf("GetPasskeyByCredentialID: database error for credential ID: %v", err))
-		return nil, ErrFriendlyPasskeyNotFound
+		return nil, err
 	}
 
 	return &credential, nil
 }
 
+// CreatePasskeyCredential 登记一条新的 Passkey 凭据，写入出错时返回带原因的数据库错误。
 func CreatePasskeyCredential(credential *PasskeyCredential) error {
 	if credential == nil {
-		common.SysLog("CreatePasskeyCredential: nil credential provided")
-		return fmt.Errorf("Passkey 保存失败，请重试")
+		return errors.New("Passkey 凭据为空")
 	}
 	if err := dbstore.DB.Create(credential).Error; err != nil {
-		common.SysLog(fmt.Sprintf("CreatePasskeyCredential: failed to create credential for user %d: %v", credential.UserID, err))
-		return fmt.Errorf("Passkey 保存失败，请重试")
+		return fmt.Errorf("create passkey credential for user %d: %w", credential.UserID, err)
 	}
 	return nil
 }
 
+// UpdatePasskeyCredential 按主键更新 Passkey 凭据的凭据数据，登记时间沿用库里已有的值。只更新、
+// 不重新插入：这条凭据已被删除（用户解绑、管理员重置）时返回带原因的 ErrPasskeyNotFound；写入
+// 出错时返回带原因的数据库错误。影响行数为 0 时不直接当作凭据已删除：按实际改动的行数回报影响行数
+// 的连接（未带 clientFoundRows 的 MySQL 连接）对新值与原值相同的更新也报 0，所以再按主键查一次。
 func UpdatePasskeyCredential(credential *PasskeyCredential) error {
 	if credential == nil || credential.ID == 0 {
-		common.SysLog("UpdatePasskeyCredential: invalid credential")
-		return fmt.Errorf("Passkey 更新失败，请重试")
+		return errors.New("无效的 Passkey ID")
 	}
-	if err := dbstore.DB.Save(credential).Error; err != nil {
-		common.SysLog(fmt.Sprintf("UpdatePasskeyCredential: failed to update credential %d: %v", credential.ID, err))
-		return fmt.Errorf("Passkey 更新失败，请重试")
+	// 按字段名挑出凭据数据的各列：登记时间不在其中，沿用库里已有的值。
+	result := dbstore.DB.Model(&PasskeyCredential{}).Where("id = ?", credential.ID).
+		Select(
+			"UserID",
+			"CredentialID",
+			"PublicKey",
+			"DeviceName",
+			"AttestationType",
+			"AAGUID",
+			"SignCount",
+			"CloneWarning",
+			"UserPresent",
+			"UserVerified",
+			"BackupEligible",
+			"BackupState",
+			"Transports",
+			"Attachment",
+			"LastUsedAt",
+		).
+		Updates(credential)
+	if result.Error != nil {
+		return fmt.Errorf("update passkey credential %d: %w", credential.ID, result.Error)
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+	return requirePasskeyStored(credential.ID)
+}
+
+// requirePasskeyStored 按主键确认这条 Passkey 凭据仍在库里：已被删除时返回带原因的 ErrPasskeyNotFound，
+// 复查出错时返回带原因的数据库错误。
+func requirePasskeyStored(id int) error {
+	var count int64
+	if err := dbstore.DB.Model(&PasskeyCredential{}).Where("id = ?", id).Count(&count).Error; err != nil {
+		return fmt.Errorf("update passkey credential %d: %w", id, err)
+	}
+	if count == 0 {
+		return fmt.Errorf("update passkey credential %d: %w", id, ErrPasskeyNotFound)
 	}
 	return nil
 }
 
-func UpsertPasskeyCredential(credential *PasskeyCredential) error {
-	if credential == nil {
-		common.SysLog("UpsertPasskeyCredential: nil credential provided")
-		return fmt.Errorf("Passkey 保存失败，请重试")
-	}
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Where("user_id = ?", credential.UserID).Delete(&PasskeyCredential{}).Error; err != nil {
-			common.SysLog(fmt.Sprintf("UpsertPasskeyCredential: failed to delete existing credential for user %d: %v", credential.UserID, err))
-			return fmt.Errorf("Passkey 保存失败，请重试")
-		}
-		if err := tx.Create(credential).Error; err != nil {
-			common.SysLog(fmt.Sprintf("UpsertPasskeyCredential: failed to create credential for user %d: %v", credential.UserID, err))
-			return fmt.Errorf("Passkey 保存失败，请重试")
-		}
-		return nil
-	})
-}
-
+// DeletePasskeyByID 按主键硬删除 Passkey 凭据，写入出错时返回带原因的数据库错误。
 func DeletePasskeyByID(id int) error {
 	if id == 0 {
-		common.SysLog("DeletePasskeyByID: empty id")
-		return fmt.Errorf("删除失败，请重试")
+		return errors.New("无效的 Passkey ID")
 	}
 	if err := dbstore.DB.Unscoped().Where("id = ?", id).Delete(&PasskeyCredential{}).Error; err != nil {
-		common.SysLog(fmt.Sprintf("DeletePasskeyByID: failed to delete passkey %d: %v", id, err))
-		return fmt.Errorf("删除失败，请重试")
+		return fmt.Errorf("delete passkey credential %d: %w", id, err)
 	}
 	return nil
 }
 
+// DeletePasskeyByUserID 硬删除用户的全部 Passkey 凭据，写入出错时返回带原因的数据库错误。
 func DeletePasskeyByUserID(userID int) error {
 	if userID == 0 {
-		common.SysLog("DeletePasskeyByUserID: empty user ID")
-		return fmt.Errorf("删除失败，请重试")
+		return errors.New("无效的用户 ID")
 	}
 	if err := dbstore.DB.Unscoped().Where("user_id = ?", userID).Delete(&PasskeyCredential{}).Error; err != nil {
-		common.SysLog(fmt.Sprintf("DeletePasskeyByUserID: failed to delete passkey for user %d: %v", userID, err))
-		return fmt.Errorf("删除失败，请重试")
+		return fmt.Errorf("delete passkey credentials of user %d: %w", userID, err)
 	}
 	return nil
 }
 
 // DeletePasskeyByUserIDTx 在事务内硬删除用户全部 passkey 凭据，
-// 供用户硬删除流程编排调用。
+// 供用户硬删除流程编排调用；写入出错时返回带原因的数据库错误。
 func DeletePasskeyByUserIDTx(tx *gorm.DB, userID int) error {
 	if err := tx.Unscoped().Where("user_id = ?", userID).Delete(&PasskeyCredential{}).Error; err != nil {
-		common.SysLog(fmt.Sprintf("DeletePasskeyByUserIDTx: failed for user %d: %v", userID, err))
-		return fmt.Errorf("删除失败，请重试")
+		return fmt.Errorf("delete passkey credentials of user %d: %w", userID, err)
 	}
 	return nil
 }

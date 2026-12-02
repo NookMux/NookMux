@@ -17,14 +17,22 @@ import (
 var (
 	urlRegex       = regexp.MustCompile(`^https?://(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))(?:\:[0-9]{1,5})?(?:/.*)?$`)
 	dangerousChars = []string{"<script", "<iframe", "javascript:", "onload=", "onerror=", "onclick="}
-	validColors    = map[string]bool{
+	// paletteColors 是接口地址配色的调色板：取值是调色板内的名称。
+	paletteColors = map[string]bool{
 		"blue": true, "green": true, "cyan": true, "purple": true, "pink": true,
 		"red": true, "orange": true, "amber": true, "yellow": true, "lime": true,
 		"light-green": true, "teal": true, "light-blue": true, "indigo": true,
-		"violet": true, "grey": true,
+		"violet": true, "grey": true, "slate": true,
 	}
-	slugRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	slugRegex     = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	hexColorRegex = regexp.MustCompile(`^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
 )
+
+// isValidApiInfoColor 报告 color 能否作为接口地址的配色：调色板内的名称，或十六进制色值。十六进制色值
+// 是 # 加 3 位或 6 位十六进制数字，带透明通道时是 4 位或 8 位。
+func isValidApiInfoColor(color string) bool {
+	return paletteColors[color] || hexColorRegex.MatchString(color)
+}
 
 func parseJSONArray(jsonStr string, lang string, typeNameKey string) ([]map[string]interface{}, error) {
 	var list []map[string]interface{}
@@ -192,7 +200,7 @@ func validateApiInfo(lang string, apiInfoStr string) error {
 			return errors.New(i18n.Translate(lang, i18n.MsgConsoleApiInfoDescriptionTooLong, map[string]any{"Index": index}))
 		}
 
-		if !validColors[color] {
+		if !isValidApiInfoColor(color) {
 			return errors.New(i18n.Translate(lang, i18n.MsgConsoleApiInfoColorInvalid, map[string]any{"Index": index}))
 		}
 

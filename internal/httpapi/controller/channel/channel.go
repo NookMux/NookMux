@@ -111,6 +111,14 @@ func clearChannelInfo(channel *channelstore.Channel) {
 	// 套餐信息保留返回给前端（IsPlan 和 PlanName 不包含敏感信息）
 }
 
+// refreshChannelCache 在渠道写库成功之后重建内存渠道缓存。重建失败只记系统日志：写入已经成功，
+// 请求照常返回，缓存由定时同步在下一轮重建。
+func refreshChannelCache() {
+	if err := channelstore.InitChannelCache(); err != nil {
+		common.SysError("failed to refresh channel cache: " + err.Error())
+	}
+}
+
 func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	if statusFilter == common.ChannelStatusEnabled {
 		return query.Where("status = ?", common.ChannelStatusEnabled)
@@ -605,9 +613,12 @@ func SearchChannels(c *gin.Context) {
 		for _, tag := range tags {
 			if tag != nil && *tag != "" {
 				tagChannel, err := channelstore.GetChannelsByTagWithGroup(*tag, group, idSort, false)
-				if err == nil {
-					channelData = append(channelData, tagChannel...)
+				if err != nil {
+					common.SysError("failed to get channels by tag: " + err.Error())
+					httpapi.ApiErrorI18n(c, i18n.MsgChannelListFailed)
+					return
 				}
+				channelData = append(channelData, tagChannel...)
 			}
 		}
 	} else {
@@ -957,7 +968,7 @@ func DeleteChannel(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionDelete, "删除渠道 #"+strconv.Itoa(id), nil, map[string]interface{}{"id": id})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -972,7 +983,7 @@ func DeleteDisabledChannel(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionDelete, "删除所有已禁用渠道", nil, nil)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1004,7 +1015,7 @@ func DisableTagChannels(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "按标签禁用渠道: "+channelTag.Tag, nil, map[string]interface{}{"tag": channelTag.Tag})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1025,7 +1036,7 @@ func EnableTagChannels(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "按标签启用渠道: "+channelTag.Tag, nil, map[string]interface{}{"tag": channelTag.Tag})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1066,7 +1077,7 @@ func EditTagChannels(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "按标签编辑渠道: "+channelTag.Tag, nil, channelTag)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1092,7 +1103,7 @@ func DeleteChannelBatch(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionDelete, "批量删除渠道", nil, map[string]interface{}{"ids": channelBatch.Ids})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1254,7 +1265,7 @@ func UpdateChannel(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	httpclient.ResetProxyClientCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "修改渠道: "+channel.Name, originChannel, channel)
 	channel.Key = ""
@@ -1482,7 +1493,7 @@ func BatchSetChannelTag(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "批量设置渠道标签", nil, map[string]interface{}{"ids": channelBatch.Ids, "tag": channelBatch.Tag})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1579,7 +1590,7 @@ func CopyChannel(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgChannelCopyFailed)
 		return
 	}
-	channelstore.InitChannelCache()
+	refreshChannelCache()
 	audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionCreate, "复制渠道: "+clone.Name, map[string]interface{}{"source_id": id}, map[string]interface{}{"name": clone.Name, "type": clone.Type})
 	// success
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id}})
@@ -1800,7 +1811,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		channelstore.InitChannelCache()
+		refreshChannelCache()
 		audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "管理多密钥渠道: "+request.Action, originChannelMap, channel)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
@@ -1838,7 +1849,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		channelstore.InitChannelCache()
+		refreshChannelCache()
 		audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "管理多密钥渠道: "+request.Action, originChannelMap, channel)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
@@ -1864,7 +1875,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		channelstore.InitChannelCache()
+		refreshChannelCache()
 		audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "管理多密钥渠道: "+request.Action, originChannelMap, channel)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
@@ -1910,7 +1921,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		channelstore.InitChannelCache()
+		refreshChannelCache()
 		audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "管理多密钥渠道: "+request.Action, originChannelMap, channel)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
@@ -1983,7 +1994,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		channelstore.InitChannelCache()
+		refreshChannelCache()
 		audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "管理多密钥渠道: "+request.Action, originChannelMap, channel)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
@@ -2050,7 +2061,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		channelstore.InitChannelCache()
+		refreshChannelCache()
 		audit.RecordAudit(c, auditstore.AuditModuleChannel, auditstore.AuditActionUpdate, "管理多密钥渠道: "+request.Action, originChannelMap, channel)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,

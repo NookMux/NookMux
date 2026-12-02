@@ -72,7 +72,7 @@ func TestMigrateTokenKeyPrefixesPrefixesLegacyKeys(t *testing.T) {
 	if got := getTokenKey(t, 3); got != "sk-XyZ0123456789AbCdEf0123456789AbCdEf0123456789AB" {
 		t.Fatalf("legacy key not prefixed: %q", got)
 	}
-	if !optionstore.IsDataMigrationDone(tokenKeyPrefixMigrationMarker) {
+	if !optionRowExists(t, dbstore.DB, tokenKeyPrefixMigrationMarker) {
 		t.Fatal("migration marker not persisted")
 	}
 
@@ -117,7 +117,7 @@ func TestMigrateTokenKeyPrefixesEmptyTable(t *testing.T) {
 	if err := migrateTokenKeyPrefixes(); err != nil {
 		t.Fatalf("empty table run: %v", err)
 	}
-	if !optionstore.IsDataMigrationDone(tokenKeyPrefixMigrationMarker) {
+	if !optionRowExists(t, dbstore.DB, tokenKeyPrefixMigrationMarker) {
 		t.Fatal("migration marker not persisted on empty table")
 	}
 }

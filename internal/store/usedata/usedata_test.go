@@ -276,7 +276,9 @@ func TestLogQuotaDataSeparatesPlatforms(t *testing.T) {
 		}
 	}
 
-	usedatastore.SaveQuotaDataCache()
+	if err := usedatastore.SaveQuotaDataCache(); err != nil {
+		t.Fatalf("SaveQuotaDataCache error: %v", err)
+	}
 
 	var rows []usedatastore.QuotaData
 	if err := dbstore.DB.Table("quota_data").Order("platform asc").Find(&rows).Error; err != nil {
@@ -294,7 +296,9 @@ func TestLogQuotaDataSeparatesPlatforms(t *testing.T) {
 
 	// 落盘后再写入未识别桶，增量应命中 platform='' 的既有行而不是 claude-code 行。
 	usedatastore.LogQuotaData(1, "alice", "gpt-4", "", 50, hourStart+400, 5)
-	usedatastore.SaveQuotaDataCache()
+	if err := usedatastore.SaveQuotaDataCache(); err != nil {
+		t.Fatalf("SaveQuotaDataCache error: %v", err)
+	}
 	var unidentified usedatastore.QuotaData
 	if err := dbstore.DB.Table("quota_data").Where("platform = ''").First(&unidentified).Error; err != nil {
 		t.Fatalf("query unidentified row: %v", err)

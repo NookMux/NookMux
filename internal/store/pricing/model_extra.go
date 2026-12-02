@@ -8,9 +8,9 @@ func GetModelEnableGroups(modelName string) []string {
 		return make([]string, 0)
 	}
 
-	modelEnableGroupsLock.RLock()
+	pricingCacheLock.RLock()
 	groups, ok := modelEnableGroups[modelName]
-	modelEnableGroupsLock.RUnlock()
+	pricingCacheLock.RUnlock()
 	if !ok {
 		return make([]string, 0)
 	}
@@ -21,9 +21,9 @@ func GetModelEnableGroups(modelName string) []string {
 func GetModelQuotaTypes(modelName string) []int {
 	GetPricing()
 
-	modelEnableGroupsLock.RLock()
+	pricingCacheLock.RLock()
 	quota, ok := modelQuotaTypeMap[modelName]
-	modelEnableGroupsLock.RUnlock()
+	pricingCacheLock.RUnlock()
 	if !ok {
 		return []int{}
 	}

@@ -2,7 +2,7 @@ package optionstore
 
 import (
 	"fmt"
-	"github.com/NookMux/NookMux/internal/common"
+
 	"github.com/NookMux/NookMux/internal/store/db"
 )
 
@@ -22,46 +22,39 @@ import (
 // To force a re-run (e.g. after importing legacy data from an older release),
 // delete the corresponding options row.
 
-// IsDataMigrationDone reports whether a one-shot data-migration marker is set.
+// IsDataMigrationDone 报告一次性迁移标记 marker 是否已经落在 options 表里。
 //
-// It reads the options table directly rather than common.OptionMap, because
-// startup migrations run before InitOptionMap() populates the in-memory map.
-//
-// On read failure it conservatively returns false (treated as "not done") and
-// logs a warning, so a flaky read can never silently skip a migration. The
-// migrations themselves are idempotent, so an extra run on the next startup is
-// safe.
-func IsDataMigrationDone(marker string) bool {
+// 直接读 options 表而不读 common.OptionMap：启动期的迁移在 InitOptionMap 填充内存配置之前
+// 执行。读取失败返回带着标记名与数据库原因的错误，由调用方终止迁移——读取失败不代表这项
+// 迁移没有做过，当作没做过而执行，会把只该完整跑一次的迁移再跑一遍。
+func IsDataMigrationDone(marker string) (bool, error) {
 	if dbstore.DB == nil {
-		return false
+		return false, fmt.Errorf("data migration marker %s: main database is not connected", marker)
 	}
 	var count int64
 	if err := dbstore.DB.Model(&Option{}).Where(dbstore.CommonKeyCol+" = ?", marker).Count(&count).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to read data migration marker %s: %v (will conservatively run migration)", marker, err))
-		return false
+		return false, fmt.Errorf("failed to read data migration marker %s: %w", marker, err)
 	}
-	return count > 0
+	return count > 0, nil
 }
 
-// MarkDataMigrationDone persists a one-shot data-migration marker.
+// MarkDataMigrationDone 把一次性迁移标记 marker 写进 options 表，标记已经在表里时不重复写。
 //
-// It is best-effort by design: a write failure only logs a warning and never
-// aborts startup, because the substantive migration has already succeeded and is
-// idempotent. A missing marker just causes one extra (safe) re-run on the next
-// startup, which is strictly safer than failing a boot after successful work.
-func MarkDataMigrationDone(marker string) {
+// 写入失败返回带着标记名与数据库原因的错误，由调用方向上返回：调用它的一方此时已经做完了
+// 这项迁移，迁移本身幂等，下次启动重跑是安全的。
+func MarkDataMigrationDone(marker string) error {
 	if dbstore.DB == nil {
-		return
+		return fmt.Errorf("data migration marker %s: main database is not connected", marker)
 	}
 	opt := Option{Key: marker}
 	if err := dbstore.DB.FirstOrCreate(&opt, Option{Key: marker}).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to persist data migration marker %s: %v (migration will re-run next startup, which is safe)", marker, err))
-		return
+		return fmt.Errorf("failed to persist data migration marker %s: %w", marker, err)
 	}
 	if opt.Value == "true" {
-		return
+		return nil
 	}
 	if err := dbstore.DB.Model(&Option{}).Where(dbstore.CommonKeyCol+" = ?", marker).Update("value", "true").Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to persist data migration marker %s: %v (migration will re-run next startup, which is safe)", marker, err))
+		return fmt.Errorf("failed to persist data migration marker %s: %w", marker, err)
 	}
+	return nil
 }

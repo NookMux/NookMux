@@ -1,24 +1,16 @@
 package dbcleanup
 
-import (
-	"github.com/NookMux/NookMux/internal/common"
-	"github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/option"
-)
+import "github.com/NookMux/NookMux/internal/store/db"
 
-// cleanupRemovedTokenSetting 移除已废弃的 token_setting 配置项
-// 该设置已硬编码为 1000，不再从数据库读取
-func CleanupRemovedTokenSetting() {
+// CleanupRemovedTokenSetting 删除已下线的配置键 token_setting.max_user_tokens 所在的行
+// （d9d44b281，该上限已固定为 1000，不再从数据库读取）。由主节点在启动迁移里、
+// AutoMigrate 之后调用，每次启动都执行。
+//
+// 键已经不在就是清理完毕的状态，什么都不做——没有可清理的对象不算错误；此外的失败
+// 一律返回错误，由调用方终止迁移。主库连接尚未建立时不执行清理，返回错误。
+func CleanupRemovedTokenSetting() error {
 	if dbstore.DB == nil {
-		return
+		return mainDatabaseNotConnected("removed token setting cleanup")
 	}
-	for _, key := range []string{
-		"token_setting.max_user_tokens",
-	} {
-		if res := dbstore.DB.Delete(&optionstore.Option{Key: key}); res.Error != nil {
-			common.SysError("failed to remove option " + key + ": " + res.Error.Error())
-		} else if res.RowsAffected > 0 {
-			common.SysLog("removed obsolete option: " + key)
-		}
-	}
+	return removeOptionRow("token_setting.max_user_tokens")
 }

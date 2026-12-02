@@ -1,6 +1,7 @@
 package dynamicratiocontroller
 
 import (
+	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	audit "github.com/NookMux/NookMux/internal/domain/audit"
 	domaingroup "github.com/NookMux/NookMux/internal/domain/group"
@@ -42,7 +43,7 @@ func CreateDynamicRatioRule(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.RefreshDynamicRatioCache()
+	refreshDynamicRatioCache("creation", fmt.Sprintf("id %d", rule.Id))
 	audit.RecordAudit(c, auditstore.AuditModuleDynamicRatio, auditstore.AuditActionCreate, "新增动态倍率规则", nil, rule)
 	httpapi.ApiSuccess(c, rule)
 }
@@ -74,7 +75,7 @@ func UpdateDynamicRatioRule(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.RefreshDynamicRatioCache()
+	refreshDynamicRatioCache("update", fmt.Sprintf("id %d", rule.Id))
 	audit.RecordAudit(c, auditstore.AuditModuleDynamicRatio, auditstore.AuditActionUpdate, "修改动态倍率规则", origin, rule)
 	httpapi.ApiSuccess(c, rule)
 }
@@ -92,7 +93,7 @@ func DeleteDynamicRatioRule(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.RefreshDynamicRatioCache()
+	refreshDynamicRatioCache("deletion", fmt.Sprintf("id %d", id))
 	audit.RecordAudit(c, auditstore.AuditModuleDynamicRatio, auditstore.AuditActionDelete, "删除动态倍率规则 #"+strconv.FormatInt(id, 10), nil, map[string]interface{}{"id": id})
 	httpapi.ApiSuccess(c, nil)
 }
@@ -115,9 +116,18 @@ func ReorderDynamicRatioRules(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	channelstore.RefreshDynamicRatioCache()
+	refreshDynamicRatioCache("reorder", fmt.Sprintf("ids %v", req.Ids))
 	audit.RecordAudit(c, auditstore.AuditModuleDynamicRatio, auditstore.AuditActionUpdate, "重排动态倍率规则", nil, map[string]interface{}{"ids": req.Ids})
 	httpapi.ApiSuccess(c, nil)
+}
+
+// refreshDynamicRatioCache 在规则的新增、修改、删除与重排落库之后按数据库刷新动态倍率缓存，action 与
+// target 指明是哪一次改动。操作本身已经成功，刷新出错不改变操作的结果：缓存保留原有的规则，错误
+// 带着原因记入系统错误日志。
+func refreshDynamicRatioCache(action, target string) {
+	if err := channelstore.InitDynamicRatioCache(); err != nil {
+		common.SysError(fmt.Sprintf("dynamic ratio rule %s (%s) succeeded but dynamic ratio cache was not refreshed: %v", action, target, err))
+	}
 }
 
 // SetDynamicRatioEnabled 全局开关

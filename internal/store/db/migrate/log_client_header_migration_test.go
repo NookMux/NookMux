@@ -114,7 +114,9 @@ func TestBackfillLogClientHeaderColumnsWritesColumnsAndCleansOther(t *testing.T)
 	if err := dbstore.DB.Where(&optionstore.Option{Key: logClientHeaderBackfillMarker}).Delete(&optionstore.Option{}).Error; err != nil {
 		t.Fatalf("clear marker before backfill: %v", err)
 	}
-	backfillLogClientHeaderColumns()
+	if err := backfillLogClientHeaderColumns(); err != nil {
+		t.Fatalf("backfillLogClientHeaderColumns 失败: %v", err)
+	}
 
 	var stored logstore.Log
 	if err := dbstore.LOG_DB.First(&stored, legacy.Id).Error; err != nil {

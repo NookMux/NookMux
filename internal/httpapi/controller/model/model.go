@@ -145,7 +145,12 @@ func ListModels(c *gin.Context, modelType int) {
 		var models []string
 		if tokenGroup == "auto" {
 			for _, autoGroup := range domaingroup.GetUserAutoGroup(userGroup) {
-				groupModels := channelstore.GetGroupEnabledModels(autoGroup)
+				groupModels, err := channelstore.GetGroupEnabledModels(autoGroup)
+				if err != nil {
+					common.SysError("failed to get enabled models of group " + autoGroup + ": " + err.Error())
+					httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+					return
+				}
 				for _, g := range groupModels {
 					if !common.StringsContains(models, g) {
 						models = append(models, g)
@@ -153,7 +158,12 @@ func ListModels(c *gin.Context, modelType int) {
 				}
 			}
 		} else {
-			models = channelstore.GetGroupEnabledModels(group)
+			models, err = channelstore.GetGroupEnabledModels(group)
+			if err != nil {
+				common.SysError("failed to get enabled models of group " + group + ": " + err.Error())
+				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+				return
+			}
 		}
 		for _, modelName := range models {
 			_, _, exist := ratio.GetModelRatioOrPrice(modelName)
@@ -228,9 +238,15 @@ func DashboardListModels(c *gin.Context) {
 }
 
 func EnabledListModels(c *gin.Context) {
+	models, err := channelstore.GetEnabledModels()
+	if err != nil {
+		common.SysError("failed to get enabled models: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	c.JSON(200, gin.H{
 		"success": true,
-		"data":    channelstore.GetEnabledModels(),
+		"data":    models,
 	})
 }
 

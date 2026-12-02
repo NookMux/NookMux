@@ -8,6 +8,10 @@
 - **强制边界校验**：每个配置项必须具备明确默认值、合法范围校验和清晰错误信息。倍率、价格、状态码匹配区间、限流等敏感数值解析失败时必须显式返回错误，严禁静默回落导致资损。
 - **前后端链路同步**：修改配置结构体或校验规则时，必须同步检查 controller 边界参数绑定、前端系统设置页面及 store 持久化逻辑。
 
+## 控制台内容配置校验
+
+控制台内容配置由 `internal/config/console/validation.go` 的 `ValidateConsoleSettings` 校验，`UpdateOption` 控制器按在用的配置键逐键调用：`console_setting.api_info`、`console_setting.announcements`、`console_setting.faq`、`console_setting.uptime_kuma_groups`、`console_setting.usage_log_fields`。新增或调整校验时，逐键校验的键必须与配置管理器注册的键一致，否则校验不会生效。接口地址的配色取调色板内的名称（`paletteColors`）或十六进制色值（`#` 加 3、4、6、8 位十六进制数字）。
+
 ## 审计配置
 
 审计日志配置位于 `internal/config/operation/audit_setting.go`，由 `manager.GlobalConfig.Register("audit_setting", ...)` 注册：

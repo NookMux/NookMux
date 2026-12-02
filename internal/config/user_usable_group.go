@@ -30,7 +30,7 @@ func UserUsableGroups2JSONString() string {
 
 	jsonBytes, err := jsonx.Marshal(userUsableGroups)
 	if err != nil {
-		common.SysLog("error marshalling user groups: " + err.Error())
+		common.SysError("error marshalling user groups: " + err.Error())
 	}
 	return string(jsonBytes)
 }

@@ -1,9 +1,11 @@
 package pricingstore
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/NookMux/NookMux/internal/store/channel"
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
-	"strings"
 )
 
 // 简化的供应商映射规则
@@ -49,8 +51,10 @@ var defaultVendorIcons = map[string]string{
 	"Azure":     "AzureAI",
 }
 
-// initDefaultVendorMapping 简化的默认供应商映射
-func initDefaultVendorMapping(metaMap map[string]*vendormetastore.Model, vendorMap map[int]*vendormetastore.Vendor, enableAbilities []channelstore.AbilityWithChannel) {
+// initDefaultVendorMapping 给没有元数据的启用模型补一条元数据：按模型名匹配默认供应商，匹配不到
+// 的模型不归属任何供应商。默认供应商在库里不存在时创建，创建失败时返回带着模型名与供应商名的
+// 错误。
+func initDefaultVendorMapping(metaMap map[string]*vendormetastore.Model, vendorMap map[int]*vendormetastore.Vendor, enableAbilities []channelstore.AbilityWithChannel) error {
 	for _, ability := range enableAbilities {
 		modelName := ability.Model
 		if _, exists := metaMap[modelName]; exists {
@@ -62,7 +66,11 @@ func initDefaultVendorMapping(metaMap map[string]*vendormetastore.Model, vendorM
 		modelLower := strings.ToLower(modelName)
 		for pattern, vendorName := range defaultVendorRules {
 			if strings.Contains(modelLower, pattern) {
-				vendorID = getOrCreateVendor(vendorName, vendorMap)
+				id, err := getOrCreateVendor(vendorName, vendorMap)
+				if err != nil {
+					return fmt.Errorf("model %s: %w", modelName, err)
+				}
+				vendorID = id
 				break
 			}
 		}
@@ -75,14 +83,15 @@ func initDefaultVendorMapping(metaMap map[string]*vendormetastore.Model, vendorM
 			NameRule:  vendormetastore.NameRuleExact,
 		}
 	}
+	return nil
 }
 
-// 查找或创建供应商
-func getOrCreateVendor(vendorName string, vendorMap map[int]*vendormetastore.Vendor) int {
+// getOrCreateVendor 按名称查找供应商；库里没有时创建一个带默认图标的供应商，并记入 vendorMap。
+func getOrCreateVendor(vendorName string, vendorMap map[int]*vendormetastore.Vendor) (int, error) {
 	// 查找现有供应商
 	for id, vendor := range vendorMap {
 		if vendor.Name == vendorName {
-			return id
+			return id, nil
 		}
 	}
 
@@ -94,11 +103,11 @@ func getOrCreateVendor(vendorName string, vendorMap map[int]*vendormetastore.Ven
 	}
 
 	if err := newVendor.Insert(); err != nil {
-		return 0
+		return 0, fmt.Errorf("failed to create default vendor %s: %w", vendorName, err)
 	}
 
 	vendorMap[newVendor.Id] = newVendor
-	return newVendor.Id
+	return newVendor.Id, nil
 }
 
 // 获取供应商默认图标

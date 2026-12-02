@@ -1,9 +1,11 @@
 package groupcontroller
 
 import (
+	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config"
 	"github.com/NookMux/NookMux/internal/config/ratio"
 	domaingroup "github.com/NookMux/NookMux/internal/domain/group"
+	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
@@ -24,9 +26,13 @@ func GetGroups(c *gin.Context) {
 
 func GetUserGroups(c *gin.Context) {
 	usableGroups := make(map[string]map[string]interface{})
-	userGroup := ""
 	userId := c.GetInt("id")
-	userGroup, _ = userstore.GetUserGroup(userId, false)
+	userGroup, err := userstore.GetUserGroup(userId, false)
+	if err != nil {
+		common.SysError("failed to get user group: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	userUsableGroups := domaingroup.GetUserUsableGroups(userGroup)
 	for groupName := range ratio.GetGroupRatioCopy() {
 		// UserUsableGroups contains the groups that the user can use

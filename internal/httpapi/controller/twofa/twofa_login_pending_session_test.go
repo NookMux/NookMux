@@ -12,7 +12,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 
 	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 )
 
@@ -36,7 +35,7 @@ func runVerify2FALoginWithPendingSession(t *testing.T, userId int, setAt int64) 
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("test-secret"))))
+	router.Use(sessions.Sessions("session", testsupport.NewCookieSessionStore()))
 	router.Use(twofaLoginPendingSessionMiddleware(userId, setAt))
 	router.POST("/api/user/login/2fa", Verify2FALogin)
 

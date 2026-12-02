@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"math/rand"
 	"strings"
 	"sync"
@@ -237,7 +238,9 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *shared.NookMuxError) 
 				println(fmt.Sprintf("channel %d polling index: %d", channel.Id, channel.ChannelInfo.MultiKeyPollingIndex))
 			}
 			if !common.MemoryCacheEnabled {
-				_ = channel.SaveChannelInfo()
+				if err := channel.SaveChannelInfo(); err != nil {
+					common.SysError(fmt.Sprintf("failed to save channel info: channel_id=%d, error=%v", channel.Id, err))
+				}
 			}
 			// 内存缓存开启时由缓存侧统一失效，无需落库。
 		}()
@@ -289,7 +292,7 @@ func (channel *Channel) GetOtherInfo() map[string]interface{} {
 	if channel.OtherInfo != "" {
 		err := jsonx.Unmarshal([]byte(channel.OtherInfo), &otherInfo)
 		if err != nil {
-			common.SysLog(fmt.Sprintf("failed to unmarshal other info: channel_id=%d, tag=%s, name=%s, error=%v", channel.Id, channel.GetTag(), channel.Name, err))
+			common.SysError(fmt.Sprintf("failed to unmarshal other info: channel_id=%d, tag=%s, name=%s, error=%v", channel.Id, channel.GetTag(), channel.Name, err))
 		}
 	}
 	return otherInfo
@@ -298,7 +301,7 @@ func (channel *Channel) GetOtherInfo() map[string]interface{} {
 func (channel *Channel) SetOtherInfo(otherInfo map[string]interface{}) {
 	otherInfoBytes, err := jsonx.Marshal(otherInfo)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to marshal other info: channel_id=%d, tag=%s, name=%s, error=%v", channel.Id, channel.GetTag(), channel.Name, err))
+		common.SysError(fmt.Sprintf("failed to marshal other info: channel_id=%d, tag=%s, name=%s, error=%v", channel.Id, channel.GetTag(), channel.Name, err))
 		return
 	}
 	channel.OtherInfo = string(otherInfoBytes)
@@ -328,7 +331,7 @@ func (channel *Channel) Save() error {
 
 // saveStatusState 仅持久化状态流转拥有的列（status/other_info，多 Key 渠道
 // 另含 channel_info），避免整行写回覆盖并发编辑的凭据、配置或轮询游标。
-func (channel *Channel) saveStatusState() error {
+func (channel *Channel) saveStatusState(tx *gorm.DB) error {
 	if channel.Id == 0 {
 		return errors.New("channel ID is 0")
 	}
@@ -339,7 +342,7 @@ func (channel *Channel) saveStatusState() error {
 	if channel.ChannelInfo.IsMultiKey {
 		updates["channel_info"] = channel.ChannelInfo
 	}
-	return dbstore.DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
 }
 
 func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool) ([]*Channel, error) {
@@ -400,22 +403,9 @@ func NormalizeChannelSearchLimit(pageSize int) int {
 // buildSearchChannelsQuery 构造渠道搜索的基础查询（keyword/group/model/id/name/tag
 // 条件），供分页查询与 total/type_counts 聚合查询复用，避免三份 where 复制。
 func buildSearchChannelsQuery(keyword string, group string, model string, idFilter int, nameFilter string, tagFilter string) *gorm.DB {
-	modelsCol := "`models`"
-
-	// PostgreSQL/DM 标识符引用为双引号（DM 中反引号是非法字符）
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// PostgreSQL/DM 标识符引用为双引号（DM 中反引号是非法字符）
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		baseURLCol = `"base_url"`
-	}
-
 	baseQuery := dbstore.DB.Model(&Channel{}).Omit("key")
 
-	whereClause := "(id = ? OR name LIKE ? OR " + dbstore.CommonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
+	whereClause := "(id = ? OR name LIKE ? OR " + dbstore.CommonKeyCol + " = ? OR base_url LIKE ?) AND models LIKE ?"
 	args := []interface{}{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
 	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
 
@@ -522,12 +512,17 @@ func SearchChannelsWithMeta(keyword string, group string, model string, idSort b
 }
 
 func GetChannelById(id int, selectAll bool) (*Channel, error) {
+	return getChannelById(dbstore.DB, id, selectAll)
+}
+
+// getChannelById 在 handle 上读取渠道 id，selectAll 为 false 时不读取密钥列。
+func getChannelById(handle *gorm.DB, id int, selectAll bool) (*Channel, error) {
 	channel := &Channel{Id: id}
 	var err error
 	if selectAll {
-		err = dbstore.DB.First(channel, "id = ?", id).Error
+		err = handle.First(channel, "id = ?", id).Error
 	} else {
-		err = dbstore.DB.Omit("key").First(channel, "id = ?", id).Error
+		err = handle.Omit("key").First(channel, "id = ?", id).Error
 	}
 	if err != nil {
 		return nil, err
@@ -625,18 +620,21 @@ func (channel *Channel) GetStatusCodeMapping() string {
 	return *channel.StatusCodeMapping
 }
 
+// Insert 新建渠道并按它的模型与分组写入渠道能力。渠道行与能力行在同一事务里写入，任一步
+// 失败都不落库。
 func (channel *Channel) Insert() error {
-	var err error
-	err = dbstore.DB.Create(channel).Error
-	if err != nil {
-		return err
-	}
-	err = channel.AddAbilities(nil)
-	return err
+	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(channel).Error; err != nil {
+			return err
+		}
+		return channel.AddAbilities(tx)
+	})
 }
 
+// Update 保存渠道的修改，并按落库后的模型、分组、状态、优先级、权重与标签重建渠道能力。
+// 渠道行的更新、读回与能力的重建在同一事务里完成，任一步失败整体回滚；返回后 channel
+// 是数据库里的完整渠道。
 func (channel *Channel) Update() error {
-	// If this is a multi-key channel, recalculate MultiKeySize based on the current key list to avoid inconsistency after editing keys
 	if channel.ChannelInfo.IsMultiKey {
 		var keyStr string
 		if channel.Key != "" {
@@ -674,14 +672,16 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	var err error
-	err = dbstore.DB.Model(channel).Updates(channel).Error
-	if err != nil {
-		return err
-	}
-	dbstore.DB.Model(channel).First(channel, "id = ?", channel.Id)
-	err = channel.UpdateAbilities(nil)
-	return err
+	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(channel).Updates(channel).Error; err != nil {
+			return err
+		}
+		// 读回落库后的渠道：重建能力所依据的字段以数据库里的值为准
+		if err := tx.Model(channel).First(channel, "id = ?", channel.Id).Error; err != nil {
+			return fmt.Errorf("failed to reload channel %d: %w", channel.Id, err)
+		}
+		return channel.UpdateAbilities(tx)
+	})
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -690,7 +690,7 @@ func (channel *Channel) UpdateResponseTime(responseTime int64) {
 		ResponseTime: int(responseTime),
 	}).Error
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to update response time: channel_id=%d, error=%v", channel.Id, err))
+		common.SysError(fmt.Sprintf("failed to update response time: channel_id=%d, error=%v", channel.Id, err))
 	}
 }
 
@@ -700,20 +700,21 @@ func (channel *Channel) UpdateBalance(balance float64) {
 		Balance:            balance,
 	}).Error
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to update balance: channel_id=%d, error=%v", channel.Id, err))
+		common.SysError(fmt.Sprintf("failed to update balance: channel_id=%d, error=%v", channel.Id, err))
 	}
 }
 
+// Delete 删除渠道及其全部能力行。两步在同一事务里完成，任一步失败都保持原样。
 func (channel *Channel) Delete() error {
-	var err error
-	err = dbstore.DB.Delete(channel).Error
-	if err != nil {
-		return err
-	}
-	err = channel.DeleteAbilities()
-	return err
+	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(channel).Error; err != nil {
+			return err
+		}
+		return channel.DeleteAbilities(tx)
+	})
 }
 
+// channelStatusLock 串行化内存缓存开启时的渠道状态切换。
 var channelStatusLock sync.Mutex
 
 // channelPollingLocks stores locks for each channel.id to ensure thread-safe polling
@@ -728,26 +729,6 @@ func GetChannelPollingLock(channelId int) *sync.Mutex {
 	newLock := &sync.Mutex{}
 	actual, _ := channelPollingLocks.LoadOrStore(channelId, newLock)
 	return actual.(*sync.Mutex)
-}
-
-// CleanupChannelPollingLocks removes locks for channels that no longer exist
-// This is optional and can be called periodically to prevent memory leaks
-func CleanupChannelPollingLocks() {
-	var activeChannelIds []int
-	dbstore.DB.Model(&Channel{}).Pluck("id", &activeChannelIds)
-
-	activeChannelSet := make(map[int]bool)
-	for _, id := range activeChannelIds {
-		activeChannelSet[id] = true
-	}
-
-	channelPollingLocks.Range(func(key, value interface{}) bool {
-		channelId := key.(int)
-		if !activeChannelSet[channelId] {
-			channelPollingLocks.Delete(channelId)
-		}
-		return true
-	})
 }
 
 func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string) {
@@ -806,106 +787,135 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 	}
 }
 
-func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) bool {
+// UpdateChannelStatus 把渠道 channelId 切换到 status，多 Key 渠道只切换 usingKey 这一个 Key 的
+// 状态。渠道行与渠道能力的启用状态在一个事务里写入，任一步失败整体回滚；事务提交之后才把
+// 新状态同步进内存缓存，err 非 nil 时数据库与内存缓存都保持调用前的状态。
+//
+// updated 为 true 表示这次调用写入了状态变化；渠道本来就处于目标状态时为 false，没有写入。
+func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (updated bool, err error) {
 	if common.MemoryCacheEnabled {
 		channelStatusLock.Lock()
 		defer channelStatusLock.Unlock()
-
-		channelCache, _ := CacheGetChannel(channelId)
-		if channelCache == nil {
-			return false
-		}
-		if channelCache.ChannelInfo.IsMultiKey {
-			// Use per-channel lock to prevent concurrent map read/write with GetNextEnabledKey
-			pollingLock := GetChannelPollingLock(channelId)
-			pollingLock.Lock()
-			beforeStatus := channelCache.Status
-			// 如果是多Key模式，更新缓存中的状态
-			handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
-			pollingLock.Unlock()
-			if beforeStatus != channelCache.Status {
-				CacheUpdateChannelStatus(channelId, channelCache.Status)
-			}
-		} else {
-			// 如果缓存渠道存在，且状态已是目标状态，直接返回
-			if channelCache.Status == status {
-				return false
-			}
-			CacheUpdateChannelStatus(channelId, status)
-		}
 	}
 
-	shouldUpdateAbilities := false
+	updated, err = persistChannelStatus(channelId, usingKey, status, reason)
+	if err != nil || !updated {
+		return false, err
+	}
+	if common.MemoryCacheEnabled {
+		syncChannelStatusCache(channelId, usingKey, status, reason)
+	}
+	return true, nil
+}
+
+// persistChannelStatus 在一个事务里把渠道 channelId 切换到 status，并让渠道能力的启用状态跟上
+// 渠道状态。changed 为 false 表示渠道本来就处于目标状态，没有写入。
+func persistChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool, err error) {
+	tx := dbstore.DB.Begin()
+	if tx.Error != nil {
+		return false, tx.Error
+	}
+	committed := false
 	defer func() {
-		if shouldUpdateAbilities {
-			err := UpdateAbilityStatus(channelId, status == common.ChannelStatusEnabled)
-			if err != nil {
-				common.SysLog(fmt.Sprintf("failed to update ability status: channel_id=%d, error=%v", channelId, err))
-			}
+		if !committed {
+			tx.Rollback()
 		}
 	}()
-	channel, err := GetChannelById(channelId, true)
+
+	// 多 Key 的键状态与轮询游标（channel_info）共享同一份 JSON，读取、变更、写入直到提交
+	// 全程持有与读侧相同的按渠道锁，两个写者不可能互相覆盖。
+	pollingLock := GetChannelPollingLock(channelId)
+	pollingLock.Lock()
+	defer pollingLock.Unlock()
+
+	channel, err := getChannelById(tx, channelId, true)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("failed to load channel %d: %w", channelId, err)
 	}
 	if channel.Status == status {
-		return false
+		return false, nil
 	}
 
+	statusChanged := false
 	if channel.ChannelInfo.IsMultiKey {
 		beforeStatus := channel.Status
-		// 多 Key 的键状态与轮询游标（channel_info）共享同一份 JSON，
-		// 变更与持久化全程持有与读侧相同的按渠道锁，两个写者不可能互相覆盖。
-		pollingLock := GetChannelPollingLock(channelId)
-		pollingLock.Lock()
 		handlerMultiKeyUpdate(channel, usingKey, status, reason)
-		if beforeStatus != channel.Status {
-			shouldUpdateAbilities = true
-		}
-		err = channel.saveStatusState()
-		pollingLock.Unlock()
+		statusChanged = beforeStatus != channel.Status
 	} else {
 		info := channel.GetOtherInfo()
 		info["status_reason"] = reason
 		info["status_time"] = common.GetTimestamp()
 		channel.SetOtherInfo(info)
 		channel.Status = status
-		shouldUpdateAbilities = true
-		err = channel.saveStatusState()
+		statusChanged = true
 	}
-	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to update channel status: channel_id=%d, status=%d, error=%v", channel.Id, status, err))
-		return false
+	if err := channel.saveStatusState(tx); err != nil {
+		return false, fmt.Errorf("failed to save status of channel %d: %w", channelId, err)
 	}
-	return true
+	if statusChanged {
+		if err := UpdateAbilityStatus(tx, channelId, channel.Status == common.ChannelStatusEnabled); err != nil {
+			return false, fmt.Errorf("failed to update abilities of channel %d: %w", channelId, err)
+		}
+	}
+	if err := tx.Commit().Error; err != nil {
+		return false, fmt.Errorf("failed to commit status of channel %d: %w", channelId, err)
+	}
+	committed = true
+	return true, nil
 }
 
+// syncChannelStatusCache 把已经提交到数据库的状态变化同步进内存缓存：多 Key 渠道更新缓存里
+// 各个 Key 的状态；渠道状态变了，再把渠道加进或移出各分组、模型的可用渠道列表。缓存里没有
+// 这个渠道时没有可同步的条目，下一次缓存重建读到的是已提交的状态。
+func syncChannelStatusCache(channelId int, usingKey string, status int, reason string) {
+	cached, found := cachedChannel(channelId)
+	if !found {
+		return
+	}
+	if !cached.ChannelInfo.IsMultiKey {
+		CacheUpdateChannelStatus(channelId, status)
+		return
+	}
+
+	pollingLock := GetChannelPollingLock(channelId)
+	pollingLock.Lock()
+	beforeStatus := cached.Status
+	handlerMultiKeyUpdate(cached, usingKey, status, reason)
+	pollingLock.Unlock()
+	if beforeStatus != cached.Status {
+		CacheUpdateChannelStatus(channelId, cached.Status)
+	}
+}
+
+// setChannelsStatusByTag 把标签 tag 下的全部渠道切换到 status，渠道行与能力行的启用状态在同一
+// 事务里写入，任一步失败整体回滚。
+func setChannelsStatusByTag(tag string, status int) error {
+	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Update("status", status).Error; err != nil {
+			return err
+		}
+		return UpdateAbilityStatusByTag(tx, tag, status == common.ChannelStatusEnabled)
+	})
+}
+
+// EnableChannelByTag 启用标签 tag 下的全部渠道。
 func EnableChannelByTag(tag string) error {
-	err := dbstore.DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
-	if err != nil {
-		return err
-	}
-	err = UpdateAbilityStatusByTag(tag, true)
-	return err
+	return setChannelsStatusByTag(tag, common.ChannelStatusEnabled)
 }
 
+// DisableChannelByTag 手动停用标签 tag 下的全部渠道。
 func DisableChannelByTag(tag string) error {
-	err := dbstore.DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
-	if err != nil {
-		return err
-	}
-	err = UpdateAbilityStatusByTag(tag, false)
-	return err
+	return setChannelsStatusByTag(tag, common.ChannelStatusManuallyDisabled)
 }
 
+// EditChannelByTag 按标签批量编辑渠道，模型或分组变更时按新值重建这些渠道的能力。渠道行的
+// 更新、读回与能力的重建在同一事务里完成，任一步失败整体回滚。
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, paramOverride *string, headerOverride *string) error {
 	updateData := Channel{}
 	shouldReCreateAbilities := false
-	updatedTag := tag
 	// 如果 newTag 不为空且不等于 tag，则更新 tag
 	if newTag != nil && *newTag != tag {
 		updateData.Tag = newTag
-		updatedTag = *newTag
 	}
 	if modelMapping != nil && *modelMapping != "" {
 		updateData.ModelMapping = modelMapping
@@ -925,27 +935,36 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 		updateData.HeaderOverride = headerOverride
 	}
 
-	err := dbstore.DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
-	if err != nil {
-		return err
-	}
-	if shouldReCreateAbilities {
-		channels, err := GetChannelsByTag(updatedTag, false, false)
-		if err == nil {
-			for _, channel := range channels {
-				err = channel.UpdateAbilities(nil)
-				if err != nil {
-					common.SysLog(fmt.Sprintf("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
-				}
+	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		// 先取标签下的渠道主键：之后的更新与能力重建都只作用于这一批渠道
+		var channelIds []int
+		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Pluck("id", &channelIds).Error; err != nil {
+			return fmt.Errorf("failed to load channels of tag %s: %w", tag, err)
+		}
+		for _, channelId := range channelIds {
+			if err := tx.Model(&Channel{}).Where("id = ?", channelId).Updates(updateData).Error; err != nil {
+				return fmt.Errorf("failed to update channel %d of tag %s: %w", channelId, tag, err)
+			}
+			if !shouldReCreateAbilities {
+				continue
+			}
+			// 渠道在事务内读回：拿到的是本事务刚写入的模型与分组，据此重建能力
+			channel, err := getChannelById(tx, channelId, false)
+			if err != nil {
+				return fmt.Errorf("failed to reload channel %d of tag %s: %w", channelId, tag, err)
+			}
+			if err := channel.UpdateAbilities(tx); err != nil {
+				return fmt.Errorf("failed to rebuild abilities of channel %d: %w", channelId, err)
 			}
 		}
-	} else {
-		err := UpdateAbilityByTag(tag, newTag)
-		if err != nil {
-			return err
+		if !shouldReCreateAbilities {
+			// 模型与分组不变，能力行只跟随渠道改标签
+			if err := UpdateAbilityByTag(tx, tag, newTag); err != nil {
+				return fmt.Errorf("failed to retag abilities of tag %s: %w", tag, err)
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func UpdateChannelUsedQuota(id int, quota int) {
@@ -959,18 +978,46 @@ func UpdateChannelUsedQuota(id int, quota int) {
 func updateChannelUsedQuota(id int, quota int) {
 	err := dbstore.DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
+		common.SysError(fmt.Sprintf("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
 	}
 }
 
-func DeleteChannelByStatus(status int64) (int64, error) {
-	result := dbstore.DB.Where("status = ?", status).Delete(&Channel{})
-	return result.RowsAffected, result.Error
+// deleteChannelsWhere 删除满足 condition 的渠道及其全部能力行，返回删除的渠道数。待删除的渠道行
+// 在事务里先行锁定，删除期间它们的启用状态不会被并发改动；能力行与渠道行在同一事务里删除，任一步
+// 失败整体回滚，返回的渠道数为 0。
+func deleteChannelsWhere(condition string, args ...any) (int64, error) {
+	var deleted int64
+	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		var ids []int
+		if err := tx.Model(&Channel{}).Clauses(clause.Locking{Strength: "UPDATE"}).Where(condition, args...).Pluck("id", &ids).Error; err != nil {
+			return fmt.Errorf("failed to load channels to delete: %w", err)
+		}
+		for _, chunk := range lo.Chunk(ids, 200) {
+			if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
+				return fmt.Errorf("failed to delete abilities of channels %v: %w", chunk, err)
+			}
+			result := tx.Where("id in (?)", chunk).Delete(&Channel{})
+			if result.Error != nil {
+				return fmt.Errorf("failed to delete channels %v: %w", chunk, result.Error)
+			}
+			deleted += result.RowsAffected
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
 
+// DeleteChannelByStatus 删除状态为 status 的渠道及其全部能力行，返回删除的渠道数。
+func DeleteChannelByStatus(status int64) (int64, error) {
+	return deleteChannelsWhere("status = ?", status)
+}
+
+// DeleteDisabledChannel 删除全部已停用的渠道（自动禁用与手动停用）及其能力行，返回删除的渠道数。
 func DeleteDisabledChannel() (int64, error) {
-	result := dbstore.DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
-	return result.RowsAffected, result.Error
+	return deleteChannelsWhere("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled)
 }
 
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {
@@ -991,18 +1038,6 @@ func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, 
 
 func SearchTags(keyword string, group string, model string, idSort bool, idFilter int, nameFilter string, tagFilter string) ([]*string, error) {
 	var tags []*string
-	modelsCol := "`models`"
-
-	// PostgreSQL/DM 标识符引用为双引号（DM 中反引号是非法字符）
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// PostgreSQL/DM 标识符引用为双引号（DM 中反引号是非法字符）
-	if infradb.UsingPostgreSQL || infradb.UsingDM {
-		baseURLCol = `"base_url"`
-	}
 
 	order := "LOWER(name) asc, id asc"
 	if idSort {
@@ -1012,7 +1047,7 @@ func SearchTags(keyword string, group string, model string, idSort bool, idFilte
 	// 构造基础查询
 	baseQuery := dbstore.DB.Model(&Channel{}).Omit("key")
 
-	whereClause := "(id = ? OR name LIKE ? OR " + dbstore.CommonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
+	whereClause := "(id = ? OR name LIKE ? OR " + dbstore.CommonKeyCol + " = ? OR base_url LIKE ?) AND models LIKE ?"
 	args := []interface{}{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
 	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
 
@@ -1168,9 +1203,11 @@ func (channel *Channel) GetSetting() shared.ChannelSettings {
 		raw := []byte(*channel.Setting)
 		err := jsonx.Unmarshal(raw, &setting)
 		if err != nil {
-			common.SysLog(fmt.Sprintf("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
+			common.SysError(fmt.Sprintf("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
 			channel.Setting = nil // 清空设置以避免后续错误
-			_ = channel.Save()    // 保存修改
+			if err := channel.Save(); err != nil {
+				common.SysError(fmt.Sprintf("failed to save reset setting: channel_id=%d, error=%v", channel.Id, err))
+			}
 			setting.PassThroughHeadersEnabled = true
 			setting.OpenAIWireAPI = shared.OpenAIWireAPIBoth
 			return setting
@@ -1198,7 +1235,7 @@ func (channel *Channel) GetSetting() shared.ChannelSettings {
 func (channel *Channel) SetSetting(setting shared.ChannelSettings) {
 	settingBytes, err := jsonx.Marshal(setting)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to marshal setting: channel_id=%d, error=%v", channel.Id, err))
+		common.SysError(fmt.Sprintf("failed to marshal setting: channel_id=%d, error=%v", channel.Id, err))
 		return
 	}
 	channel.Setting = common.GetPointer[string](string(settingBytes))
@@ -1209,9 +1246,11 @@ func (channel *Channel) GetOtherSettings() shared.ChannelOtherSettings {
 	if channel.OtherSettings != "" {
 		err := jsonx.UnmarshalJsonStr(channel.OtherSettings, &setting)
 		if err != nil {
-			common.SysLog(fmt.Sprintf("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
+			common.SysError(fmt.Sprintf("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
 			channel.OtherSettings = "{}" // 清空设置以避免后续错误
-			_ = channel.Save()           // 保存修改
+			if err := channel.Save(); err != nil {
+				common.SysError(fmt.Sprintf("failed to save reset other settings: channel_id=%d, error=%v", channel.Id, err))
+			}
 		}
 	}
 	return setting
@@ -1220,7 +1259,7 @@ func (channel *Channel) GetOtherSettings() shared.ChannelOtherSettings {
 func (channel *Channel) SetOtherSettings(setting shared.ChannelOtherSettings) {
 	settingBytes, err := jsonx.Marshal(setting)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to marshal setting: channel_id=%d, error=%v", channel.Id, err))
+		common.SysError(fmt.Sprintf("failed to marshal setting: channel_id=%d, error=%v", channel.Id, err))
 		return
 	}
 	channel.OtherSettings = string(settingBytes)
@@ -1231,7 +1270,7 @@ func (channel *Channel) GetParamOverride() map[string]interface{} {
 	if channel.ParamOverride != nil && *channel.ParamOverride != "" {
 		err := jsonx.Unmarshal([]byte(*channel.ParamOverride), &paramOverride)
 		if err != nil {
-			common.SysLog(fmt.Sprintf("failed to unmarshal param override: channel_id=%d, error=%v", channel.Id, err))
+			common.SysError(fmt.Sprintf("failed to unmarshal param override: channel_id=%d, error=%v", channel.Id, err))
 		}
 	}
 	return paramOverride
@@ -1242,7 +1281,7 @@ func (channel *Channel) GetHeaderOverride() map[string]interface{} {
 	if channel.HeaderOverride != nil && *channel.HeaderOverride != "" {
 		err := jsonx.Unmarshal([]byte(*channel.HeaderOverride), &headerOverride)
 		if err != nil {
-			common.SysLog(fmt.Sprintf("failed to unmarshal header override: channel_id=%d, error=%v", channel.Id, err))
+			common.SysError(fmt.Sprintf("failed to unmarshal header override: channel_id=%d, error=%v", channel.Id, err))
 		}
 	}
 	return headerOverride
@@ -1254,37 +1293,25 @@ func GetChannelsByIds(ids []int) ([]*Channel, error) {
 	return channels, err
 }
 
+// BatchSetChannelTag 把渠道 ids 的标签改为 tag（nil 表示清除标签），并让这些渠道的能力行跟随新
+// 标签。渠道行的更新、读回与能力的重建在同一事务里完成，任一步失败整体回滚。
 func BatchSetChannelTag(ids []int, tag *string) error {
-	// 开启事务
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
-
-	// 更新标签
-	err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	// update ability status
-	channels, err := GetChannelsByIds(ids)
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	for _, channel := range channels {
-		err = channel.UpdateAbilities(tx)
-		if err != nil {
-			tx.Rollback()
+	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error; err != nil {
 			return err
 		}
-	}
-
-	// 提交事务
-	return tx.Commit().Error
+		// 渠道在事务内读回：拿到的是本事务刚写入的标签，据此重建能力
+		var channels []*Channel
+		if err := tx.Omit("key").Where("id in (?)", ids).Find(&channels).Error; err != nil {
+			return fmt.Errorf("failed to load channels %v: %w", ids, err)
+		}
+		for _, channel := range channels {
+			if err := channel.UpdateAbilities(tx); err != nil {
+				return fmt.Errorf("failed to rebuild abilities of channel %d: %w", channel.Id, err)
+			}
+		}
+		return nil
+	})
 }
 
 // CountAllChannels returns total channels in DB

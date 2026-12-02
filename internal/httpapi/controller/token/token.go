@@ -106,7 +106,12 @@ func GetAllTokens(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	total, _ := tokenstore.CountUserTokens(userId)
+	total, err := tokenstore.CountUserTokens(userId)
+	if err != nil {
+		common.SysError("count user tokens failed: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
 	httpapi.ApiSuccess(c, pageInfo)
@@ -386,8 +391,8 @@ func AddToken(c *gin.Context) {
 	}
 	key, err := tokenstore.GenerateFullTokenKey()
 	if err != nil {
+		common.SysError("failed to generate token key: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgTokenGenerateFailed)
-		common.SysLog("failed to generate token key: " + err.Error())
 		return
 	}
 

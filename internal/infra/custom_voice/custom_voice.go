@@ -12,6 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	httpclient "github.com/NookMux/NookMux/internal/infra/httpclient"
 	"github.com/NookMux/NookMux/internal/store/channel"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/internal/store/voice"
@@ -193,8 +194,13 @@ type minimaxUpstream struct {
 // group 来自系统设置 CustomVoiceGroup；GroupId 从渠道 Other 字段读取（管理员填写）。
 func resolveMiniMaxUpstream(lang string, group string) (*minimaxUpstream, error) {
 	group = strings.TrimSpace(group)
+	// 分组下没有启用的 MiniMax 渠道与查询出错给用户的提示相同；查询出错的原因记入系统错误日志。
 	ch, err := voicestore.GetEnabledMiniMaxChannelForGroup(group)
-	if err != nil || ch == nil {
+	if errors.Is(err, dbstore.ErrNotFound) {
+		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceChannelNotFound))
+	}
+	if err != nil {
+		common.SysError(fmt.Sprintf("custom voice: failed to query enabled MiniMax channel for group %s: %v", group, err))
 		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceChannelNotFound))
 	}
 	baseURL := ""
@@ -337,6 +343,7 @@ func chargeModelOnce(c *gin.Context, userId int, channelId int, modelName, group
 	// 预检用户余额，避免无效的上游调用与负数额度。
 	remain, err := userstore.GetUserQuota(userId, true)
 	if err != nil {
+		common.SysError(fmt.Sprintf("custom voice confirm: failed to query quota of user %d: %v", userId, err))
 		return 0, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceQuotaQueryFailed))
 	}
 	if remain < quota {
@@ -344,6 +351,7 @@ func chargeModelOnce(c *gin.Context, userId int, channelId int, modelName, group
 	}
 
 	if err := userstore.DecreaseUserQuota(userId, quota); err != nil {
+		common.SysError(fmt.Sprintf("custom voice confirm: failed to charge user %d %d quota: %v", userId, quota, err))
 		return 0, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceChargeFailed))
 	}
 	userstore.UpdateUserUsedQuotaAndRequestCount(userId, quota)
@@ -429,6 +437,7 @@ func chargePreviewTTS(c *gin.Context, userId, channelId int, modelName, group, p
 
 	remain, err := userstore.GetUserQuota(userId, true)
 	if err != nil {
+		common.SysError(fmt.Sprintf("custom voice preview: failed to query quota of user %d: %v", userId, err))
 		return 0, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceQuotaQueryFailed))
 	}
 	if remain < quota {
@@ -436,6 +445,7 @@ func chargePreviewTTS(c *gin.Context, userId, channelId int, modelName, group, p
 	}
 
 	if err := userstore.DecreaseUserQuota(userId, quota); err != nil {
+		common.SysError(fmt.Sprintf("custom voice preview: failed to charge user %d %d quota: %v", userId, quota, err))
 		return 0, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceChargeFailed))
 	}
 	userstore.UpdateUserUsedQuotaAndRequestCount(userId, quota)
@@ -525,13 +535,17 @@ func CustomVoicePreview(c *gin.Context, userId int, req CustomVoicePreviewReques
 	c.Set(string(common.ContextKeyChannelName), upstream.channel.Name)
 
 	// 先清理超过 7 天未确认的试听记录，确保过期音色 ID 可被重新使用（系统自动清理，不写审计）。
-	if err := cleanupExpiredCustomVoicePreviews(lang); err != nil {
-		return nil, err
+	// 清理出错时本次试听中止：出错原因记入系统错误日志，用户得到音色校验失败的提示。
+	if err := cleanupExpiredCustomVoicePreviews(); err != nil {
+		common.SysError(fmt.Sprintf("custom voice preview: %v (user_id=%d)", err, userId))
+		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceVoiceCheckFailed))
 	}
 
 	// 查重：已存在则提示不合规（不暴露“重复”）。
+	// 查重出错时本次试听中止：出错原因记入系统错误日志，用户得到音色校验失败的提示。
 	exists, err := voicestore.IsVoiceIdExists(req.VoiceId)
 	if err != nil {
+		common.SysError(fmt.Sprintf("custom voice preview: failed to check voice id %s (user_id=%d): %v", req.VoiceId, userId, err))
 		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceVoiceCheckFailed))
 	}
 	if exists {
@@ -571,6 +585,7 @@ func CustomVoicePreview(c *gin.Context, userId int, req CustomVoicePreviewReques
 			refundQuota(userId, previewQuota)
 			return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceVoiceIdInvalid))
 		}
+		common.SysError(fmt.Sprintf("custom voice preview: failed to save voice %s (user_id=%d): %v", req.VoiceId, userId, err))
 		refundQuota(userId, previewQuota)
 		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceSaveFailed))
 	}
@@ -717,13 +732,19 @@ func prepareCustomVoiceConfirm(lang string, userId int, voiceId string) (*custom
 	}
 
 	// 先清理超过 7 天未确认的试听记录：过期试听不能再确认（系统自动清理，不写审计）。
-	if err := cleanupExpiredCustomVoicePreviews(lang); err != nil {
-		return nil, err
+	// 清理出错时本次确认中止：出错原因记入系统错误日志，用户得到音色校验失败的提示。
+	if err := cleanupExpiredCustomVoicePreviews(); err != nil {
+		common.SysError(fmt.Sprintf("custom voice confirm: %v (user_id=%d, voice_id=%s)", err, userId, voiceId))
+		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceVoiceCheckFailed))
 	}
 
 	// 必须命中本用户的试听中记录，防止越权报价或确认他人音色。
+	// 记录不存在与查询出错给用户的提示相同；查询出错的原因记入系统错误日志。
 	voice, err := voicestore.GetVoiceByVoiceId(voiceId)
-	if err != nil || voice == nil {
+	if err != nil {
+		if !errors.Is(err, dbstore.ErrNotFound) {
+			common.SysError(fmt.Sprintf("custom voice confirm: failed to query voice %s (user_id=%d): %v", voiceId, userId, err))
+		}
 		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceVoiceIdInvalid))
 	}
 	if voice.Type != voicestore.VoiceTypePreview {
@@ -784,7 +805,8 @@ func CustomVoiceConfirm(c *gin.Context, userId int, voiceId string) (*CustomVoic
 	// 原子地把 preview -> created 并写入扣费额度，杜绝状态回滚风险。
 	ok, err := voicestore.ConfirmVoice(confirmContext.voice.Id, userId, quota)
 	if err != nil {
-		// 状态更新失败：尽力退还额度，避免无音色却扣费。
+		// 状态更新失败：出错原因记入系统错误日志，并尽力退还额度，避免无音色却扣费。
+		common.SysError(fmt.Sprintf("custom voice confirm: failed to activate voice %s (user_id=%d): %v", voiceId, userId, err))
 		refundQuota(userId, quota)
 		return nil, errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceActivateFailedRefunded))
 	}
@@ -809,11 +831,11 @@ func isCustomVoiceConfigReady() bool {
 // cleanupExpiredCustomVoicePreviews 清理超过试听保留时长的“试听中”记录。
 // 业务规则：试听阶段超过 customVoicePreviewTTL 仍未确认的记录视为放弃，直接删除。
 // 该清理是系统自动行为，不走 controller 删除路径，因此不写审计日志。
-// 清理失败时显式返回错误，避免后续查重/确认逻辑基于脏数据做出错误决策。
-func cleanupExpiredCustomVoicePreviews(lang string) error {
+// 清理失败时返回带着出错原因的错误：后续的查重与确认依赖清理的结果，调用它的流程据此中止。
+func cleanupExpiredCustomVoicePreviews() error {
 	cutoff := time.Now().Add(-customVoicePreviewTTL).Unix()
 	if _, err := voicestore.DeleteExpiredVoicePreviews(cutoff); err != nil {
-		return errors.New(i18n.Translate(lang, i18n.MsgCustomVoiceVoiceCheckFailed))
+		return fmt.Errorf("failed to delete expired voice previews: %w", err)
 	}
 	return nil
 }

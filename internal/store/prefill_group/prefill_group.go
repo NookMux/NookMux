@@ -19,12 +19,12 @@ import (
 // JSONValue 基于 json.RawMessage 实现，支持从数据库的 []byte 和 string 两种类型读取
 type JSONValue json.RawMessage
 
-// Value 实现 driver.Valuer 接口，用于数据库写入
+// Value 实现 driver.Valuer 接口：以 JSON 文本绑定。json 列按字节串绑定时 PostgreSQL 与达梦不接受。
 func (j JSONValue) Value() (driver.Value, error) {
 	if j == nil {
 		return nil, nil
 	}
-	return []byte(j), nil
+	return string(j), nil
 }
 
 // Scan 实现 sql.Scanner 接口，兼容不同驱动返回的类型

@@ -1,6 +1,7 @@
 package channelstore
 
 import (
+	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
@@ -72,13 +73,13 @@ func parseDynamicRatioRules(rules []DynamicRatioRule) []parsedDynamicRatioRule {
 	return result
 }
 
-// InitDynamicRatioCache 初始化动态倍率缓存
-func InitDynamicRatioCache() {
+// InitDynamicRatioCache 按数据库重新加载动态倍率缓存：启动时加载，规则的新增、修改、删除与重排落库
+// 之后刷新，定时同步也走这里。缓存里只放启用的规则，按 priority 与主键升序排列。读库出错时返回带着
+// 原因的错误，缓存保持不变。
+func InitDynamicRatioCache() error {
 	var rules []DynamicRatioRule
-	err := dbstore.DB.Where("enable = ?", true).Order("priority ASC, id ASC").Find(&rules).Error
-	if err != nil {
-		common.SysError("failed to load dynamic ratio rules: " + err.Error())
-		return
+	if err := dbstore.DB.Where("enable = ?", true).Order("priority ASC, id ASC").Find(&rules).Error; err != nil {
+		return fmt.Errorf("failed to load dynamic ratio rules: %w", err)
 	}
 
 	parsed := parseDynamicRatioRules(rules)
@@ -88,20 +89,24 @@ func InitDynamicRatioCache() {
 	dynamicRatioCacheLock.Unlock()
 
 	common.SysLog("dynamic ratio rules synced from database")
+	return nil
 }
 
-// SyncDynamicRatioCache 定时同步缓存
+// SyncDynamicRatioCache 按给定的频率（秒）定时按数据库同步动态倍率缓存。
 func SyncDynamicRatioCache(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
-		common.SysLog("syncing dynamic ratio rules from database")
-		InitDynamicRatioCache()
+		syncDynamicRatioCache()
 	}
 }
 
-// RefreshDynamicRatioCache 主动刷新缓存（CRUD 后调用）
-func RefreshDynamicRatioCache() {
-	InitDynamicRatioCache()
+// syncDynamicRatioCache 按数据库同步一次动态倍率缓存。同步出错时缓存保持不变，错误带着原因记入
+// 系统错误日志，之后的同步照常进行。
+func syncDynamicRatioCache() {
+	common.SysLog("syncing dynamic ratio rules from database")
+	if err := InitDynamicRatioCache(); err != nil {
+		common.SysError("failed to sync dynamic ratio rules from database: " + err.Error())
+	}
 }
 
 // SetDynamicRatioRulesForTest 测试用：直接设置缓存规则

@@ -279,7 +279,7 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 	require.NoError(t, testDB.Create(&ch2).Error)
 	require.NoError(t, ch2.AddAbilities(testDB))
 
-	channelstore.InitChannelCache()
+	require.NoError(t, channelstore.InitChannelCache())
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -304,7 +304,8 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 	httpapi.SetContextKey(c, common.ContextKeyRequestStartTime, time.Now())
 
 	Relay(c, relayconstant.RelayFormatOpenAI)
-	time.Sleep(50 * time.Millisecond)
+	// 错误日志由后台任务写入：等后台任务结束再读表。
+	runtime.WaitRelayTasks()
 
 	var logs []logstore.Log
 	require.NoError(t, testDB.Order("id asc").Find(&logs).Error)
@@ -446,7 +447,7 @@ func TestRelay_ClientAbortMidStreamDoesNotRetry(t *testing.T) {
 	require.NoError(t, testDB.Create(&ch2).Error)
 	require.NoError(t, ch2.AddAbilities(testDB))
 
-	channelstore.InitChannelCache()
+	require.NoError(t, channelstore.InitChannelCache())
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -485,7 +486,6 @@ func TestRelay_ClientAbortMidStreamDoesNotRetry(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("Relay 未在 30s 内返回")
 	}
-	time.Sleep(200 * time.Millisecond)
 	runtime.WaitRelayTasks()
 
 	mu.Lock()

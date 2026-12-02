@@ -1,0 +1,193 @@
+package dbmigrate
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/NookMux/NookMux/internal/store/usedata"
+	"github.com/NookMux/NookMux/internal/store/user"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+// 本文件与 cleanup_removed_schema_live_test.go 共用旧版本库的结构定义，并在 SQLite 上
+// 验证数据库预迁移的目标库建图步骤：目标库的 quota_data 带着经典数据看板的三列时，
+// 建图之后这三列被删除；删列失败时建图步骤返回错误并带着列名。
+
+// legacyOAuthUser 是移除 Telegram 登录与 Discord OAuth 之前的 users 表（540d24d5c）：比
+// 现在多 discord_id、telegram_id 两列，两列各带一个索引。
+type legacyOAuthUser struct {
+	userstore.User
+	DiscordId  string `gorm:"column:discord_id;index"`
+	TelegramId string `gorm:"column:telegram_id;index"`
+}
+
+func (legacyOAuthUser) TableName() string { return "users" }
+
+// legacyCustomOAuthProvider、legacyUserOAuthBinding 是自定义 OAuth 提供商留下的两张表
+// （540d24d5c）。
+type legacyCustomOAuthProvider struct {
+	Id       int    `gorm:"primaryKey"`
+	Slug     string `gorm:"type:varchar(64);uniqueIndex;not null"`
+	ClientId string `gorm:"type:varchar(256)"`
+}
+
+func (legacyCustomOAuthProvider) TableName() string { return "custom_oauth_providers" }
+
+type legacyUserOAuthBinding struct {
+	Id             int    `gorm:"primaryKey"`
+	UserId         int    `gorm:"not null;uniqueIndex:ux_user_provider"`
+	ProviderId     int    `gorm:"not null;uniqueIndex:ux_user_provider;uniqueIndex:ux_provider_userid"`
+	ProviderUserId string `gorm:"type:varchar(256);not null;uniqueIndex:ux_provider_userid"`
+}
+
+func (legacyUserOAuthBinding) TableName() string { return "user_oauth_bindings" }
+
+// legacyCacheStatsQuotaData 是经典数据看板下线之前的 quota_data 表（daea77c5e）：比现在
+// 多三列缓存统计。
+type legacyCacheStatsQuotaData struct {
+	usedatastore.QuotaData
+	InputTokens         int `gorm:"column:input_tokens;default:0"`
+	CacheHitTokens      int `gorm:"column:cache_hit_tokens;default:0"`
+	CacheCreationTokens int `gorm:"column:cache_creation_tokens;default:0"`
+}
+
+func (legacyCacheStatsQuotaData) TableName() string { return "quota_data" }
+
+// removedQuotaDataCacheColumns 是经典数据看板留在 quota_data 表里的三列。
+var removedQuotaDataCacheColumns = []string{"input_tokens", "cache_hit_tokens", "cache_creation_tokens"}
+
+// removedLegacyOptionKeys 是 Telegram 登录、Discord OAuth 与 token_setting.max_user_tokens
+// 留在 options 表里的配置键。
+var removedLegacyOptionKeys = []string{
+	"TelegramOAuthEnabled", "TelegramBotToken", "TelegramBotName",
+	"discord.enabled", "discord.client_id", "discord.client_secret",
+	"token_setting.max_user_tokens",
+}
+
+const (
+	legacyUsername  = "legacy-user"
+	legacyModelName = "gpt-legacy"
+)
+
+// insertLegacyRow 以 map 行给表写入一行，主键由库生成（达梦不允许给自增列赋值）。
+func insertLegacyRow(t *testing.T, handle *gorm.DB, table string, row map[string]any) {
+	t.Helper()
+
+	if err := handle.Table(table).Create(&row).Error; err != nil {
+		t.Fatalf("写入表 %s 失败: %v", table, err)
+	}
+}
+
+// insertLegacyQuotaDataRow 写入一行带三列缓存统计的 quota_data。
+func insertLegacyQuotaDataRow(t *testing.T, handle *gorm.DB) {
+	t.Helper()
+
+	insertLegacyRow(t, handle, "quota_data", map[string]any{
+		"user_id": 1, "username": legacyUsername, "model_name": legacyModelName, "created_at": 1,
+		"token_used": 42, "count": 3, "quota": 99,
+		"input_tokens": 11, "cache_hit_tokens": 7, "cache_creation_tokens": 5,
+	})
+}
+
+// errTargetFault 是故障注入让目标库上的语句失败时返回的错误。
+var errTargetFault = errors.New("注入的数据库错误")
+
+// failFirstStatementContaining 让 SQL 含有 fragment 的第一条原生语句以 errTargetFault
+// 失败。Migrator 的 DDL 都以原生语句执行。
+func failFirstStatementContaining(t *testing.T, handle *gorm.DB, fragment string) {
+	t.Helper()
+
+	var fired atomic.Bool
+	const name = "test:fail_first_raw"
+	err := handle.Callback().Raw().Before("gorm:raw").Register(name, func(tx *gorm.DB) {
+		if !fired.Load() && strings.Contains(tx.Statement.SQL.String(), fragment) {
+			fired.Store(true)
+			_ = tx.AddError(errTargetFault)
+		}
+	})
+	if err != nil {
+		t.Fatalf("注册故障注入回调失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Callback().Raw().Remove(name); err != nil {
+			t.Errorf("移除故障注入回调失败: %v", err)
+		}
+	})
+}
+
+// openLegacyTargetTestDB 打开一个内存 SQLite 库当作预迁移的目标库，quota_data 带着三列
+// 缓存统计并有一行数据。
+func openLegacyTargetTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+
+	handle, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("打开 SQLite 目标库失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, err := handle.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	if err := handle.AutoMigrate(&legacyCacheStatsQuotaData{}); err != nil {
+		t.Fatalf("建旧版本的 quota_data 表失败: %v", err)
+	}
+	insertLegacyQuotaDataRow(t, handle)
+	return handle
+}
+
+// TestAutoMigrateTargetMainSchemaDropsRemovedQuotaDataColumns 目标库的 quota_data 带着
+// 经典数据看板的三列时，建图之后这三列被删除，那一行的其余列原样保留。
+func TestAutoMigrateTargetMainSchemaDropsRemovedQuotaDataColumns(t *testing.T) {
+	handle := openLegacyTargetTestDB(t)
+
+	if err := autoMigrateTargetMainSchema(handle); err != nil {
+		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
+	}
+	assertQuotaDataCacheColumnsDropped(t, handle)
+}
+
+// assertQuotaDataCacheColumnsDropped 断言 handle 上 quota_data 的三列缓存统计都不在，
+// 那一行的其余列原样保留。
+func assertQuotaDataCacheColumnsDropped(t *testing.T, handle *gorm.DB) {
+	t.Helper()
+
+	for _, column := range removedQuotaDataCacheColumns {
+		if handle.Migrator().HasColumn(&usedatastore.QuotaData{}, column) {
+			t.Errorf("列 quota_data.%s 仍在", column)
+		}
+	}
+	var tokenUsed []int
+	if err := handle.Table("quota_data").Where("model_name = ?", legacyModelName).Pluck("token_used", &tokenUsed).Error; err != nil {
+		t.Fatalf("读回 quota_data 失败: %v", err)
+	}
+	if len(tokenUsed) != 1 || tokenUsed[0] != 42 {
+		t.Errorf("quota_data 的 token_used = %v, want [42]", tokenUsed)
+	}
+}
+
+// TestAutoMigrateTargetMainSchemaReturnsCleanupError 删列失败时建图步骤返回错误并带着
+// 列名，删除失败的那一列留在目标库里。
+func TestAutoMigrateTargetMainSchemaReturnsCleanupError(t *testing.T) {
+	handle := openLegacyTargetTestDB(t)
+	// SQLite 删列时先把表重建为 quota_data__temp，让重建的第一条语句失败。
+	failFirstStatementContaining(t, handle, "`quota_data__temp`")
+
+	err := autoMigrateTargetMainSchema(handle)
+	if !errors.Is(err, errTargetFault) {
+		t.Fatalf("删列失败时建图步骤应返回带注入错误的错误，得到 %v", err)
+	}
+	if !strings.Contains(err.Error(), "quota_data.input_tokens") {
+		t.Errorf("错误 %q 应提到 quota_data.input_tokens", err.Error())
+	}
+	if !handle.Migrator().HasColumn(&usedatastore.QuotaData{}, "input_tokens") {
+		t.Error("删除失败的列 quota_data.input_tokens 不应消失")
+	}
+}

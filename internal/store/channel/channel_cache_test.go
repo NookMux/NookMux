@@ -34,7 +34,9 @@ func setupChannelCacheTestDB(t *testing.T) {
 	infradb.UsingSQLite = true
 	infradb.UsingPostgreSQL = false
 	infradb.UsingMySQL = false
-	dbstore.InitCol()
+	if err := dbstore.InitCol(); err != nil {
+		t.Fatalf("InitCol: %v", err)
+	}
 
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	if err != nil {
@@ -59,7 +61,9 @@ func setupChannelCacheTestDB(t *testing.T) {
 		infradb.UsingSQLite = oldUsingSQLite
 		infradb.UsingPostgreSQL = oldUsingPostgreSQL
 		infradb.UsingMySQL = oldUsingMySQL
-		dbstore.InitCol()
+		if err := dbstore.InitCol(); err != nil {
+			t.Errorf("InitCol: %v", err)
+		}
 		group2model2channels = oldGroup2Model2Channels
 		channelsIDM = oldChannelsIDM
 	})
@@ -202,7 +206,9 @@ func TestCacheUpdateChannelStatusReaddsEnabledChannel(t *testing.T) {
 	setupChannelCacheTestDB(t)
 	channel := createChannelCacheTestChannel(t, Channel{})
 
-	InitChannelCache()
+	if err := InitChannelCache(); err != nil {
+		t.Fatalf("InitChannelCache: %v", err)
+	}
 
 	selected, err := GetRandomSatisfiedChannel("Coding", "claude-haiku-4-5-20251001", 0, -1, 0)
 	if err != nil {
@@ -244,10 +250,12 @@ func TestUpdateChannelStatusRestoresMultiKeyChannelToCache(t *testing.T) {
 		},
 	})
 
-	InitChannelCache()
+	if err := InitChannelCache(); err != nil {
+		t.Fatalf("InitChannelCache: %v", err)
+	}
 
-	if !UpdateChannelStatus(channel.Id, "key-1", common.ChannelStatusAutoDisabled, "test disable key 1") {
-		t.Fatalf("disable first key returned false")
+	if updated, err := UpdateChannelStatus(channel.Id, "key-1", common.ChannelStatusAutoDisabled, "test disable key 1"); err != nil || !updated {
+		t.Fatalf("disable first key: updated = %v, err = %v, want true 与 nil", updated, err)
 	}
 	selected, err := GetRandomSatisfiedChannel("Coding", "claude-haiku-4-5-20251001", 0, -1, 0)
 	if err != nil {
@@ -257,8 +265,8 @@ func TestUpdateChannelStatusRestoresMultiKeyChannelToCache(t *testing.T) {
 		t.Fatalf("channel should remain selectable while one key is enabled, got %+v", selected)
 	}
 
-	if !UpdateChannelStatus(channel.Id, "key-2", common.ChannelStatusAutoDisabled, "test disable key 2") {
-		t.Fatalf("disable second key returned false")
+	if updated, err := UpdateChannelStatus(channel.Id, "key-2", common.ChannelStatusAutoDisabled, "test disable key 2"); err != nil || !updated {
+		t.Fatalf("disable second key: updated = %v, err = %v, want true 与 nil", updated, err)
 	}
 	selected, err = GetRandomSatisfiedChannel("Coding", "claude-haiku-4-5-20251001", 0, -1, 0)
 	if err != nil {
@@ -268,8 +276,8 @@ func TestUpdateChannelStatusRestoresMultiKeyChannelToCache(t *testing.T) {
 		t.Fatalf("selected channel with all keys disabled: %+v", selected)
 	}
 
-	if !UpdateChannelStatus(channel.Id, "key-1", common.ChannelStatusEnabled, "") {
-		t.Fatalf("enable first key returned false")
+	if updated, err := UpdateChannelStatus(channel.Id, "key-1", common.ChannelStatusEnabled, ""); err != nil || !updated {
+		t.Fatalf("enable first key: updated = %v, err = %v, want true 与 nil", updated, err)
 	}
 	selected, err = GetRandomSatisfiedChannel("Coding", "claude-haiku-4-5-20251001", 0, -1, 0)
 	if err != nil {
@@ -296,7 +304,9 @@ func TestGetRandomSatisfiedChannelWithRelayFormatPrefersExplicitOpenAIWireSettin
 		Setting: channelCacheTestSetting(t, shared.ChannelSettings{OpenAIWireAPI: shared.OpenAIWireAPIChat}),
 	})
 
-	InitChannelCache()
+	if err := InitChannelCache(); err != nil {
+		t.Fatalf("InitChannelCache: %v", err)
+	}
 
 	selected, err := GetRandomSatisfiedChannelWithRelayFormat(
 		"Coding",
@@ -357,7 +367,9 @@ func TestGetRandomSatisfiedChannelRetryFallsBackToOnlyChannel(t *testing.T) {
 	setupChannelCacheTestDB(t)
 
 	channel := createChannelCacheTestChannel(t, Channel{})
-	InitChannelCache()
+	if err := InitChannelCache(); err != nil {
+		t.Fatalf("InitChannelCache: %v", err)
+	}
 
 	for retry := 0; retry <= 20; retry++ {
 		excludeChannelID := 0
@@ -417,7 +429,9 @@ func TestGetRandomSatisfiedChannelHardExclusionDoesNotFallback(t *testing.T) {
 
 			channel := createChannelCacheTestChannel(t, Channel{})
 			if memoryCacheEnabled {
-				InitChannelCache()
+				if err := InitChannelCache(); err != nil {
+					t.Fatalf("InitChannelCache: %v", err)
+				}
 			}
 
 			selected, err := GetRandomSatisfiedChannel(
@@ -446,7 +460,9 @@ func TestGetRandomSatisfiedChannelRetryPrefersAlternativeChannel(t *testing.T) {
 			failed := createChannelCacheTestChannel(t, Channel{Name: "failed"})
 			alternative := createChannelCacheTestChannel(t, Channel{Name: "alternative"})
 			if memoryCacheEnabled {
-				InitChannelCache()
+				if err := InitChannelCache(); err != nil {
+					t.Fatalf("InitChannelCache: %v", err)
+				}
 			}
 
 			selected, err := GetRandomSatisfiedChannelForRetry(
@@ -478,7 +494,9 @@ func TestGetRandomSatisfiedChannelRetryPrefersLowerPriorityBeforeFailedChannel(t
 			failed := createChannelCacheTestChannel(t, Channel{Name: "failed-high", Priority: &highPriority})
 			fallback := createChannelCacheTestChannel(t, Channel{Name: "fallback-low", Priority: &lowPriority})
 			if memoryCacheEnabled {
-				InitChannelCache()
+				if err := InitChannelCache(); err != nil {
+					t.Fatalf("InitChannelCache: %v", err)
+				}
 			}
 
 			selected, err := GetRandomSatisfiedChannelForRetry(

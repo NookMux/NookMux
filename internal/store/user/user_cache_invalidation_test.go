@@ -91,11 +91,12 @@ func TestHardDeleteUserByIdTxDeletesUserRow(t *testing.T) {
 	}
 }
 
-func TestSoftDeleteUserInvalidatesTokenCacheWithoutRedis(t *testing.T) {
+// 软删除用户只写库，不依赖缓存：没有 Redis 时照常完成，用户行带上软删除标记。
+func TestSoftDeleteUserByIdTxSoftDeletesUserRow(t *testing.T) {
 	setupUserCacheInvalidationTestDB(t)
 	user := createCacheInvalidationUserWithToken(t, "cache-soft-delete-user")
-	if err := user.Delete(); err != nil {
-		t.Fatalf("Delete: %v", err)
+	if err := SoftDeleteUserByIdTx(dbstore.DB, user.Id); err != nil {
+		t.Fatalf("SoftDeleteUserByIdTx: %v", err)
 	}
 
 	var count int64

@@ -1,7 +1,9 @@
 package dbmigrate
 
 import (
+	"errors"
 	"fmt"
+
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
@@ -18,16 +20,24 @@ const logChannelNameBackfillMarker = "data_migration.log_channel_names.v1.done"
 // channels 现有渠道逐个把渠道名写入其名下快照为空的日志行。渠道已被删除
 // （或渠道名为空）的历史行保持空串，与运行时空快照语义一致。
 //
-// 幂等性：通过 options 表的 data-migration marker 保证只完整执行一次；
-// 迁移按 channel_id 条件更新，仅命中快照为空的行，重复执行安全。任意
-// 渠道的更新失败时不写 marker，下次启动重试。marker 存于主库 DB，日志
-// 数据在 LOG_DB，二者可分离（marker 仅作全局开关）。
-func backfillLogChannelNames() {
-	if dbstore.LOG_DB == nil || dbstore.DB == nil {
-		return
+// 幂等性：通过 options 表的 data-migration marker 保证只完整执行一次；marker 读取失败时不执行
+// 回填；迁移按 channel_id 条件更新，仅命中快照为空的行，重复执行安全。读取渠道清单或任一
+// 渠道的更新失败都立即返回带着出错位置与原因的错误，不写 marker，由调用方终止启动，下次
+// 启动重试；迁移跑完之后写 marker，写入失败同样返回错误。marker 存于主库 DB，日志数据在
+// LOG_DB，二者可分离（marker 仅作全局开关）。
+func backfillLogChannelNames() error {
+	if dbstore.LOG_DB == nil {
+		return errors.New("backfillLogChannelNames: log database is not connected")
 	}
-	if optionstore.IsDataMigrationDone(logChannelNameBackfillMarker) {
-		return
+	if dbstore.DB == nil {
+		return errors.New("backfillLogChannelNames: main database is not connected")
+	}
+	done, err := optionstore.IsDataMigrationDone(logChannelNameBackfillMarker)
+	if err != nil {
+		return fmt.Errorf("backfillLogChannelNames: %w", err)
+	}
+	if done {
+		return nil
 	}
 
 	type channelNameRow struct {
@@ -36,12 +46,10 @@ func backfillLogChannelNames() {
 	}
 	var channels []channelNameRow
 	if err := dbstore.DB.Table("channels").Select("id, name").Find(&channels).Error; err != nil {
-		common.SysError(fmt.Sprintf("backfillLogChannelNames: query channels failed: %v", err))
-		return
+		return fmt.Errorf("backfillLogChannelNames: query channels failed: %w", err)
 	}
 
 	updated := int64(0)
-	failed := 0
 	for _, ch := range channels {
 		if ch.Name == "" {
 			continue
@@ -50,18 +58,14 @@ func backfillLogChannelNames() {
 			Where("channel_id = ? AND (channel_name = '' OR channel_name IS NULL)", ch.Id).
 			Update("channel_name", ch.Name)
 		if res.Error != nil {
-			failed++
-			common.SysError(fmt.Sprintf("backfillLogChannelNames: update channel_id=%d failed: %v", ch.Id, res.Error))
-			continue
+			return fmt.Errorf("backfillLogChannelNames: update channel_id=%d failed: %w", ch.Id, res.Error)
 		}
 		updated += res.RowsAffected
 	}
 
-	// 仅当所有渠道的更新都成功时才写 marker；存在失败时让下次启动补跑。
-	if failed > 0 {
-		common.SysError(fmt.Sprintf("backfillLogChannelNames: finished with %d rows updated, %d channels failed; marker not set, will retry next startup", updated, failed))
-		return
+	if err := optionstore.MarkDataMigrationDone(logChannelNameBackfillMarker); err != nil {
+		return fmt.Errorf("backfillLogChannelNames: %w", err)
 	}
-	optionstore.MarkDataMigrationDone(logChannelNameBackfillMarker)
 	common.SysLog(fmt.Sprintf("backfillLogChannelNames: completed, %d rows updated", updated))
+	return nil
 }

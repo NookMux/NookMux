@@ -83,7 +83,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if lastStreamData != "" {
 			err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat)
 			if err != nil {
-				common.SysLog("error handling stream format: " + err.Error())
+				common.SysError("error handling stream format: " + err.Error())
 			}
 			if err := ProcessStreamFrame(info.RelayMode, lastStreamData, &responseTextBuilder, &toolCount); err != nil {
 				log.LogError(c, "error processing stream token frame: "+err.Error())
@@ -450,16 +450,31 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*shared
 	}
 
 	if usage.TotalTokens != 0 {
-		_ = preConsumeUsage(c, info, usage, sumUsage)
+		settleRealtimeUsage(c, info, usage, sumUsage)
 	}
 
 	if localUsage.TotalTokens != 0 {
-		_ = preConsumeUsage(c, info, localUsage, sumUsage)
+		settleRealtimeUsage(c, info, localUsage, sumUsage)
 	}
 
 	// check usage total tokens, if 0, use local usage
 
 	return nil, sumUsage
+}
+
+// settleRealtimeUsage 结算会话结束时剩余的用量并累加到总用量。会话此时已经结束，结算失败不改变
+// 处理器的返回值，以系统级错误告警暴露：这部分用量未被扣费，差额由平台承担。
+func settleRealtimeUsage(c *gin.Context, info *relaycommon.RelayInfo, usage *shared.RealtimeUsage, sumUsage *shared.RealtimeUsage) {
+	err := preConsumeUsage(c, info, usage, sumUsage)
+	if err != nil {
+		common.SysError(fmt.Sprintf(
+			"realtime usage was not charged, platform absorbs the shortfall: userId=%d tokenId=%d channelId=%d model=%s "+
+				"totalTokens=%d inputTokens=%d outputTokens=%d inputDetails={text:%d audio:%d cached:%d} outputDetails={text:%d audio:%d}: %s",
+			info.UserId, info.TokenId, httpapi.GetContextKeyInt(c, common.ContextKeyChannelId), info.OriginModelName,
+			usage.TotalTokens, usage.InputTokens, usage.OutputTokens,
+			usage.InputTokenDetails.TextTokens, usage.InputTokenDetails.AudioTokens, usage.InputTokenDetails.CachedTokens,
+			usage.OutputTokenDetails.TextTokens, usage.OutputTokenDetails.AudioTokens, err.Error()))
+	}
 }
 
 func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage *shared.RealtimeUsage, totalUsage *shared.RealtimeUsage) error {

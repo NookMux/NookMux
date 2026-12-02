@@ -6,6 +6,8 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"strings"
+
+	"gorm.io/gorm"
 )
 
 // StoredMediaListItem is a lightweight row used by the multimodal file management UI.
@@ -240,46 +242,38 @@ func DeleteStoredMediaByIDs(ctx context.Context, ids []string, userId int) (int6
 }
 
 // DeleteStoredMediaInRange 删除指定类型、created_at 在 [startTimestamp, endTimestamp]
-// 区间内的媒体。startTimestamp 为 0 表示不限下界，endTimestamp 为 0 表示不限上界。
-// 分批删除避免单次事务过大。
+// 区间内的媒体，返回删除的行数。startTimestamp 为 0 表示不限下界，endTimestamp 为 0 表示
+// 不限上界；两者都为 0 时没有删除范围，返回 gorm.ErrMissingWhereClause。
+// limit 是每条语句最多删除的行数（小于等于 0 时取 100）：按主键分批、循环到
+// 区间内的媒体清空为止，各批自行提交；中途出错时返回已删除的行数与错误。
 func DeleteStoredMediaInRange(ctx context.Context, mediaType string, startTimestamp, endTimestamp int64, limit int) (int64, error) {
 	if !ValidMediaType(mediaType) {
 		return 0, errors.New("media type is invalid: " + mediaType)
 	}
+	if startTimestamp <= 0 && endTimestamp <= 0 {
+		return 0, gorm.ErrMissingWhereClause
+	}
 	if limit <= 0 {
 		limit = 100
 	}
-	var total int64 = 0
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	for {
-		if ctx.Err() != nil {
-			return total, ctx.Err()
-		}
-
-		tx := dbstore.DB.WithContext(ctx).Where("media_type = ?", mediaType).Where("created_at <= ?", endTimestamp)
-		if startTimestamp > 0 {
-			tx = tx.Where("created_at >= ?", startTimestamp)
-		}
-		result := tx.Limit(limit).Delete(&StoredMedia{})
-		if result.Error != nil {
-			return total, result.Error
-		}
-
-		total += result.RowsAffected
-
-		if result.RowsAffected < int64(limit) {
-			break
-		}
+	tx := dbstore.DB.WithContext(ctx).Model(&StoredMedia{}).Where("media_type = ?", mediaType)
+	if startTimestamp > 0 {
+		tx = tx.Where("created_at >= ?", startTimestamp)
 	}
-
-	return total, nil
+	if endTimestamp > 0 {
+		tx = tx.Where("created_at <= ?", endTimestamp)
+	}
+	return dbstore.DeleteInBatches(tx, limit)
 }
 
 // EnsureStoredMediaPoolLimit 对指定媒体类型执行存储池字节上限：超出时按
-// created_at、id 升序分批删除最旧的记录，直至总字节数回到上限内。
+// created_at、id 升序删除最旧的记录，直至总字节数回到上限内，返回删除的行数。
+// batchSize 是每条语句最多删除的行数（小于等于 0 时取 100）：每轮按主键删除最旧的
+// 一批，各批自行提交。某一轮没有删掉任何行时结束并返回已删除的行数；中途出错时
+// 同样返回已删除的行数与错误。
 func EnsureStoredMediaPoolLimit(ctx context.Context, mediaType string, maxBytes int64, batchSize int) (int64, error) {
 	if !ValidMediaType(mediaType) {
 		return 0, errors.New("media type is invalid: " + mediaType)
@@ -311,38 +305,18 @@ func EnsureStoredMediaPoolLimit(ctx context.Context, mediaType string, maxBytes 
 			return deleted, nil
 		}
 
-		// Delete oldest media of this type in batches until within limit.
-		var oldest []StoredMedia
-		if err := dbstore.DB.WithContext(ctx).Model(&StoredMedia{}).
+		// 每轮删掉最旧的一批，再回到循环开头重新统计总字节数。
+		oldest := dbstore.DB.WithContext(ctx).Model(&StoredMedia{}).
 			Where("media_type = ?", mediaType).
-			Select("id", "size_bytes").
 			Order("created_at asc").
-			Order("id asc").
-			Limit(batchSize).
-			Find(&oldest).Error; err != nil {
+			Order("id asc")
+		affected, err := dbstore.DeleteBatch(oldest, batchSize)
+		if err != nil {
 			return deleted, err
 		}
-		if len(oldest) == 0 {
+		if affected == 0 {
 			return deleted, nil
 		}
-
-		ids := make([]string, 0, len(oldest))
-		for i := range oldest {
-			if oldest[i].Id != "" {
-				ids = append(ids, oldest[i].Id)
-			}
-		}
-		if len(ids) == 0 {
-			return deleted, nil
-		}
-
-		result := dbstore.DB.WithContext(ctx).Where("id IN ?", ids).Delete(&StoredMedia{})
-		if result.Error != nil {
-			return deleted, result.Error
-		}
-		if result.RowsAffected == 0 {
-			return deleted, nil
-		}
-		deleted += result.RowsAffected
+		deleted += affected
 	}
 }

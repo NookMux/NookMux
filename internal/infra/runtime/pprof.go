@@ -40,18 +40,18 @@ func Monitor() {
 			if _, err := os.Stat("./pprof"); os.IsNotExist(err) {
 				err := os.Mkdir("./pprof", os.ModePerm)
 				if err != nil {
-					common.SysLog("创建pprof文件夹失败 " + err.Error())
+					common.SysError("创建pprof文件夹失败 " + err.Error())
 					continue
 				}
 			}
 			f, err := os.Create("./pprof/" + fmt.Sprintf("cpu-%s.pprof", time.Now().Format("20060102150405")))
 			if err != nil {
-				common.SysLog("创建pprof文件失败 " + err.Error())
+				common.SysError("创建pprof文件失败 " + err.Error())
 				continue
 			}
 			err = runtimepprof.StartCPUProfile(f)
 			if err != nil {
-				common.SysLog("启动pprof失败 " + err.Error())
+				common.SysError("启动pprof失败 " + err.Error())
 				continue
 			}
 			time.Sleep(10 * time.Second) // profile for 30 seconds

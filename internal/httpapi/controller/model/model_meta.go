@@ -1,6 +1,8 @@
 package modelcontroller
 
 import (
+	"fmt"
+
 	"github.com/NookMux/NookMux/internal/common"
 	audit "github.com/NookMux/NookMux/internal/domain/audit"
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
@@ -28,12 +30,25 @@ func GetAllModelsMeta(c *gin.Context) {
 		return
 	}
 	// 批量填充附加字段，提升列表接口性能
-	enrichModels(modelsMeta)
+	if err := enrichModels(modelsMeta); err != nil {
+		common.SysError("failed to enrich models: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	var total int64
-	dbstore.DB.Model(&vendormetastore.Model{}).Count(&total)
+	if err := dbstore.DB.Model(&vendormetastore.Model{}).Count(&total).Error; err != nil {
+		common.SysError("failed to count models: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 
 	// 统计供应商计数（全部数据，不受分页影响）
-	vendorCounts, _ := vendormetastore.GetVendorModelCounts()
+	vendorCounts, err := vendormetastore.GetVendorModelCounts()
+	if err != nil {
+		common.SysError("failed to get vendor model counts: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(modelsMeta)
@@ -60,7 +75,11 @@ func SearchModelsMeta(c *gin.Context) {
 		return
 	}
 	// 批量填充附加字段，提升列表接口性能
-	enrichModels(modelsMeta)
+	if err := enrichModels(modelsMeta); err != nil {
+		common.SysError("failed to enrich models: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(modelsMeta)
 	httpapi.ApiSuccess(c, pageInfo)
@@ -80,7 +99,11 @@ func GetModelMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	enrichModels([]*vendormetastore.Model{&m})
+	if err := enrichModels([]*vendormetastore.Model{&m}); err != nil {
+		common.SysError("failed to enrich model: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
 	httpapi.ApiSuccess(c, &m)
 }
 
@@ -110,7 +133,7 @@ func CreateModelMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	pricingstore.RefreshPricing()
+	refreshPricingCache("creation", m.Id)
 	audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionCreate, "新增模型: "+m.ModelName, nil, m)
 	httpapi.ApiSuccess(c, &m)
 }
@@ -166,7 +189,7 @@ func UpdateModelMeta(c *gin.Context) {
 		}
 		audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionUpdate, "修改模型: "+m.ModelName, origin, m)
 	}
-	pricingstore.RefreshPricing()
+	refreshPricingCache("update", m.Id)
 	httpapi.ApiSuccess(c, &m)
 }
 
@@ -183,15 +206,25 @@ func DeleteModelMeta(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	pricingstore.RefreshPricing()
+	refreshPricingCache("deletion", id)
 	audit.RecordAudit(c, auditstore.AuditModuleModel, auditstore.AuditActionDelete, "删除模型 #"+strconv.Itoa(id), nil, map[string]interface{}{"id": id})
 	httpapi.ApiSuccess(c, nil)
 }
 
-// enrichModels 批量填充附加信息：端点、渠道、分组、计费类型，避免 N+1 查询
-func enrichModels(models []*vendormetastore.Model) {
+// refreshPricingCache 在模型元数据的新增、修改、删除落库之后重新计算定价缓存。操作本身已经
+// 成功，重新计算出错不改变操作的结果：定价缓存保留原有的数据，到期之后 GetPricing 会再按
+// 数据库重新加载；错误带着原因记入系统错误日志。
+func refreshPricingCache(action string, modelID int) {
+	if err := pricingstore.RefreshPricing(); err != nil {
+		common.SysError(fmt.Sprintf("model %s (id %d) succeeded but pricing cache was not refreshed: %v", action, modelID, err))
+	}
+}
+
+// enrichModels 批量填充附加信息：端点、渠道、分组、计费类型，避免 N+1 查询。
+// 绑定渠道查询失败时返回错误，调用方不得把缺少渠道信息的模型当作完整结果返回。
+func enrichModels(models []*vendormetastore.Model) error {
 	if len(models) == 0 {
-		return
+		return nil
 	}
 
 	// 1) 拆分精确与规则匹配
@@ -211,7 +244,10 @@ func enrichModels(models []*vendormetastore.Model) {
 	}
 
 	// 2) 批量查询精确模型的绑定渠道
-	channelsByModel, _ := vendormetastore.GetBoundChannelsByModelsMap(exactNames)
+	channelsByModel, err := vendormetastore.GetBoundChannelsByModelsMap(exactNames)
+	if err != nil {
+		return err
+	}
 
 	// 3) 精确模型：端点从缓存、渠道批量映射、分组/计费类型从缓存
 	for name, indices := range exactIdx {
@@ -231,7 +267,7 @@ func enrichModels(models []*vendormetastore.Model) {
 	}
 
 	if len(ruleIndices) == 0 {
-		return
+		return nil
 	}
 
 	// 4) 一次性读取定价缓存，内存匹配所有规则模型
@@ -298,7 +334,10 @@ func enrichModels(models []*vendormetastore.Model) {
 	for n := range allMatchedSet {
 		allMatched = append(allMatched, n)
 	}
-	matchedChannelsByModel, _ := vendormetastore.GetBoundChannelsByModelsMap(allMatched)
+	matchedChannelsByModel, err := vendormetastore.GetBoundChannelsByModelsMap(allMatched)
+	if err != nil {
+		return err
+	}
 
 	// 6) 回填每个规则模型的并集信息
 	for _, idx := range ruleIndices {
@@ -355,4 +394,5 @@ func enrichModels(models []*vendormetastore.Model) {
 		mm.MatchedModels = names
 		mm.MatchedCount = len(names)
 	}
+	return nil
 }

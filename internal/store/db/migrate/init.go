@@ -2,6 +2,7 @@ package dbmigrate
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -73,16 +74,19 @@ func InitDB() (err error) {
 	return err
 }
 
+// InitLogDB 打开日志库连接并执行日志库的迁移：日志与主库同库时 Log 表已随主库建出，只在主
+// 节点上回填历史日志；独立日志库先 AutoMigrate 再回填。回填出错即返回错误，由启动流程终止
+// 启动，与主库 InitDB 的做法一致。
 func InitLogDB() (err error) {
 	if os.Getenv("LOG_SQL_DSN") == "" {
 		dbstore.LOG_DB = dbstore.DB
 		// 日志与主库同库：Log 表已由 migrateDB 的 AutoMigrate 处理，这里仅做数据回填。
 		if common.IsMasterNode {
-			backfillLogClientHeaderColumns()
-			backfillLogPlatforms()
-			backfillLogChannelNames()
+			if err := backfillLogColumns(); err != nil {
+				return err
+			}
 		}
-		return
+		return nil
 	}
 	dbHandle, err := dbstore.ChooseDB("LOG_SQL_DSN", true)
 	if err == nil {
@@ -113,12 +117,11 @@ func InitLogDB() (err error) {
 		if err != nil {
 			return err
 		}
-		// 独立日志库：AutoMigrate 完成后回填历史日志的客户端请求头列，
-		// 再基于回填结果识别历史日志的客户端平台，并回填渠道名快照列。
-		backfillLogClientHeaderColumns()
-		backfillLogPlatforms()
-		backfillLogChannelNames()
-		return err
+		// 独立日志库：AutoMigrate 完成后回填历史日志。
+		if err := backfillLogColumns(); err != nil {
+			return err
+		}
+		return nil
 	} else {
 		common.FatalLog(err)
 	}
@@ -174,12 +177,17 @@ func warnPoolVersusInstanceSessions(sqlDB *sql.DB, dbType string, label string) 
 
 func migrateDB() error {
 	// 清理旧版唯一约束/索引，防止 GORM AutoMigrate 的 MigrateColumnUnique 报 SQLSTATE 42704。
-	// 详见 cleanupPrefillGroupLegacyIndex 和 dbstore.CleanupLegacyUniqueConstraints 的注释。
-	cleanupLegacyUniqueIndexes()
+	// 详见 cleanupLegacyUniqueIndexes 与 dbstore.CleanupLegacyUniqueConstraints 的注释。
+	// 清理出错时迁移就此失败，不带着旧约束进入 AutoMigrate。
+	if err := cleanupLegacyUniqueIndexes(); err != nil {
+		return err
+	}
 
 	// PostgreSQL：把旧库中可能漂移成 json/jsonb 的渠道 JSON-like 列改回 TEXT，
 	// 避免写入空字符串/非 JSON 内容时触发 SQLSTATE 22P02。必须在 AutoMigrate 之前执行。
-	cleanupLegacyChannelJSONColumns()
+	if err := cleanupLegacyChannelJSONColumns(); err != nil {
+		return err
+	}
 
 	// PostgreSQL：把旧版 tokens.model_limits 从 varchar(1024) 迁移为 text，
 	// 避免超过 1024 字符的模型限制字符串写入失败。必须在 AutoMigrate 之前执行。
@@ -189,6 +197,15 @@ func migrateDB() error {
 
 	// 定制音色去 MiniMax 化：旧表 minimax_voices 重命名为 voices。必须在 AutoMigrate 之前执行。
 	if err := renameLegacyMinimaxVoicesTable(); err != nil {
+		return err
+	}
+
+	// 已下线功能的旧列、旧表在 AutoMigrate 之前删除：SQLite 上删列会重建表，表上的
+	// 索引随旧表一起消失，由随后的 AutoMigrate 建齐。
+	if err := dbcleanup.CleanupRemovedOAuth(); err != nil {
+		return err
+	}
+	if err := dbcleanup.CleanupRemovedQuotaDataCacheStats(dbstore.DB); err != nil {
 		return err
 	}
 
@@ -207,7 +224,9 @@ func migrateDB() error {
 
 	// 存量邮箱规范化回填（幂等，marker 控制只完整执行一次；主节点执行）。
 	if common.IsMasterNode {
-		backfillEmailNormalization()
+		if err := backfillEmailNormalization(); err != nil {
+			return err
+		}
 	}
 
 	// 历史令牌 key 补默认密钥前缀（sk-），统一为完整密钥存储形态。
@@ -227,12 +246,19 @@ func migrateDB() error {
 	if err := dbcleanup.CleanupRemovedChatPlaygroundData(); err != nil {
 		return err
 	}
-	dbcleanup.CleanupRemovedOAuth()
-	dbcleanup.CleanupRemovedTokenSetting()
+	if err := dbcleanup.CleanupRemovedTokenSetting(); err != nil {
+		return err
+	}
 	if err := dbcleanup.CleanupRemovedMultimodalTextMode(); err != nil {
 		return err
 	}
-	dbcleanup.CleanupRemovedQuotaDataCacheStats(dbstore.DB)
+	// 在用配置键以小写旧写法存着的行先归到规范键：加载配置时按规范键精确匹配。
+	if err := dbcleanup.NormalizeLegacyOptionKeys(); err != nil {
+		return err
+	}
+	if err := dbcleanup.CleanupRemovedOptions(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -280,65 +306,63 @@ func mainDBModels() []any {
 	}
 }
 
-// cleanupLegacyUniqueIndexes 清理所有从旧版 uniqueIndex tag 迁移到新版复合/部分索引后
-// 可能残留的 UNIQUE 约束和索引。仅影响 PostgreSQL。
+// cleanupLegacyUniqueIndexes 清理旧版 uniqueIndex 标签留下的 UNIQUE 约束与索引，清单与各方言的
+// 取舍见 legacyUniqueConstraint。主库启动迁移与数据库预迁移的目标库建图共用同一份清单，这里按
+// 主库的方言取舍。
 //
 // 根因：GORM AutoMigrate 的 MigrateColumnUnique 会查询 information_schema.table_constraints，
 // 如果检测到列有 UNIQUE 约束但模型定义中 field.Unique 为 false（因为用的是 uniqueIndex tag），
 // 就会调用 DropConstraint（不带 IF EXISTS），导致 SQLSTATE 42704。
 //
 // 此函数在 AutoMigrate 之前执行，动态查询并删除所有相关的旧 UNIQUE 约束和索引。
-func cleanupLegacyUniqueIndexes() {
-	if !infradb.UsingPostgreSQL {
-		return
-	}
-	// PrefillGroup: 旧版 gorm:"uniqueIndex" → 新版 gorm:"uniqueIndex:uk_prefill_name,where:deleted_at IS NULL"
-	dbstore.CleanupLegacyUniqueConstraints(dbstore.DB, "prefill_groups", "name", []string{"uni_prefill_groups_name", "idx_prefill_groups_name"})
-	// Model: 旧版 gorm:"uniqueIndex" → 新版 gorm:"uniqueIndex:uk_model_name_delete_at,priority:1"
-	dbstore.CleanupLegacyUniqueConstraints(dbstore.DB, "models", "model_name", []string{"uni_models_model_name", "idx_models_model_name"})
-	// Vendor: 旧版 gorm:"uniqueIndex" → 新版 gorm:"uniqueIndex:uk_vendor_name_delete_at,priority:1"
-	dbstore.CleanupLegacyUniqueConstraints(dbstore.DB, "vendors", "name", []string{"uni_vendors_name", "idx_vendors_name"})
+// 任何一张表清理出错都原样返回，由调用方终止迁移。
+func cleanupLegacyUniqueIndexes() error {
+	return dropLegacyUniqueConstraints(dbstore.DB, legacyUniqueConstraintsFor(dbstore.DB.Dialector.Name()))
 }
 
 // cleanupLegacyChannelJSONColumns 把 PostgreSQL 旧库中可能漂移成 json/jsonb 的渠道
 // JSON-like 列改回 TEXT。当前模型意图是把这些字段当作 JSON 文本存储（TEXT），
 // 这样写入空字符串或非 JSON 内容不会被 PostgreSQL 校验拒绝。
 //
-// 仅影响 PostgreSQL；对 MySQL/SQLite 无操作。必须在 AutoMigrate(&Channel{}) 之前执行，
-// 以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
+// 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须在
+// AutoMigrate(&Channel{}) 之前执行，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
 //
-// 幂等：只对实际类型为 json/jsonb 的列执行 ALTER，列已是 text 时跳过。
-func cleanupLegacyChannelJSONColumns() {
+// 幂等：只对实际类型为 json/jsonb 的列执行 ALTER，列已是 text 时跳过。查询列类型或 ALTER
+// 失败都返回错误，由调用方终止迁移。
+func cleanupLegacyChannelJSONColumns() error {
 	if !infradb.UsingPostgreSQL {
-		return
+		return nil
 	}
 	// 当前模型中这些字段都是 TEXT 存储意图（gorm:"type:text" 或无 JSON 类型）
-	columns := []string{"other", "setting", "param_override", "header_override", "settings"}
-	for _, col := range columns {
-		alterChannelColumnToTextIfJSON(dbstore.DB, "channels", col)
+	for _, column := range []string{"other", "setting", "param_override", "header_override", "settings"} {
+		if err := alterChannelColumnToTextIfJSON(dbstore.DB, "channels", column); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // alterChannelColumnToTextIfJSON 检查指定列的数据类型，若为 json/jsonb 则转为 text。
-// 仅 PostgreSQL 调用。使用 information_schema 探测类型，避免硬编码 schema。
-func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnName string) {
-	var dataType string
-	err := dbHandle.Raw(
-		`SELECT data_type FROM information_schema.columns WHERE table_name = ? AND column_name = ? LIMIT 1`,
-		tableName, columnName,
-	).Row().Scan(&dataType)
-	if err != nil {
-		// 表或列可能尚不存在（首次初始化），直接跳过，交给 AutoMigrate 创建。
-		return
+// 仅 PostgreSQL 系调用。使用 information_schema 探测类型，避免硬编码 schema。
+//
+// 表或列尚不存在（首次初始化）时没有可转换的列，由 AutoMigrate 建出；此外的查询失败与
+// ALTER 失败都返回带表名、列名的错误。
+func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnName string) error {
+	dataType, err := columnDataType(dbHandle, tableName, columnName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	// data_type 为 'json' 或 'USER-DEFINED'（jsonb 在 information_schema 中显示为 USER-DEFINED，
-	// 需进一步用 pg_attribute/format_type 精确判断）。这里同时处理两种情况。
+	if err != nil {
+		return fmt.Errorf("failed to query type of channel column %s.%s: %w", tableName, columnName, err)
+	}
+	// 类型名里带 json（json、jsonb）的列都要转换：PostgreSQL 系的 information_schema 对 jsonb
+	// 报出的 data_type 就是 jsonb，金仓把 json 也存成 jsonb。旧版 PostgreSQL 把 jsonb 报成
+	// USER-DEFINED，这时再用 pg_catalog.format_type 查出实际的类型名判断。
 	needsMigrate := false
-	switch strings.ToLower(dataType) {
-	case "json":
+	switch {
+	case strings.Contains(strings.ToLower(dataType), "json"):
 		needsMigrate = true
-	case "user-defined":
-		// 进一步用 pg_catalog.format_type 判断 jsonb
+	case strings.EqualFold(dataType, "user-defined"):
 		var udtName string
 		err = dbHandle.Raw(
 			`SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a
@@ -347,43 +371,45 @@ func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnN
 			 WHERE c.relname = ? AND a.attname = ? AND a.attnum > 0`,
 			tableName, columnName,
 		).Row().Scan(&udtName)
-		if err == nil && (strings.Contains(strings.ToLower(udtName), "json")) {
+		if err != nil {
+			return fmt.Errorf("failed to query type of channel column %s.%s: %w", tableName, columnName, err)
+		}
+		if strings.Contains(strings.ToLower(udtName), "json") {
 			needsMigrate = true
 		}
 	}
 	if !needsMigrate {
-		return
+		return nil
 	}
 	// USING 子句把现有 JSON 值转换为 text；NULL 保持 NULL。
 	// 表名/列名来自常量，不拼接外部输入，避免 SQL 注入。
 	stmt := fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN %s TYPE text USING %s::text`, tableName, columnName, columnName)
 	if err := dbHandle.Exec(stmt).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to migrate channel column %s.%s from JSON to TEXT: %v", tableName, columnName, err))
-	} else {
-		common.SysLog(fmt.Sprintf("migrated channel column %s.%s from JSON to TEXT", tableName, columnName))
+		return fmt.Errorf("failed to migrate channel column %s.%s from JSON to TEXT: %w", tableName, columnName, err)
 	}
+	common.SysLog(fmt.Sprintf("migrated channel column %s.%s from JSON to TEXT", tableName, columnName))
+	return nil
 }
 
 // migrateTokenModelLimitsToText 把 PostgreSQL 旧库中的 tokens.model_limits 列
 // 从 varchar(1024) 迁移为 text。旧版定义为 varchar(1024)，当模型限制字符串
 // 超过 1024 字符时 PostgreSQL 会写入失败。
 //
-// 仅影响 PostgreSQL；对 MySQL/SQLite 无操作。必须在 AutoMigrate(&Token{}) 之前
-// 执行，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
+// 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须在
+// AutoMigrate(&Token{}) 之前执行，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
 //
-// 幂等：列类型已经是 text 时跳过。
+// 幂等：列类型已经是 text 时跳过。表或列尚不存在（首次初始化）时由 AutoMigrate 建出；
+// 此外的查询失败与 ALTER 失败都返回错误，由调用方终止迁移。
 func migrateTokenModelLimitsToText() error {
 	if !infradb.UsingPostgreSQL {
 		return nil
 	}
-	var dataType string
-	err := dbstore.DB.Raw(
-		`SELECT data_type FROM information_schema.columns WHERE table_name = ? AND column_name = ? LIMIT 1`,
-		"tokens", "model_limits",
-	).Row().Scan(&dataType)
-	if err != nil {
-		// 表或列可能尚不存在（首次初始化），直接跳过，交给 AutoMigrate 创建。
+	dataType, err := columnDataType(dbstore.DB, "tokens", "model_limits")
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to query type of column tokens.model_limits: %w", err)
 	}
 	if strings.EqualFold(dataType, "text") {
 		return nil
@@ -395,4 +421,16 @@ func migrateTokenModelLimitsToText() error {
 	}
 	common.SysLog("migrated tokens.model_limits to text")
 	return nil
+}
+
+// columnDataType 查出 tableName.columnName 在库里的数据类型，供 PostgreSQL 系在 AutoMigrate
+// 之前判断列是否需要转换。表或列尚不存在（首次初始化）时返回 sql.ErrNoRows，此外的查询
+// 失败原样返回。
+func columnDataType(handle *gorm.DB, tableName, columnName string) (string, error) {
+	var dataType string
+	err := handle.Raw(
+		`SELECT data_type FROM information_schema.columns WHERE table_name = ? AND column_name = ? LIMIT 1`,
+		tableName, columnName,
+	).Row().Scan(&dataType)
+	return dataType, err
 }

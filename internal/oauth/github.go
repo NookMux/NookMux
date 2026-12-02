@@ -219,7 +219,7 @@ func LookupGitHubLogin(ctx context.Context, login string) (int64, error) {
 	return githubUser.Id, nil
 }
 
-func (p *GitHubProvider) IsUserIDTaken(providerUserID string) bool {
+func (p *GitHubProvider) IsUserIDTaken(providerUserID string) (bool, error) {
 	return userstore.IsGitHubIdAlreadyTaken(providerUserID)
 }
 

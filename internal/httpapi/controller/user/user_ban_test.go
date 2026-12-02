@@ -423,7 +423,9 @@ func TestGeneratePlaceholderUsernameCollisionRetry(t *testing.T) {
 	if !strings.HasPrefix(username, "gh_12345_") {
 		t.Fatalf("username = %q, want gh_12345_ + random suffix", username)
 	}
-	if userstore.IsUsernameTakenUnscoped(username) {
+	if taken, err := userstore.IsUsernameTakenUnscoped(username); err != nil {
+		t.Fatalf("check username %q: %v", username, err)
+	} else if taken {
 		t.Fatalf("username %q is still taken", username)
 	}
 }

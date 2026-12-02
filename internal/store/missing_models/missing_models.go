@@ -6,10 +6,13 @@ import (
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 )
 
-// GetMissingModels returns model names that are referenced in the system
+// GetMissingModels 返回启用能力引用、而模型元数据表里没有对应记录的模型名。
 func GetMissingModels() ([]string, error) {
-	// 1. 获取所有已启用模型（去重）
-	models := channelstore.GetEnabledModels()
+	// 1. 获取所有已启用模型（去重），读取失败按错误返回
+	models, err := channelstore.GetEnabledModels()
+	if err != nil {
+		return nil, err
+	}
 	if len(models) == 0 {
 		return []string{}, nil
 	}

@@ -68,7 +68,10 @@ func checkRedisLimit(userId int, notifyType string) (bool, error) {
 		return true, err
 	}
 
-	currentCount, _ := strconv.Atoi(count)
+	currentCount, err := strconv.Atoi(count)
+	if err != nil {
+		return false, fmt.Errorf("failed to parse notification count: %w", err)
+	}
 	limit := shared.NotifyLimitCount
 
 	// Check if limit is already reached

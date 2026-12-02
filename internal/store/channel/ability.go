@@ -14,6 +14,18 @@ import (
 	"sync"
 )
 
+// abilityModelColumn 是 abilities 表的 model 列。model 是达梦的保留字，写进条件字符串时
+// 经占位符交给方言引用，不直接拼列名。
+const abilityModelColumn = "model"
+
+// enabledAbilityCondition 返回「分组 group 下模型 model 处于启用状态的能力」的查询条件与参数。
+// group、model 都是保留字列：group 取 dbstore.CommonGroupCol 的引用形式，model 经占位符交给
+// 方言引用。
+func enabledAbilityCondition(group string, model string) (string, []any) {
+	return dbstore.CommonGroupCol + " = ? AND ? = ? AND enabled = ?",
+		[]any{group, clause.Column{Name: abilityModelColumn}, model, true}
+}
+
 type Ability struct {
 	Group     string  `json:"group" gorm:"type:varchar(64);primaryKey;autoIncrement:false"`
 	Model     string  `json:"model" gorm:"type:varchar(255);primaryKey;autoIncrement:false"`
@@ -39,32 +51,40 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	return abilities, err
 }
 
-func GetGroupEnabledModels(group string) []string {
+// GetGroupEnabledModels 返回分组 group 下处于启用状态的模型（去重），读取失败时返回错误。
+func GetGroupEnabledModels(group string) ([]string, error) {
 	var models []string
-	// Find distinct models
-	dbstore.DB.Table("abilities").Where(dbstore.CommonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
-	return models
+	err := dbstore.DB.Model(&Ability{}).
+		Where(dbstore.CommonGroupCol+" = ? AND enabled = ?", group, true).
+		Distinct().
+		Pluck(abilityModelColumn, &models).Error
+	return models, err
 }
 
-func GetEnabledModels() []string {
+// GetEnabledModels 返回全部处于启用状态的模型（去重），读取失败时返回错误。
+func GetEnabledModels() ([]string, error) {
 	var models []string
-	// Find distinct models
-	dbstore.DB.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models)
-	return models
+	err := dbstore.DB.Model(&Ability{}).
+		Where("enabled = ?", true).
+		Distinct().
+		Pluck(abilityModelColumn, &models).Error
+	return models, err
 }
 
-func GetAllEnableAbilities() []Ability {
+// GetAllEnableAbilities 返回全部处于启用状态的能力，读取失败时返回错误。
+func GetAllEnableAbilities() ([]Ability, error) {
 	var abilities []Ability
-	dbstore.DB.Find(&abilities, "enabled = ?", true)
-	return abilities
+	err := dbstore.DB.Find(&abilities, "enabled = ?", true).Error
+	return abilities, err
 }
 
 func getPriority(group string, model string, retry int) (int, error) {
 
+	condition, args := enabledAbilityCondition(group, model)
 	var priorities []int
 	err := dbstore.DB.Model(&Ability{}).
 		Select("DISTINCT(priority)").
-		Where(dbstore.CommonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
+		Where(condition, args...).
 		Order("priority DESC").              // 按优先级降序排序
 		Pluck("priority", &priorities).Error // Pluck用于将查询的结果直接扫描到一个切片中
 
@@ -89,25 +109,26 @@ func getPriority(group string, model string, retry int) (int, error) {
 	return priorityToUse, nil
 }
 
-// getPriorityCountDB returns the number of distinct priority levels for a group/model pair from DB.
-func getPriorityCountDB(group string, model string) int {
+// getPriorityCountDB 返回某分组/模型的启用能力在数据库里的优先级档数，统计失败时返回错误。
+func getPriorityCountDB(group string, model string) (int, error) {
+	condition, args := enabledAbilityCondition(group, model)
 	var count int64
-	dbstore.DB.Model(&Ability{}).
-		Where(dbstore.CommonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
-		Distinct("priority").
-		Count(&count)
-	return int(count)
+	if err := dbstore.DB.Model(&Ability{}).Where(condition, args...).Distinct("priority").Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return int(count), nil
 }
 
 func getChannelQuery(group string, model string, priorityIndex int, excludeChannelId int) (*gorm.DB, error) {
-	maxPrioritySubQuery := dbstore.DB.Model(&Ability{}).Select("MAX(priority)").Where(dbstore.CommonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
-	channelQuery := dbstore.DB.Where(dbstore.CommonGroupCol+" = ? and model = ? and enabled = ? and priority = (?)", group, model, true, maxPrioritySubQuery)
+	condition, args := enabledAbilityCondition(group, model)
+	maxPrioritySubQuery := dbstore.DB.Model(&Ability{}).Select("MAX(priority)").Where(condition, args...)
+	channelQuery := dbstore.DB.Where(condition+" AND priority = (?)", append(args, maxPrioritySubQuery)...)
 	if priorityIndex != 0 {
 		priority, err := getPriority(group, model, priorityIndex)
 		if err != nil {
 			return nil, err
 		}
-		channelQuery = dbstore.DB.Where(dbstore.CommonGroupCol+" = ? and model = ? and enabled = ? and priority = ?", group, model, true, priority)
+		channelQuery = dbstore.DB.Where(condition+" AND priority = ?", append(args, priority)...)
 	}
 	if excludeChannelId > 0 {
 		channelQuery = channelQuery.Where("channel_id != ?", excludeChannelId)
@@ -163,14 +184,17 @@ func getChannelWithRelayFormat(group string, model string, priorityIndex int, pr
 		// If exclusion left no candidates at current priority, fall through to next lower priority
 		// 如果排除后在当前优先级无候选渠道，降级到下一个优先级
 		if excludeChannelId > 0 {
-			numPriorities := getPriorityCountDB(group, model)
+			numPriorities, countErr := getPriorityCountDB(group, model)
+			if countErr != nil {
+				return nil, countErr
+			}
 			if priorityIndex+1 < numPriorities {
 				fallbackQuery, fallbackErr := getChannelQuery(group, model, priorityIndex+1, 0)
 				if fallbackErr != nil {
-					return nil, nil
+					return nil, fallbackErr
 				}
 				if fallbackErr = fallbackQuery.Order("weight DESC").Find(&abilities).Error; fallbackErr != nil {
-					return nil, nil
+					return nil, fallbackErr
 				}
 				channel.Id = chooseChannelIDFromAbilities(abilities, preferredAPIType, relayFormat)
 			}
@@ -196,7 +220,22 @@ func getChannelWithRelayFormat(group string, model string, priorityIndex int, pr
 	return &channel, err
 }
 
-func (channel *Channel) AddAbilities(tx *gorm.DB) error {
+// newAbility 返回渠道在分组 group 下提供模型 model 的能力行：启用状态、优先级、权重与标签取自渠道。
+func (channel *Channel) newAbility(group string, model string) Ability {
+	return Ability{
+		Group:     group,
+		Model:     model,
+		ChannelId: channel.Id,
+		Enabled:   channel.Status == common.ChannelStatusEnabled,
+		Priority:  channel.Priority,
+		Weight:    uint(channel.GetWeight()),
+		Tag:       channel.Tag,
+	}
+}
+
+// AddAbilities 按渠道的模型与分组在 handle 上写入渠道能力，每个（分组 × 模型）一行；已经存在的
+// 能力行保持不变。
+func (channel *Channel) AddAbilities(handle *gorm.DB) error {
 	models_ := strings.Split(channel.Models, ",")
 	groups_ := strings.Split(channel.Group, ",")
 	abilitySet := make(map[string]struct{})
@@ -208,129 +247,61 @@ func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 				continue
 			}
 			abilitySet[key] = struct{}{}
-			ability := Ability{
-				Group:     group,
-				Model:     model,
-				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
-				Priority:  channel.Priority,
-				Weight:    uint(channel.GetWeight()),
-				Tag:       channel.Tag,
-			}
-			abilities = append(abilities, ability)
+			abilities = append(abilities, channel.newAbility(group, model))
 		}
 	}
-	if len(abilities) == 0 {
-		return nil
-	}
-	// choose DB or provided tx
-	useDB := dbstore.DB
-	if tx != nil {
-		useDB = tx
-	}
 	for _, chunk := range lo.Chunk(abilities, 50) {
-		err := useDB.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunk).Error
-		if err != nil {
+		if err := handle.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunk).Error; err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (channel *Channel) DeleteAbilities() error {
-	return dbstore.DB.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
+// DeleteAbilities 在事务 tx 里删除渠道的全部能力行。
+func (channel *Channel) DeleteAbilities(tx *gorm.DB) error {
+	return tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
 }
 
-// UpdateAbilities updates abilities of this channel.
-// Make sure the channel is completed before calling this function.
+// UpdateAbilities 在事务 tx 里按渠道的模型、分组、状态、优先级、权重与标签重建渠道能力：先删除
+// 渠道现有的全部能力行，再写入新的能力行。调用方把渠道行的修改与这次重建放进同一个事务 tx，
+// 两边的改动一起提交或一起回滚；调用前 channel 需是数据库里的完整渠道。
 func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
-	isNewTx := false
-	// 如果没有传入事务，创建新的事务
-	if tx == nil {
-		tx = dbstore.DB.Begin()
-		if tx.Error != nil {
-			return tx.Error
-		}
-		isNewTx = true
-		defer func() {
-			if r := recover(); r != nil {
-				tx.Rollback()
-			}
-		}()
-	}
-
-	// First delete all abilities of this channel
-	err := tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
-	if err != nil {
-		if isNewTx {
-			tx.Rollback()
-		}
+	if err := channel.DeleteAbilities(tx); err != nil {
 		return err
 	}
-
-	// Then add new abilities
-	models_ := strings.Split(channel.Models, ",")
-	groups_ := strings.Split(channel.Group, ",")
-	abilitySet := make(map[string]struct{})
-	abilities := make([]Ability, 0, len(models_))
-	for _, model := range models_ {
-		for _, group := range groups_ {
-			key := group + "|" + model
-			if _, exists := abilitySet[key]; exists {
-				continue
-			}
-			abilitySet[key] = struct{}{}
-			ability := Ability{
-				Group:     group,
-				Model:     model,
-				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
-				Priority:  channel.Priority,
-				Weight:    uint(channel.GetWeight()),
-				Tag:       channel.Tag,
-			}
-			abilities = append(abilities, ability)
-		}
-	}
-
-	if len(abilities) > 0 {
-		for _, chunk := range lo.Chunk(abilities, 50) {
-			err = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunk).Error
-			if err != nil {
-				if isNewTx {
-					tx.Rollback()
-				}
-				return err
-			}
-		}
-	}
-
-	// 如果是新创建的事务，需要提交
-	if isNewTx {
-		return tx.Commit().Error
-	}
-
-	return nil
+	return channel.AddAbilities(tx)
 }
 
-func UpdateAbilityStatus(channelId int, status bool) error {
-	return dbstore.DB.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", status).Error
+// UpdateAbilityStatus 让渠道 channelId 的能力行启用（enabled 为 true）或停用，与渠道状态保持一致。
+func UpdateAbilityStatus(tx *gorm.DB, channelId int, enabled bool) error {
+	return tx.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", enabled).Error
 }
 
-func UpdateAbilityStatusByTag(tag string, status bool) error {
-	return dbstore.DB.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", status).Error
+// UpdateAbilityStatusByTag 让标签 tag 下全部渠道的能力行启用或停用，与渠道状态保持一致。
+func UpdateAbilityStatusByTag(tx *gorm.DB, tag string, enabled bool) error {
+	return tx.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", enabled).Error
 }
 
-func UpdateAbilityByTag(tag string, newTag *string) error {
+// UpdateAbilityByTag 让标签 tag 下的能力行改挂到 newTag，与渠道的标签保持一致。
+func UpdateAbilityByTag(tx *gorm.DB, tag string, newTag *string) error {
 	ability := Ability{}
 	if newTag != nil {
 		ability.Tag = newTag
 	}
-	return dbstore.DB.Model(&Ability{}).Where("tag = ?", tag).Updates(ability).Error
+	return tx.Model(&Ability{}).Where("tag = ?", tag).Updates(ability).Error
 }
 
 var fixLock = sync.Mutex{}
 
+// ErrAbilitiesNotRebuilt 表示 FixAbility 重建渠道能力时有渠道的能力没有写入成功：能力表与渠道
+// 不一致，内存渠道缓存保持上一次构建的内容。
+var ErrAbilitiesNotRebuilt = errors.New("channel abilities were not rebuilt for some channels")
+
+// FixAbility 清空渠道能力表，按渠道表重建全部渠道能力，重建完成后刷新内存渠道缓存。
+// 清空能力表或读取渠道失败时按错误返回。有渠道的能力没有重建成功时，能力表与渠道不一致：
+// 按 ErrAbilitiesNotRebuilt 返回成功与失败的渠道数，不刷新内存渠道缓存；这些失败连同涉及的
+// 渠道主键与原因记入系统错误日志。
 func FixAbility() (int, int, error) {
 	lock := fixLock.TryLock()
 	if !lock {
@@ -342,13 +313,13 @@ func FixAbility() (int, int, error) {
 	if infradb.UsingSQLite {
 		err := dbstore.DB.Exec("DELETE FROM abilities").Error
 		if err != nil {
-			common.SysLog(fmt.Sprintf("Delete abilities failed: %s", err.Error()))
+			common.SysError(fmt.Sprintf("Delete abilities failed: %s", err.Error()))
 			return 0, 0, err
 		}
 	} else {
 		err := dbstore.DB.Exec("TRUNCATE TABLE abilities").Error
 		if err != nil {
-			common.SysLog(fmt.Sprintf("Truncate abilities failed: %s", err.Error()))
+			common.SysError(fmt.Sprintf("Truncate abilities failed: %s", err.Error()))
 			return 0, 0, err
 		}
 	}
@@ -356,10 +327,10 @@ func FixAbility() (int, int, error) {
 	// Find all channels
 	err := dbstore.DB.Model(&Channel{}).Find(&channels).Error
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("failed to query channels: %w", err)
 	}
 	if len(channels) == 0 {
-		return 0, 0, nil
+		return 0, 0, InitChannelCache()
 	}
 	successCount := 0
 	failCount := 0
@@ -368,21 +339,23 @@ func FixAbility() (int, int, error) {
 		// Delete all abilities of this channel
 		err = dbstore.DB.Where("channel_id IN ?", ids).Delete(&Ability{}).Error
 		if err != nil {
-			common.SysLog(fmt.Sprintf("Delete abilities failed: %s", err.Error()))
+			common.SysError(fmt.Sprintf("Delete abilities of channels %v failed: %v", ids, err))
 			failCount += len(chunk)
 			continue
 		}
 		// Then add new abilities
 		for _, channel := range chunk {
-			err = channel.AddAbilities(nil)
+			err = channel.AddAbilities(dbstore.DB)
 			if err != nil {
-				common.SysLog(fmt.Sprintf("Add abilities for channel %d failed: %s", channel.Id, err.Error()))
+				common.SysError(fmt.Sprintf("Add abilities for channel %d failed: %v", channel.Id, err))
 				failCount++
 			} else {
 				successCount++
 			}
 		}
 	}
-	InitChannelCache()
-	return successCount, failCount, nil
+	if failCount > 0 {
+		return successCount, failCount, fmt.Errorf("%w: %d of %d channels", ErrAbilitiesNotRebuilt, failCount, successCount+failCount)
+	}
+	return successCount, failCount, InitChannelCache()
 }

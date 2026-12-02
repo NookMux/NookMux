@@ -6,6 +6,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strconv"
 	"strings"
 )
@@ -176,9 +177,13 @@ func GetTicketByID(id int) (*Ticket, error) {
 	return &ticket, nil
 }
 
+// GetTicketByIDForUpdate 在事务 tx 里读取工单，并持有该行的行锁直到 tx 提交或回滚：
+// 其它事务对同一工单的加锁读取会等到那时才返回，读到的已是本事务提交后的状态。
+// 必须传入事务句柄，否则行锁随语句结束立即释放。SQLite 不支持行锁，加锁子句被忽略，
+// 那里由写事务的串行化保证先后顺序。
 func GetTicketByIDForUpdate(tx *gorm.DB, id int) (*Ticket, error) {
 	var ticket Ticket
-	if err := tx.First(&ticket, id).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&ticket, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrTicketNotFound
 		}

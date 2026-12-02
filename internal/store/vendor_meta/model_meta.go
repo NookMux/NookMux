@@ -4,6 +4,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strconv"
 	"strings"
 )
@@ -55,21 +56,7 @@ func (mi *Model) Insert() error {
 	now := common.GetTimestamp()
 	mi.CreatedTime = now
 	mi.UpdatedTime = now
-
-	// 保存原始值（因为 Create 后可能被 GORM 的 default 标签覆盖为 1）
-	originalStatus := mi.Status
-	originalSyncOfficial := mi.SyncOfficial
-
-	// 先创建记录（GORM 会对零值字段应用默认值）
-	if err := dbstore.DB.Create(mi).Error; err != nil {
-		return err
-	}
-
-	// 使用保存的原始值进行更新，确保零值能正确保存
-	return dbstore.DB.Model(&Model{}).Where("id = ?", mi.Id).Updates(map[string]interface{}{
-		"status":        originalStatus,
-		"sync_official": originalSyncOfficial,
-	}).Error
+	return dbstore.CreateExact(dbstore.DB, mi)
 }
 
 func IsModelNameDuplicated(id int, name string) (bool, error) {
@@ -152,11 +139,15 @@ func GetBoundChannelsByModelsMap(modelNames []string) (map[string][]BoundChannel
 		Type  int
 	}
 	var rows []row
+	// model 是达梦的保留字：列 abilities.model 与它的别名都经 clause.Column 交给方言
+	// 引用，不直接拼进语句。
+	abilityModel := clause.Column{Table: "abilities", Name: "model"}
 	err := dbstore.DB.Table("channels").
-		Select("abilities.model as model, channels.name as name, channels.type as type").
-		Joins("JOIN abilities ON abilities.channel_id = channels.id").
-		Where("abilities.model IN ? AND abilities.enabled = ?", modelNames, true).
+		// 去重标记在 Select 时写入子句，所以 Distinct 先于 Select。
 		Distinct().
+		Select("? as ?, channels.name as name, channels.type as type", abilityModel, clause.Column{Name: "model"}).
+		Joins("JOIN abilities ON abilities.channel_id = channels.id").
+		Where("? IN ? AND abilities.enabled = ?", abilityModel, modelNames, true).
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err

@@ -21,10 +21,13 @@ type Provider interface {
 	// GetUserInfo retrieves user information using the access token
 	GetUserInfo(ctx context.Context, token *OAuthToken) (*OAuthUser, error)
 
-	// IsUserIDTaken checks if the provider user ID is already associated with an account
-	IsUserIDTaken(providerUserID string) bool
+	// IsUserIDTaken reports whether the provider user ID is already associated with an
+	// account (soft-deleted accounts included). A failed lookup returns the error.
+	IsUserIDTaken(providerUserID string) (bool, error)
 
-	// FillUserByProviderID fills the user model by provider user ID
+	// FillUserByProviderID loads the user bound to the provider user ID into user. It
+	// returns a not-found error when no active user is bound, and any other database
+	// error as is.
 	FillUserByProviderID(user *userstore.User, providerUserID string) error
 
 	// SetProviderUserID sets the provider user ID on the user model

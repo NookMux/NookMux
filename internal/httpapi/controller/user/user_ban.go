@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/oauth"
 	"github.com/NookMux/NookMux/internal/store/audit"
+	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
@@ -281,16 +282,14 @@ func banResolvedUser(c *gin.Context, target *userstore.User, remark string) bool
 	if remark != "" {
 		target.Remark = remark
 	}
-	if err := target.Update(false); err != nil {
-		common.SysError("failed to update user during ban: " + err.Error())
-		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+	if err := target.UpdateTx(dbstore.DB, false); err != nil {
+		respondUserMissingOrDatabaseError(c, "failed to update user during ban", err)
 		return false
 	}
-	invalidateSecuritySensitiveUserCaches(target.Id)
 	audit.RecordAudit(c, auditstore.AuditModuleUser, auditstore.AuditActionUpdate,
 		"拉黑用户: "+target.Username, before,
 		map[string]any{"id": target.Id, "username": target.Username, "status": target.Status, "remark": target.Remark})
-	return true
+	return invalidateSecuritySensitiveUserCaches(c, target.Id, "failed to invalidate user caches after banning user")
 }
 
 // createBannedPlaceholder inserts a pre-created banned placeholder user bound to
@@ -364,7 +363,11 @@ func generatePlaceholderUsername(req *BanIdentifierRequest, resolved *ResolvedGi
 			suffix := "_" + common.GetRandomString(2)
 			candidate = truncateASCII(base, placeholderUsernameMaxLen-len(suffix)) + suffix
 		}
-		if !userstore.IsUsernameTakenUnscoped(candidate) {
+		taken, err := userstore.IsUsernameTakenUnscoped(candidate)
+		if err != nil {
+			return "", err
+		}
+		if !taken {
 			return candidate, nil
 		}
 	}

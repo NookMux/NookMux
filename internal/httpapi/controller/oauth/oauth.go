@@ -1,6 +1,7 @@
 package oauthcontroller
 
 import (
+	"errors"
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/httpapi"
@@ -116,14 +117,24 @@ func HandleOAuth(c *gin.Context) {
 	// 7. Find or create user
 	user, err := findOrCreateOAuthUser(c, provider, oauthUser, session)
 	if err != nil {
-		switch err.(type) {
-		case *OAuthUserDeletedError:
+		var loginErr *OAuthLoginError
+		var accountErr *OAuthAccountError
+		var deletedErr *OAuthUserDeletedError
+		var disabledErr *OAuthRegistrationDisabledError
+		switch {
+		case errors.As(err, &loginErr):
+			common.SysError("failed to load bound oauth user: " + err.Error())
+			httpapi.ApiErrorI18n(c, i18n.MsgUserLoginUnavailable)
+		case errors.As(err, &accountErr):
+			common.SysError("failed to create or merge oauth user: " + err.Error())
+			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		case errors.As(err, &deletedErr):
 			httpapi.ApiErrorI18n(c, i18n.MsgOAuthUserDeleted)
-		case *OAuthRegistrationDisabledError:
+		case errors.As(err, &disabledErr):
 			httpapi.ApiErrorI18n(c, i18n.MsgUserRegisterDisabled)
 		default:
 			common.SysError("failed to find or create oauth user: " + err.Error())
-			httpapi.ApiErrorI18n(c, i18n.MsgUserRegisterFailed)
+			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		}
 		return
 	}
@@ -139,7 +150,7 @@ func HandleOAuth(c *gin.Context) {
 	// 登录路径保持一致，由既有 POST /api/user/login/2fa 完成验证。
 	twoFAEnabled, err := twofastore.IsTwoFAEnabled(user.Id)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("OAuth login 2FA status error for user %d: %v", user.Id, err))
+		common.SysError(fmt.Sprintf("OAuth login 2FA status error for user %d: %v", user.Id, err))
 		httpapi.ApiErrorI18n(c, i18n.MsgUserLoginUnavailable)
 		return
 	}
@@ -149,6 +160,7 @@ func HandleOAuth(c *gin.Context) {
 		session.Set("pending_user_id", user.Id)
 		session.Set("pending_2fa_set_at", time.Now().Unix())
 		if err := session.Save(); err != nil {
+			common.SysError("failed to save pending 2fa session: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
 			return
 		}
@@ -196,7 +208,13 @@ func handleOAuthBind(c *gin.Context, provider oauth.Provider) {
 	}
 
 	// Check if this OAuth account is already bound
-	if provider.IsUserIDTaken(oauthUser.ProviderUserID) {
+	taken, err := provider.IsUserIDTaken(oauthUser.ProviderUserID)
+	if err != nil {
+		common.SysError("failed to check oauth binding: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	if taken {
 		httpapi.ApiErrorI18n(c, i18n.MsgOAuthAlreadyBound, providerParams(provider.GetName()))
 		return
 	}
@@ -222,7 +240,9 @@ func handleOAuthBind(c *gin.Context, provider oauth.Provider) {
 	// stale if an admin disabled this user after login.
 	if statusCheck.Status != common.UserStatusEnabled {
 		session.Clear()
-		_ = session.Save()
+		if err := session.Save(); err != nil {
+			common.SysError("clear session of disabled user during oauth bind failed: " + err.Error())
+		}
 		httpapi.ApiErrorI18n(c, i18n.MsgOAuthUserBanned)
 		return
 	}
@@ -239,24 +259,29 @@ func handleOAuthBind(c *gin.Context, provider oauth.Provider) {
 	})
 }
 
-// findOrCreateOAuthUser finds existing user or creates new user
+// findOrCreateOAuthUser 查找第三方账号已绑定的用户并加载；尚未绑定时按邮箱合并到既有账号或
+// 建新账号。登录阶段的数据库错误以 OAuthLoginError 返回，建号与合并阶段的以 OAuthAccountError 返回。
 func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser, session sessions.Session) (*userstore.User, error) {
 	user := &userstore.User{}
 
-	// Check if user already exists with new ID
-	if provider.IsUserIDTaken(oauthUser.ProviderUserID) {
-		err := provider.FillUserByProviderID(user, oauthUser.ProviderUserID)
-		if err != nil {
-			return nil, err
-		}
-		// Check if user has been deleted
-		if user.Id == 0 {
-			return nil, &OAuthUserDeletedError{}
+	// 登录阶段：按第三方账号查找绑定，已绑定则加载用户。
+	taken, err := provider.IsUserIDTaken(oauthUser.ProviderUserID)
+	if err != nil {
+		return nil, &OAuthLoginError{Err: err}
+	}
+	if taken {
+		if err := provider.FillUserByProviderID(user, oauthUser.ProviderUserID); err != nil {
+			// 占用检查含软删除用户、加载不含：占用却加载不到，说明账号已被注销。
+			if errors.Is(err, dbstore.ErrNotFound) {
+				return nil, &OAuthUserDeletedError{}
+			}
+			return nil, &OAuthLoginError{Err: err}
 		}
 		return user, nil
 	}
 
-	// User doesn't exist, create new user if registration is enabled
+	// 建号与合并阶段：第三方账号尚未绑定。注册开关关闭时不建号；打开时先按邮箱合并到
+	// 既有账号，合并不了再建新账号。
 	if !common.RegisterEnabled {
 		return nil, &OAuthRegistrationDisabledError{}
 	}
@@ -264,16 +289,27 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 	// If provider returned an email, try to find exactly one existing user with that email
 	// and merge by binding the OAuth provider ID to the existing account.
 	// We only merge when the email is unique in the system to avoid binding to the wrong account.
+	var emailTaken bool
 	if oauthUser.Email != "" {
 		oauthUser.Email = userstore.NormalizeEmail(oauthUser.Email)
 	}
-	if oauthUser.Email != "" && userstore.IsEmailAlreadyTaken(oauthUser.Email) {
+	if oauthUser.Email != "" {
+		if emailTaken, err = userstore.IsEmailAlreadyTaken(oauthUser.Email); err != nil {
+			return nil, &OAuthAccountError{Err: err}
+		}
+	}
+	if emailTaken {
 		existingUser := &userstore.User{}
 		existingUser.Email = oauthUser.Email
-		if err := existingUser.FillUserByEmail(); err == nil && existingUser.Id != 0 {
+		if err := existingUser.FillUserByEmail(); err != nil && !errors.Is(err, dbstore.ErrNotFound) {
+			return nil, &OAuthAccountError{Err: err}
+		}
+		if existingUser.Id != 0 {
 			// Verify this email belongs to exactly one active user
 			var count int64
-			dbstore.DB.Unscoped().Model(&userstore.User{}).Where("email = ?", oauthUser.Email).Count(&count)
+			if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where("email = ?", oauthUser.Email).Count(&count).Error; err != nil {
+				return nil, &OAuthAccountError{Err: err}
+			}
 			if count != 1 {
 				// Multiple users share this email — skip merge, create new user instead
 				common.SysLog(fmt.Sprintf("[OAuth] Skipping email merge for %s: %d users share this email",
@@ -283,7 +319,11 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 					return nil, &OAuthUserDeletedError{}
 				}
 				// Check if this provider is already bound to a different user
-				if provider.IsUserIDTaken(oauthUser.ProviderUserID) {
+				bound, err := provider.IsUserIDTaken(oauthUser.ProviderUserID)
+				if err != nil {
+					return nil, &OAuthAccountError{Err: err}
+				}
+				if bound {
 					common.SysLog(fmt.Sprintf("[OAuth] Skipping email merge: provider ID %s already bound to another user",
 						oauthUser.ProviderUserID))
 				} else {
@@ -293,7 +333,7 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 						"github_id":   existingUser.GitHubId,
 						"linux_do_id": existingUser.LinuxDOId,
 					}).Error; err != nil {
-						return nil, err
+						return nil, &OAuthAccountError{Err: err}
 					}
 					common.SysLog(fmt.Sprintf("[OAuth] Merged OAuth account (provider=%s, provider_uid=%s) into existing user %d by email match",
 						provider.GetName(), oauthUser.ProviderUserID, existingUser.Id))
@@ -318,14 +358,20 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 	user.Role = common.RoleCommonUser
 	user.Status = common.UserStatusEnabled
 
-	// Handle affiliate code
-	affCode := session.Get("aff")
+	// 邀请码来自会话：为空或未匹配到用户时按无邀请人建号，归属查询失败时中止登录，
+	// 不留下缺少邀请人的账号。
 	inviterId := 0
-	if affCode != nil {
-		inviterId, _ = userstore.GetUserIdByAffCode(affCode.(string))
+	if affCode, _ := session.Get("aff").(string); affCode != "" {
+		id, err := userstore.GetUserIdByAffCode(affCode)
+		if err != nil && !errors.Is(err, dbstore.ErrNotFound) {
+			return nil, &OAuthAccountError{Err: err}
+		}
+		inviterId = id
 	}
 
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	// 用户行、第三方绑定、邀请码赠送与邀请奖励在同一个事务里写入，任一步失败整体回滚。
+	var rewards userstore.RegistrationRewards
+	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
 		if err := user.InsertWithTx(tx, inviterId); err != nil {
 			return err
 		}
@@ -338,13 +384,18 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 			return err
 		}
 
+		granted, err := user.GrantRegistrationRewardsTx(tx, inviterId)
+		if err != nil {
+			return err
+		}
+		rewards = granted
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, &OAuthAccountError{Err: err}
 	}
-
-	user.FinalizeOAuthUserCreation(inviterId)
+	// 赠送已随建号事务提交，写下赠送日志。
+	rewards.RecordLogs(user.Id, inviterId)
 
 	return user, nil
 }
@@ -361,6 +412,25 @@ type OAuthRegistrationDisabledError struct{}
 func (e *OAuthRegistrationDisabledError) Error() string {
 	return "registration is disabled"
 }
+
+// OAuthLoginError 是登录阶段的数据库错误：按第三方账号查找绑定、加载已绑定的用户时出错。
+// 此时用户只是在登录，回应与密码登录遇到数据库错误时一致。
+type OAuthLoginError struct {
+	Err error
+}
+
+func (e *OAuthLoginError) Error() string { return e.Err.Error() }
+
+func (e *OAuthLoginError) Unwrap() error { return e.Err }
+
+// OAuthAccountError 是建号与合并阶段的数据库错误。
+type OAuthAccountError struct {
+	Err error
+}
+
+func (e *OAuthAccountError) Error() string { return e.Err.Error() }
+
+func (e *OAuthAccountError) Unwrap() error { return e.Err }
 
 // handleOAuthError handles OAuth errors and returns translated message
 func handleOAuthError(c *gin.Context, err error) {

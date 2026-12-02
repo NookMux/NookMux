@@ -1,6 +1,8 @@
 package voicestore
 
 import (
+	"errors"
+
 	channelconstant "github.com/NookMux/NookMux/internal/domain/channel/constant"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	"github.com/NookMux/NookMux/internal/store/db"
@@ -127,23 +129,22 @@ func DeleteVoiceById(id int64) error {
 	return dbstore.DB.Delete(&Voice{}, "id = ?", id).Error
 }
 
-// DeleteExpiredVoicePreviews 删除“试听中”且创建时间早于 cutoff 的记录。
+// DeleteExpiredVoicePreviews 删除“试听中”且创建时间早于 cutoff 的记录，返回删除的行数。
 //
 // 用途：定制音色流程中清理长期未确认的试听记录（默认 7 天）。
 // 该删除属于系统自动清理，不经过 controller 的删除路径，因此不写审计日志。
-// 返回受影响的行数。
 //
-// 使用 GORM 条件删除以保持 SQLite/MySQL/PostgreSQL 兼容；DB 未初始化时安全跳过。
+// 按主键分批（每批 dbstore.DefaultDeleteBatchSize 行）循环到过期试听记录清空为止，各批
+// 自行提交；中途出错时返回已删除的行数与错误。主库连接尚未建立时不执行清理，返回错误。
 func DeleteExpiredVoicePreviews(cutoff int64) (int64, error) {
 	if dbstore.DB == nil {
-		return 0, nil
+		return 0, errors.New("expired voice previews cleanup: main database is not connected")
 	}
 	if cutoff <= 0 {
 		return 0, nil
 	}
-	res := dbstore.DB.Where("type = ? AND created_at < ?", VoiceTypePreview, cutoff).
-		Delete(&Voice{})
-	return res.RowsAffected, res.Error
+	expired := dbstore.DB.Model(&Voice{}).Where("type = ? AND created_at < ?", VoiceTypePreview, cutoff)
+	return dbstore.DeleteInBatches(expired, dbstore.DefaultDeleteBatchSize)
 }
 
 // VoiceListParams 音色管理列表查询参数。

@@ -57,68 +57,110 @@ type PricingVendor struct {
 }
 
 var (
-	pricingMap           []Pricing
-	vendorsList          []PricingVendor
-	supportedEndpointMap map[string]common.EndpointInfo
-	lastGetPricingTime   time.Time
-	updatePricingLock    sync.Mutex
-
+	// pricingCacheLock 保护下面几项定价缓存。重新加载在锁外按数据库算好全部结果，持写锁期间
+	// 只做整体替换；读取方持读锁取走切片或映射，随后在锁外使用，不被重新加载拖住。取走的切片
+	// 与映射归缓存所有，重新加载只会整体换成新的，读取方不得改写。
+	pricingCacheLock          sync.RWMutex
+	pricingMap                []Pricing
+	vendorsList               []PricingVendor
+	supportedEndpointMap      map[string]common.EndpointInfo
+	modelSupportEndpointTypes map[string][]constant.EndpointType
 	// 缓存映射：模型名 -> 启用分组 / 计费类型
-	modelEnableGroups     = make(map[string][]string)
-	modelQuotaTypeMap     = make(map[string]int)
-	modelEnableGroupsLock = sync.RWMutex{}
+	modelEnableGroups  map[string][]string
+	modelQuotaTypeMap  map[string]int
+	lastGetPricingTime time.Time
+	// lastPricingReloadFailureTime 是最近一次重新加载失败的时刻，到期重试按它计算间隔。
+	lastPricingReloadFailureTime time.Time
+
+	// updatePricingLock 串行化重新加载：同一时刻只有一次重新加载在读库。
+	updatePricingLock sync.Mutex
 )
 
-var (
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
-	modelSupportEndpointsLock = sync.RWMutex{}
-)
+// pricingCacheTTL 是定价缓存距上次成功加载之后，再次按数据库重新加载的间隔。
+const pricingCacheTTL = time.Minute
 
+// pricingReloadRetryInterval 是一次重新加载失败之后，再次按数据库重新加载至少要间隔的时间。
+const pricingReloadRetryInterval = 5 * time.Second
+
+// GetPricing 返回当前的定价缓存。缓存需要重新加载时（见 pricingNeedsReload），先按数据库重新加载：
+// 加载失败时保留现有缓存，错误记入系统日志，此后 pricingReloadRetryInterval 之内读到过期缓存的请求
+// 不再重新加载。返回的切片归缓存所有，调用方只读、不得改写。
 func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
+	if pricingNeedsReload() {
 		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
+		// 拿到锁之后再判断一次：等锁期间缓存可能已经被别的请求重新加载过。
+		if pricingNeedsReload() {
+			if err := updatePricing(); err != nil {
+				common.SysError("failed to reload pricing cache: " + err.Error())
+			}
 		}
+		updatePricingLock.Unlock()
 	}
+	pricingCacheLock.RLock()
+	defer pricingCacheLock.RUnlock()
 	return pricingMap
 }
 
-// GetVendors 返回当前定价接口使用到的供应商信息
+// pricingNeedsReload 报告定价缓存是否需要按数据库重新加载：距上次成功加载已超过 pricingCacheTTL，
+// 且距最近一次重新加载失败已超过 pricingReloadRetryInterval。重新加载失败后的重试间隔之内，读到
+// 过期缓存的请求沿用保留的缓存，不读库、不记日志，数据库故障期间不会每个请求都重试一次；间隔
+// 过后恢复到期重试。
+func pricingNeedsReload() bool {
+	pricingCacheLock.RLock()
+	defer pricingCacheLock.RUnlock()
+	if time.Since(lastGetPricingTime) <= pricingCacheTTL {
+		return false
+	}
+	return time.Since(lastPricingReloadFailureTime) > pricingReloadRetryInterval
+}
+
+// GetVendors 返回当前定价接口使用到的供应商信息。定价缓存需要重新加载时先按 GetPricing 的
+// 方式重新加载，加载失败时保留现有的供应商列表。返回的切片归缓存所有，调用方只读、不得改写。
 func GetVendors() []PricingVendor {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
+	if pricingNeedsReload() {
 		// 保证先刷新一次
 		GetPricing()
 	}
+	pricingCacheLock.RLock()
+	defer pricingCacheLock.RUnlock()
 	return vendorsList
 }
 
+// GetModelSupportEndpointTypes 返回模型支持的端点类型，第一个端点是优先使用的端点；缓存里
+// 没有这个模型时返回空切片。返回的切片归缓存所有，调用方只读、不得改写。
 func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
 	if model == "" {
 		return make([]constant.EndpointType, 0)
 	}
-	modelSupportEndpointsLock.RLock()
-	defer modelSupportEndpointsLock.RUnlock()
+	pricingCacheLock.RLock()
+	defer pricingCacheLock.RUnlock()
 	if endpoints, ok := modelSupportEndpointTypes[model]; ok {
 		return endpoints
 	}
 	return make([]constant.EndpointType, 0)
 }
 
-func updatePricing() {
-	//modelRatios := common.GetModelRatios()
+// updatePricing 按数据库重新计算定价相关的全部缓存：渠道能力、模型元数据、供应商三项读取都
+// 成功、默认供应商也都建立之后，才把各项缓存整体换成这一次的结果。任何一步出错都返回带着
+// 上下文的错误，现有缓存保持不变，并把出错的时刻记为最近一次重新加载失败的时刻。
+func updatePricing() (err error) {
+	defer func() {
+		if err != nil {
+			pricingCacheLock.Lock()
+			lastPricingReloadFailureTime = time.Now()
+			pricingCacheLock.Unlock()
+		}
+	}()
+
 	enableAbilities, err := channelstore.GetAllEnableAbilityWithChannels()
 	if err != nil {
-		common.SysLog(fmt.Sprintf("GetAllEnableAbilityWithChannels error: %v", err))
-		return
+		return fmt.Errorf("failed to query enabled abilities with channels: %w", err)
 	}
 	// 预加载模型元数据与供应商一次，避免循环查询
 	var allMeta []vendormetastore.Model
-	_ = dbstore.DB.Find(&allMeta).Error
+	if err := dbstore.DB.Find(&allMeta).Error; err != nil {
+		return fmt.Errorf("failed to query model metadata: %w", err)
+	}
 	metaMap := make(map[string]*vendormetastore.Model)
 	prefixList := make([]*vendormetastore.Model, 0)
 	suffixList := make([]*vendormetastore.Model, 0)
@@ -170,19 +212,23 @@ func updatePricing() {
 
 	// 预加载供应商
 	var vendors []vendormetastore.Vendor
-	_ = dbstore.DB.Find(&vendors).Error
+	if err := dbstore.DB.Find(&vendors).Error; err != nil {
+		return fmt.Errorf("failed to query vendors: %w", err)
+	}
 	vendorMap := make(map[int]*vendormetastore.Vendor)
 	for i := range vendors {
 		vendorMap[vendors[i].Id] = &vendors[i]
 	}
 
 	// 初始化默认供应商映射
-	initDefaultVendorMapping(metaMap, vendorMap, enableAbilities)
+	if err := initDefaultVendorMapping(metaMap, vendorMap, enableAbilities); err != nil {
+		return err
+	}
 
 	// 构建对前端友好的供应商列表
-	vendorsList = make([]PricingVendor, 0, len(vendorMap))
+	newVendors := make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
-		vendorsList = append(vendorsList, PricingVendor{
+		newVendors = append(newVendors, PricingVendor{
 			ID:                v.Id,
 			Name:              v.Name,
 			Description:       v.Description,
@@ -240,24 +286,24 @@ func updatePricing() {
 		}
 	}
 
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
+	newModelSupportEndpointTypes := make(map[string][]constant.EndpointType)
 	for model, endpoints := range modelSupportEndpointsStr {
 		supportedEndpoints := make([]constant.EndpointType, 0)
 		for _, endpointStr := range endpoints {
 			endpointType := constant.EndpointType(endpointStr)
 			supportedEndpoints = append(supportedEndpoints, endpointType)
 		}
-		modelSupportEndpointTypes[model] = supportedEndpoints
+		newModelSupportEndpointTypes[model] = supportedEndpoints
 	}
 
-	// 构建全局 supportedEndpointMap（默认 + 自定义覆盖）
-	supportedEndpointMap = make(map[string]common.EndpointInfo)
+	// 构建 supportedEndpointMap（默认 + 自定义覆盖）
+	newSupportedEndpointMap := make(map[string]common.EndpointInfo)
 	// 1. 默认端点
-	for _, endpoints := range modelSupportEndpointTypes {
+	for _, endpoints := range newModelSupportEndpointTypes {
 		for _, et := range endpoints {
 			if info, ok := common.GetDefaultEndpointInfo(et); ok {
-				if _, exists := supportedEndpointMap[string(et)]; !exists {
-					supportedEndpointMap[string(et)] = info
+				if _, exists := newSupportedEndpointMap[string(et)]; !exists {
+					newSupportedEndpointMap[string(et)] = info
 				}
 			}
 		}
@@ -272,7 +318,7 @@ func updatePricing() {
 			for k, v := range raw {
 				switch val := v.(type) {
 				case string:
-					supportedEndpointMap[k] = common.EndpointInfo{Path: val, Method: "POST"}
+					newSupportedEndpointMap[k] = common.EndpointInfo{Path: val, Method: "POST"}
 				case map[string]interface{}:
 					ep := common.EndpointInfo{Method: "POST"}
 					if p, ok := val["path"].(string); ok {
@@ -281,7 +327,7 @@ func updatePricing() {
 					if m, ok := val["method"].(string); ok {
 						ep.Method = strings.ToUpper(m)
 					}
-					supportedEndpointMap[k] = ep
+					newSupportedEndpointMap[k] = ep
 				default:
 					// ignore unsupported types
 				}
@@ -289,12 +335,12 @@ func updatePricing() {
 		}
 	}
 
-	pricingMap = make([]Pricing, 0)
+	newPricing := make([]Pricing, 0, len(modelGroupsMap))
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
 			EnableGroup:            groups.Items(),
-			SupportedEndpointTypes: modelSupportEndpointTypes[model],
+			SupportedEndpointTypes: newModelSupportEndpointTypes[model],
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）
@@ -361,23 +407,33 @@ func updatePricing() {
 				pricing.AudioCompletionRatio = &audioCompletionRatio
 			}
 		}
-		pricingMap = append(pricingMap, pricing)
+		newPricing = append(newPricing, pricing)
 	}
 
-	// 刷新缓存映射，供高并发快速查询
-	modelEnableGroupsLock.Lock()
-	modelEnableGroups = make(map[string][]string)
-	modelQuotaTypeMap = make(map[string]int)
-	for _, p := range pricingMap {
-		modelEnableGroups[p.ModelName] = p.EnableGroup
-		modelQuotaTypeMap[p.ModelName] = p.QuotaType
+	// 供快速查询的缓存映射：模型名 -> 启用分组 / 计费类型。
+	newModelEnableGroups := make(map[string][]string, len(newPricing))
+	newModelQuotaTypeMap := make(map[string]int, len(newPricing))
+	for _, p := range newPricing {
+		newModelEnableGroups[p.ModelName] = p.EnableGroup
+		newModelQuotaTypeMap[p.ModelName] = p.QuotaType
 	}
-	modelEnableGroupsLock.Unlock()
 
+	// 各项缓存同时换成这一次的结果。
+	pricingCacheLock.Lock()
+	pricingMap = newPricing
+	vendorsList = newVendors
+	supportedEndpointMap = newSupportedEndpointMap
+	modelSupportEndpointTypes = newModelSupportEndpointTypes
+	modelEnableGroups = newModelEnableGroups
+	modelQuotaTypeMap = newModelQuotaTypeMap
 	lastGetPricingTime = time.Now()
+	pricingCacheLock.Unlock()
+	return nil
 }
 
-// GetSupportedEndpointMap 返回全局端点到路径的映射
+// GetSupportedEndpointMap 返回全局端点到路径的映射。返回的映射归缓存所有，调用方只读、不得改写。
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
+	pricingCacheLock.RLock()
+	defer pricingCacheLock.RUnlock()
 	return supportedEndpointMap
 }

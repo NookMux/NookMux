@@ -29,7 +29,9 @@ func setupTokenAuthErrorTestDB(t *testing.T) {
 	infradb.UsingSQLite = true
 	infradb.UsingPostgreSQL = false
 	infradb.UsingMySQL = false
-	dbstore.InitCol()
+	if err := dbstore.InitCol(); err != nil {
+		t.Fatalf("InitCol: %v", err)
+	}
 
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	if err != nil {
@@ -50,7 +52,9 @@ func setupTokenAuthErrorTestDB(t *testing.T) {
 		infradb.UsingSQLite = oldUsingSQLite
 		infradb.UsingPostgreSQL = oldUsingPostgreSQL
 		infradb.UsingMySQL = oldUsingMySQL
-		dbstore.InitCol()
+		if err := dbstore.InitCol(); err != nil {
+			t.Errorf("InitCol: %v", err)
+		}
 	})
 }
 

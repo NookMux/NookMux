@@ -2,6 +2,7 @@ package twofacontroller
 
 import (
 	"errors"
+	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	audit "github.com/NookMux/NookMux/internal/domain/audit"
 	"github.com/NookMux/NookMux/internal/httpapi"
@@ -10,12 +11,14 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	"github.com/NookMux/NookMux/internal/store/audit"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/twofa"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 	"net/http"
 	"strconv"
 	"time"
@@ -23,6 +26,7 @@ import (
 
 // gateSetup2FAVerification 在 2FA 设置入口按账户已有因子施加单次验证门槛：
 // 会话持有者不等于因子持有者，认证数据变更必须证明因子 possession。
+// 无法确认账户是否绑定 Passkey 时不放行：读取 Passkey 出错即返回数据库错误。
 func gateSetup2FAVerification(c *gin.Context, userId int) bool {
 	existing, err := twofastore.GetTwoFAByUserId(userId)
 	if err != nil {
@@ -34,9 +38,15 @@ func gateSetup2FAVerification(c *gin.Context, userId int) bool {
 		return secureverificationcontroller.RequireScopeVerification(
 			c, secureverificationcontroller.Scope2FASetup, secureverificationcontroller.SecureVerificationMethod2FA)
 	}
-	if _, err := passkeystore.GetPasskeyByUserID(userId); err == nil {
+	_, passkeyErr := passkeystore.GetPasskeyByUserID(userId)
+	if passkeyErr == nil {
 		return secureverificationcontroller.RequireScopeVerification(
 			c, secureverificationcontroller.Scope2FASetup, secureverificationcontroller.SecureVerificationMethodPasskey)
+	}
+	if !errors.Is(passkeyErr, dbstore.ErrNotFound) {
+		common.SysError("get passkey by user id failed: " + passkeyErr.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return false
 	}
 	user, err := userstore.GetUserById(userId, true)
 	if err != nil {
@@ -97,7 +107,6 @@ func Setup2FA(c *gin.Context) {
 			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 			return
 		}
-		existing = nil // 重置为nil，后续将创建新记录
 	}
 
 	// 获取用户信息
@@ -111,48 +120,39 @@ func Setup2FA(c *gin.Context) {
 	// 生成TOTP密钥
 	key, err := security.GenerateTOTPSecret(user.Username)
 	if err != nil {
+		common.SysError("生成TOTP密钥失败: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgTwoFASecretGenerateFailed)
-		common.SysLog("生成TOTP密钥失败: " + err.Error())
 		return
 	}
 
 	// 生成备用码
 	backupCodes, err := security.GenerateBackupCodes()
 	if err != nil {
+		common.SysError("生成备用码失败: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgTwoFABackupGenerateFailed)
-		common.SysLog("生成备用码失败: " + err.Error())
 		return
 	}
 
 	// 生成二维码数据
 	qrCodeData := security.GenerateQRCodeData(key.Secret(), user.Username)
 
-	// 创建或更新2FA记录（暂未启用）
+	// 创建2FA记录（暂未启用）
 	twoFA := &twofastore.TwoFA{
 		UserId:    userId,
 		Secret:    key.Secret(),
 		IsEnabled: false,
 	}
 
-	if existing != nil {
-		// 更新现有记录
-		twoFA.Id = existing.Id
-		err = twoFA.Update()
-	} else {
-		// 创建新记录
-		err = twoFA.Create()
-	}
-
-	if err != nil {
-		common.SysError("create or update twofa failed: " + err.Error())
+	if err := twoFA.Create(); err != nil {
+		common.SysError("create twofa failed: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
 
 	// 创建备用码记录
 	if err := twofastore.CreateBackupCodes(userId, backupCodes); err != nil {
+		common.SysError("保存备用码失败: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgTwoFABackupSaveFailed)
-		common.SysLog("保存备用码失败: " + err.Error())
 		return
 	}
 
@@ -244,42 +244,38 @@ func Disable2FA(c *gin.Context) {
 	}
 
 	// 验证TOTP验证码或备用码
-	cleanCode, err := security.ValidateNumericCode(req.Code)
-	isValidTOTP := false
-	isValidBackup := false
-
-	if err == nil {
-		// 尝试验证TOTP
-		isValidTOTP, _ = twoFA.ValidateTOTPAndUpdateUsage(cleanCode)
-	}
-
-	if !isValidTOTP {
-		// 尝试验证备用码
-		isValidBackup, err = twoFA.ValidateBackupCodeAndUpdateUsage(req.Code)
-		if err != nil {
-			httpapi.ApiErrorI18n(c, i18n.MsgTwoFACodeInvalid)
-			return
-		}
-	}
-
-	if !isValidTOTP && !isValidBackup {
+	verified, locked, err := secureverificationcontroller.ValidateTwoFactorCode(twoFA, req.Code)
+	switch {
+	case locked:
+		secureverificationcontroller.RespondTwoFALocked(c, twoFA)
+		return
+	case err != nil:
+		common.SysError("validate 2fa code failed: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	case !verified:
 		httpapi.ApiErrorI18n(c, i18n.MsgTwoFACodeInvalid)
 		return
 	}
 
-	// 禁用2FA
-	if err := twofastore.DisableTwoFA(userId); err != nil {
-		common.SysError("disable twofa failed: " + err.Error())
+	// 禁用 2FA 与失效该用户全部既有会话（全端强制下线）在同一个事务里完成，任一步失败整体回滚。
+	if err := disableTwoFAAndBumpAuthVersion(userId, "failed to bump auth version after disabling 2fa"); err != nil {
+		if errors.Is(err, twofastore.ErrTwoFANotEnabled) {
+			httpapi.ApiErrorI18n(c, i18n.MsgTwoFANotEnabled)
+			return
+		}
+		common.SysError(err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
-	}
-	// 凭证变更：失效该用户全部既有会话（全端强制下线）。
-	if err := userstore.BumpAuthVersion(userId); err != nil {
-		common.SysError("failed to bump auth version after disabling 2fa: " + err.Error())
 	}
 
 	// 记录操作日志
 	userstore.RecordLog(userId, logstore.LogTypeSystem, "禁用两步验证")
+
+	// 事务已提交：失效用户缓存，凭证版本号的新值才对后续请求可见。
+	if !secureverificationcontroller.InvalidateUserCache(c, userId, "failed to invalidate user cache after disabling 2fa") {
+		return
+	}
 
 	httpapi.ApiSuccessI18n(c, i18n.MsgTwoFADisableSuccess, nil)
 }
@@ -307,10 +303,11 @@ func Get2FAStatus(c *gin.Context) {
 			// 获取剩余备用码数量
 			backupCount, err := twofastore.GetUnusedBackupCodeCount(userId)
 			if err != nil {
-				common.SysLog("获取备用码数量失败: " + err.Error())
-			} else {
-				status["backup_codes_remaining"] = backupCount
+				common.SysError("get unused backup code count failed: " + err.Error())
+				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+				return
 			}
+			status["backup_codes_remaining"] = backupCount
 		}
 	}
 
@@ -350,12 +347,16 @@ func RegenerateBackupCodes(c *gin.Context) {
 		return
 	}
 
-	valid, err := twoFA.ValidateTOTPAndUpdateUsage(cleanCode)
-	if err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgTwoFACodeInvalid)
+	valid, locked, err := secureverificationcontroller.ValidateTOTPCode(twoFA, cleanCode)
+	switch {
+	case locked:
+		secureverificationcontroller.RespondTwoFALocked(c, twoFA)
 		return
-	}
-	if !valid {
+	case err != nil:
+		common.SysError("validate totp code failed: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	case !valid:
 		httpapi.ApiErrorI18n(c, i18n.MsgTwoFACodeInvalid)
 		return
 	}
@@ -363,24 +364,40 @@ func RegenerateBackupCodes(c *gin.Context) {
 	// 生成新的备用码
 	backupCodes, err := security.GenerateBackupCodes()
 	if err != nil {
+		common.SysError("生成备用码失败: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgTwoFABackupGenerateFailed)
-		common.SysLog("生成备用码失败: " + err.Error())
 		return
 	}
 
-	// 保存新的备用码
-	if err := twofastore.CreateBackupCodes(userId, backupCodes); err != nil {
-		httpapi.ApiErrorI18n(c, i18n.MsgTwoFABackupSaveFailed)
-		common.SysLog("保存备用码失败: " + err.Error())
+	// 备用码属登录凭证：保存新的备用码与失效既有会话在同一个事务里完成，任一步失败整体回滚，原有备用码保持可用。
+	var backupCodesErr error
+	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if saveErr := twofastore.CreateBackupCodesTx(tx, userId, backupCodes); saveErr != nil {
+			backupCodesErr = fmt.Errorf("保存备用码失败: %w", saveErr)
+			return backupCodesErr
+		}
+		if bumpErr := userstore.BumpAuthVersionTx(tx, userId); bumpErr != nil {
+			return fmt.Errorf("failed to bump auth version after regenerating backup codes: %w", bumpErr)
+		}
+		return nil
+	})
+	if err != nil {
+		common.SysError(err.Error())
+		if backupCodesErr != nil {
+			httpapi.ApiErrorI18n(c, i18n.MsgTwoFABackupSaveFailed)
+			return
+		}
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
-	}
-	// 备用码属登录凭证：轮换后失效既有会话。
-	if err := userstore.BumpAuthVersion(userId); err != nil {
-		common.SysError("failed to bump auth version after regenerating backup codes: " + err.Error())
 	}
 
 	// 记录操作日志
 	userstore.RecordLog(userId, logstore.LogTypeSystem, "重新生成两步验证备用码")
+
+	// 事务已提交：失效用户缓存，凭证版本号的新值才对后续请求可见。
+	if !secureverificationcontroller.InvalidateUserCache(c, userId, "failed to invalidate user cache after regenerating backup codes") {
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -429,6 +446,11 @@ func Verify2FALogin(c *gin.Context) {
 	// 获取用户信息
 	user, err := userstore.GetUserById(userId, false)
 	if err != nil {
+		if !errors.Is(err, dbstore.ErrNotFound) {
+			common.SysError("get user by id failed: " + err.Error())
+			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": i18n.T(c, i18n.MsgUserNotExists),
@@ -449,25 +471,16 @@ func Verify2FALogin(c *gin.Context) {
 	}
 
 	// 验证TOTP验证码或备用码
-	cleanCode, err := security.ValidateNumericCode(req.Code)
-	isValidTOTP := false
-	isValidBackup := false
-
-	if err == nil {
-		// 尝试验证TOTP
-		isValidTOTP, _ = twoFA.ValidateTOTPAndUpdateUsage(cleanCode)
-	}
-
-	if !isValidTOTP {
-		// 尝试验证备用码
-		isValidBackup, err = twoFA.ValidateBackupCodeAndUpdateUsage(req.Code)
-		if err != nil {
-			httpapi.ApiErrorI18n(c, i18n.MsgTwoFACodeInvalid)
-			return
-		}
-	}
-
-	if !isValidTOTP && !isValidBackup {
+	verified, locked, err := secureverificationcontroller.ValidateTwoFactorCode(twoFA, req.Code)
+	switch {
+	case locked:
+		secureverificationcontroller.RespondTwoFALocked(c, twoFA)
+		return
+	case err != nil:
+		common.SysError("validate 2fa code failed: " + err.Error())
+		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	case !verified:
 		httpapi.ApiErrorI18n(c, i18n.MsgTwoFACodeInvalid)
 		return
 	}
@@ -513,6 +526,10 @@ func AdminDisable2FA(c *gin.Context) {
 	// 检查目标用户权限
 	targetUser, err := userstore.GetUserById(userId, false)
 	if err != nil {
+		if errors.Is(err, dbstore.ErrNotFound) {
+			httpapi.ApiErrorI18n(c, i18n.MsgUserNotExists)
+			return
+		}
 		common.SysError("get user by id failed: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -524,19 +541,15 @@ func AdminDisable2FA(c *gin.Context) {
 		return
 	}
 
-	// 禁用2FA
-	if err := twofastore.DisableTwoFA(userId); err != nil {
+	// 禁用 2FA 与失效目标用户全部既有会话在同一个事务里完成，任一步失败整体回滚。
+	if err := disableTwoFAAndBumpAuthVersion(userId, "failed to bump auth version after admin disabling 2fa"); err != nil {
 		if errors.Is(err, twofastore.ErrTwoFANotEnabled) {
 			httpapi.ApiErrorI18n(c, i18n.MsgTwoFANotEnabled)
 			return
 		}
-		common.SysError("disable twofa failed: " + err.Error())
+		common.SysError(err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
-	}
-	// 凭证变更：失效目标用户全部既有会话。
-	if err := userstore.BumpAuthVersion(userId); err != nil {
-		common.SysError("failed to bump auth version after admin disabling 2fa: " + err.Error())
 	}
 
 	// 记录操作日志：管理员身份放入 admin_info，避免目标用户可见内容泄露操作者。
@@ -550,5 +563,26 @@ func AdminDisable2FA(c *gin.Context) {
 		"管理员强制禁用了用户的两步验证", adminInfo)
 
 	audit.RecordAudit(c, auditstore.AuditModuleUser, auditstore.AuditActionDelete, "禁用用户 2FA: "+targetUser.Username, nil, map[string]interface{}{"user_id": userId})
+
+	// 事务已提交：失效目标用户的缓存，凭证版本号的新值才对后续请求可见。
+	if !secureverificationcontroller.InvalidateUserCache(c, userId, "failed to invalidate user cache after admin disabling 2fa") {
+		return
+	}
+
 	httpapi.ApiSuccessI18n(c, i18n.MsgTwoFAAdminDisabled, nil)
+}
+
+// disableTwoFAAndBumpAuthVersion 在同一个事务里删除用户 userId 的 2FA 设置与备用码并递增凭证版本号，该用户的既有
+// 会话随之在下一请求被拒绝；任一步失败整体回滚，2FA 保持启用。bumpFailure 是凭证版本号写不进库时错误里说明
+// 这一步的文字。
+func disableTwoFAAndBumpAuthVersion(userId int, bumpFailure string) error {
+	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		if err := twofastore.DisableTwoFATx(tx, userId); err != nil {
+			return fmt.Errorf("disable twofa failed: %w", err)
+		}
+		if err := userstore.BumpAuthVersionTx(tx, userId); err != nil {
+			return fmt.Errorf("%s: %w", bumpFailure, err)
+		}
+		return nil
+	})
 }

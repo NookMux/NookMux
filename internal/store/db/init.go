@@ -1,6 +1,8 @@
 package dbstore
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/db"
@@ -27,37 +29,37 @@ var CommonKeyCol string
 var LogGroupCol string
 
 func init() {
-	InitCol()
+	if err := InitCol(); err != nil {
+		panic(err)
+	}
 }
 
-func InitCol() {
-	// init common column names
+// InitCol 按数据库类型设置保留字列的引用形式：主库的 group、key 列由主库的
+// 类型旗标决定；LOG_SQL_DSN 为空时日志库与主库同库，LogGroupCol 等于
+// CommonGroupCol，否则只由日志库类型 LogSqlType 决定。LOG_SQL_DSN 已设置而
+// 日志库尚未打开时 LogSqlType 停在初值 SQLite，此时取 SQLite 的引用形式，
+// 日志库打开后 ChooseDB 会重新计算。日志库类型未登记时返回错误，三个变量
+// 保持调用前的取值。
+func InitCol() error {
 	// DM 标识符引用与 PostgreSQL 同为双引号（Oracle 风格），大小写敏感
 	// 内核下反引号列名无法识别。
+	groupCol, keyCol := "`group`", "`key`"
 	if db.UsingPostgreSQL || db.UsingDM {
-		CommonGroupCol = `"group"`
-		CommonKeyCol = `"key"`
-	} else {
-		CommonGroupCol = "`group`"
-		CommonKeyCol = "`key`"
+		groupCol, keyCol = `"group"`, `"key"`
 	}
+	logGroupCol := groupCol
 	if os.Getenv("LOG_SQL_DSN") != "" {
 		switch db.LogSqlType {
 		case db.DatabaseTypePostgreSQL, db.DatabaseTypeOpenGauss, db.DatabaseTypeDM, db.DatabaseTypeKingbase:
-			LogGroupCol = `"group"`
+			logGroupCol = `"group"`
+		case db.DatabaseTypeMySQL, db.DatabaseTypeSQLite:
+			logGroupCol = "`group`"
 		default:
-			LogGroupCol = CommonGroupCol
-		}
-	} else {
-		// LOG_SQL_DSN 为空时，日志数据库与主数据库相同
-		if db.UsingPostgreSQL || db.UsingDM {
-			LogGroupCol = `"group"`
-		} else {
-			LogGroupCol = CommonGroupCol
+			return fmt.Errorf("未登记的日志库类型: %s", db.LogSqlType)
 		}
 	}
-	// log sql type and database type
-	//common.SysLog("Using Log SQL Type: " + db.LogSqlType)
+	CommonGroupCol, CommonKeyCol, LogGroupCol = groupCol, keyCol, logGroupCol
+	return nil
 }
 
 var DB *gorm.DB
@@ -70,16 +72,24 @@ const DefaultSQLMaxIdleConns = 20
 
 // ChooseDB 按环境变量指定的 DSN 打开主库或日志库连接，并设置对应的数据库类型标记。
 // 迁移编排（AutoMigrate 等）由 dbmigrate 包负责，本包只承载连接与句柄。
-func ChooseDB(envName string, isLog bool) (*gorm.DB, error) {
+// 每次打开连接后都按最新的数据库类型重算保留字列的引用形式；重算出错
+// （日志库类型未登记）时作为本函数的错误返回，启动流程随之失败。
+func ChooseDB(envName string, isLog bool) (handle *gorm.DB, err error) {
 	defer func() {
-		InitCol()
+		if colErr := InitCol(); err == nil {
+			err = colErr
+		}
 	}()
 	dsn := strings.TrimSpace(os.Getenv(envName))
 	if dsn == "" {
 		// Use SQLite
 		common.SysLog("SQL_DSN not set, using SQLite as database")
 		db.UsingSQLite = true
-		return gorm.Open(sqlite.Open(db.SQLitePath), newGormConfig())
+		sqliteDSN, err := db.NormalizeSQLiteDsn(db.SQLitePath)
+		if err != nil {
+			return nil, err
+		}
+		return gorm.Open(sqlite.Open(sqliteDSN), newGormConfig())
 	}
 	dbType, err := db.ParseDBTypeFromDSN(dsn)
 	if err != nil {
@@ -115,12 +125,16 @@ func ChooseDB(envName string, isLog bool) (*gorm.DB, error) {
 		if err != nil {
 			return nil, err
 		}
+		driverDSN, err = db.NormalizeMySQLDsn(driverDSN)
+		if err != nil {
+			return nil, err
+		}
 		if !isLog {
 			db.UsingMySQL = true
 		} else {
 			db.LogSqlType = db.DatabaseTypeMySQL
 		}
-		return gorm.Open(mysql.Open(db.EnsureMySQLParseTime(driverDSN)), newGormConfig())
+		return gorm.Open(mysql.Open(driverDSN), newGormConfig())
 	case db.DatabaseTypeDM:
 		common.SysLog("using DM (达梦) as database")
 		if !isLog {
@@ -187,30 +201,75 @@ func newGormConfig() *gorm.Config {
 	}
 }
 
-// CleanupLegacyUniqueConstraints 动态查询并删除指定表/列的所有 UNIQUE 约束和已知旧索引。
-// 用于解决 GORM AutoMigrate 的 MigrateColumnUnique 在约束不存在时 DROP CONSTRAINT 不带 IF EXISTS 的问题。
-func CleanupLegacyUniqueConstraints(db *gorm.DB, tableName string, columnName string, legacyIndexNames []string) {
-	// 1. 动态查询所有与指定列相关的 UNIQUE 约束，逐一删除
-	rows, err := db.Raw(
-		`SELECT tc.constraint_name FROM information_schema.table_constraints tc
-		 JOIN information_schema.constraint_column_usage ccu ON tc.constraint_schema = ccu.constraint_schema AND tc.constraint_name = ccu.constraint_name
-		 WHERE tc.constraint_type = 'UNIQUE' AND tc.table_name = ? AND ccu.column_name = ?`,
-		tableName, columnName,
-	).Rows()
-	if err == nil {
-		for rows.Next() {
-			var constraintName string
-			if rows.Scan(&constraintName) == nil {
-				_ = db.Exec(`ALTER TABLE ? DROP CONSTRAINT IF EXISTS ?`, clause.Table{Name: tableName}, clause.Column{Name: constraintName}).Error
-			}
+// CleanupLegacyUniqueConstraints 删除 tableName 的 columnName 列上的全部 UNIQUE 约束与
+// legacyIndexNames 列出的旧索引，在 GORM AutoMigrate 之前执行：AutoMigrate 的
+// MigrateColumnUnique 在约束不存在时发出的 DROP CONSTRAINT 不带 IF EXISTS，旧约束与旧索引
+// 要先在这里清掉。
+//
+// 每种方言只执行它支持的语句。PostgreSQL 系（PostgreSQL / openGauss / 金仓）先经
+// information_schema 查出列上的 UNIQUE 约束并逐个 DROP CONSTRAINT IF EXISTS，再对列出的
+// 索引 DROP INDEX IF EXISTS；SQLite 没有删除约束的语句，只删除列出的索引。其余方言没有
+// 对应的语句，直接返回错误。
+//
+// 任一语句出错都带着表名返回，后面的语句不再执行；此前已经删掉的约束与索引保持已删除。
+func CleanupLegacyUniqueConstraints(handle *gorm.DB, tableName string, columnName string, legacyIndexNames []string) error {
+	switch handle.Dialector.Name() {
+	case db.DatabaseTypePostgreSQL, db.DatabaseTypeKingbase:
+		if err := dropUniqueConstraintsOnColumn(handle, tableName, columnName); err != nil {
+			return err
 		}
-		rows.Close()
+	case db.DatabaseTypeSQLite:
+	default:
+		return fmt.Errorf("清理表 %s 列 %s 上的旧版唯一约束与索引失败: 方言 %s 没有对应的语句", tableName, columnName, handle.Dialector.Name())
 	}
-
-	// 2. 清理已知旧索引名
 	for _, idxName := range legacyIndexNames {
-		_ = db.Exec(`DROP INDEX IF EXISTS ?`, clause.Column{Name: idxName}).Error
+		if err := handle.Exec(`DROP INDEX IF EXISTS ?`, clause.Column{Name: idxName}).Error; err != nil {
+			return fmt.Errorf("删除表 %s 的旧索引 %s 失败: %w", tableName, idxName, err)
+		}
 	}
+	return nil
+}
+
+// dropUniqueConstraintsOnColumn 删除 tableName 的 columnName 列上的全部 UNIQUE 约束
+// （PostgreSQL 系）。
+func dropUniqueConstraintsOnColumn(handle *gorm.DB, tableName string, columnName string) error {
+	const query = `SELECT tc.constraint_name FROM information_schema.table_constraints tc
+		 JOIN information_schema.constraint_column_usage ccu ON tc.constraint_schema = ccu.constraint_schema AND tc.constraint_name = ccu.constraint_name
+		 WHERE tc.constraint_type = 'UNIQUE' AND tc.table_name = ? AND ccu.column_name = ?`
+	rows, err := handle.Raw(query, tableName, columnName).Rows()
+	if err != nil {
+		return fmt.Errorf("查询表 %s 列 %s 上的 UNIQUE 约束失败: %w", tableName, columnName, err)
+	}
+	// 约束名读完、结果集关闭之后才执行删除，删除语句不与打开的结果集同时占用连接。
+	constraintNames, err := scanSingleColumn(rows)
+	if err != nil {
+		return fmt.Errorf("查询表 %s 列 %s 上的 UNIQUE 约束失败: %w", tableName, columnName, err)
+	}
+	for _, constraintName := range constraintNames {
+		if err := handle.Exec(`ALTER TABLE ? DROP CONSTRAINT IF EXISTS ?`, clause.Table{Name: tableName}, clause.Column{Name: constraintName}).Error; err != nil {
+			return fmt.Errorf("删除表 %s 上的 UNIQUE 约束 %s 失败: %w", tableName, constraintName, err)
+		}
+	}
+	return nil
+}
+
+// scanSingleColumn 读出 rows 每行第一列的字符串。无论成败都关闭 rows，关闭出错时并入
+// 返回的错误。
+func scanSingleColumn(rows *sql.Rows) (values []string, err error) {
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, fmt.Errorf("读取查询结果失败: %w", err)
+		}
+		values = append(values, value)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历查询结果失败: %w", err)
+	}
+	return values, nil
 }
 
 func closeDB(db *gorm.DB) error {

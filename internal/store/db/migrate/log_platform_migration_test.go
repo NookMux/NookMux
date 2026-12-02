@@ -31,7 +31,9 @@ func TestBackfillLogPlatformsIdentifiesHistoricalRows(t *testing.T) {
 	if err := dbstore.DB.Where(&optionstore.Option{Key: logPlatformBackfillMarker}).Delete(&optionstore.Option{}).Error; err != nil {
 		t.Fatalf("clear marker before backfill: %v", err)
 	}
-	backfillLogPlatforms()
+	if err := backfillLogPlatforms(); err != nil {
+		t.Fatalf("backfillLogPlatforms 失败: %v", err)
+	}
 
 	assertPlatform := func(id int, want string) {
 		t.Helper()
@@ -60,7 +62,9 @@ func TestBackfillLogPlatformsIdentifiesHistoricalRows(t *testing.T) {
 	}
 
 	// marker 已落地时重跑应为 no-op：识别结果不变。
-	backfillLogPlatforms()
+	if err := backfillLogPlatforms(); err != nil {
+		t.Fatalf("标记已在时重跑 backfillLogPlatforms 失败: %v", err)
+	}
 	assertPlatform(rows[0].Id, "claude-code")
 }
 
@@ -75,8 +79,12 @@ func TestBackfillLogPlatformsSkipsWhenMarkerSet(t *testing.T) {
 		t.Fatalf("create log: %v", err)
 	}
 
-	optionstore.MarkDataMigrationDone(logPlatformBackfillMarker)
-	backfillLogPlatforms()
+	if err := optionstore.MarkDataMigrationDone(logPlatformBackfillMarker); err != nil {
+		t.Fatalf("写入标记失败: %v", err)
+	}
+	if err := backfillLogPlatforms(); err != nil {
+		t.Fatalf("backfillLogPlatforms（标记已在）失败: %v", err)
+	}
 
 	var stored logstore.Log
 	if err := dbstore.LOG_DB.First(&stored, row.Id).Error; err != nil {

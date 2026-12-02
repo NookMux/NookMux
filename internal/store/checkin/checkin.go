@@ -1,14 +1,17 @@
 package checkinstore
 
 import (
+	"fmt"
+	"math/rand"
+	"time"
+
+	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config/operation"
 	"github.com/NookMux/NookMux/internal/i18n"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
+	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
-	"math/rand"
-	"time"
 )
 
 var (
@@ -57,9 +60,12 @@ func HasCheckedInToday(userId int) (bool, error) {
 	return count > 0, err
 }
 
-// UserCheckin 执行用户签到
-// MySQL 和 PostgreSQL 使用事务保证原子性
-// SQLite 不支持嵌套事务，使用顺序操作 + 手动回滚
+// UserCheckin 执行用户签到：签到记录与额度发放在同一个事务里落库，记录上的
+// 唯一索引 (user_id, checkin_date) 挡住并发重复签到，六库走同一条路径。
+//
+// 写入签到记录出错时返回的错误包含 ErrCheckinFailed，更新额度出错时返回的错误包含
+// ErrCheckinUpdateQuotaFailed，两者都带着出错的数据库原因，调用方用 errors.Is 判定类别，
+// 用 dbstore.IsUniqueViolation 识别并发重复签到。
 func UserCheckin(userId int) (*Checkin, error) {
 	setting := operation.GetCheckinSetting()
 	if !setting.Enabled {
@@ -89,29 +95,17 @@ func UserCheckin(userId int) (*Checkin, error) {
 		CreatedAt:    time.Now().Unix(),
 	}
 
-	// 根据数据库类型选择不同的策略
-	if infradb.UsingSQLite {
-		// SQLite 不支持嵌套事务，使用顺序操作 + 手动回滚
-		return userCheckinWithoutTransaction(checkin, userId, quotaAwarded)
-	}
-
-	// MySQL 和 PostgreSQL 支持事务，使用事务保证原子性
-	return userCheckinWithTransaction(checkin, userId, quotaAwarded)
-}
-
-// userCheckinWithTransaction 使用事务执行签到（适用于 MySQL 和 PostgreSQL）
-func userCheckinWithTransaction(checkin *Checkin, userId int, quotaAwarded int) (*Checkin, error) {
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
 		// 步骤1: 创建签到记录
 		// 数据库有唯一约束 (user_id, checkin_date)，可以防止并发重复签到
 		if err := tx.Create(checkin).Error; err != nil {
-			return ErrCheckinFailed
+			return fmt.Errorf("%w: %w", ErrCheckinFailed, err)
 		}
 
 		// 步骤2: 在事务中增加用户额度
 		if err := tx.Model(&userstore.User{}).Where("id = ?", userId).
 			Update("quota", gorm.Expr("quota + ?", quotaAwarded)).Error; err != nil {
-			return ErrCheckinUpdateQuotaFailed
+			return fmt.Errorf("%w: %w", ErrCheckinUpdateQuotaFailed, err)
 		}
 
 		return nil
@@ -121,29 +115,13 @@ func userCheckinWithTransaction(checkin *Checkin, userId int, quotaAwarded int) 
 		return nil, err
 	}
 
-	// 事务成功后，异步更新缓存
-	go func() {
-		_ = userstore.CacheIncrUserQuota(userId, int64(quotaAwarded))
-	}()
-
-	return checkin, nil
-}
-
-// userCheckinWithoutTransaction 不使用事务执行签到（适用于 SQLite）
-func userCheckinWithoutTransaction(checkin *Checkin, userId int, quotaAwarded int) (*Checkin, error) {
-	// 步骤1: 创建签到记录
-	// 数据库有唯一约束 (user_id, checkin_date)，可以防止并发重复签到
-	if err := dbstore.DB.Create(checkin).Error; err != nil {
-		return nil, ErrCheckinFailed
-	}
-
-	// 步骤2: 增加用户额度
-	// 使用 db=true 强制直接写入数据库，不使用批量更新
-	if err := userstore.IncreaseUserQuota(userId, quotaAwarded); err != nil {
-		// 如果增加额度失败，需要回滚签到记录
-		dbstore.DB.Delete(checkin)
-		return nil, ErrCheckinUpdateQuotaFailed
-	}
+	// 事务成功后，异步累加用户缓存里的额度。同步出错时缓存里的额度与数据库不一致，
+	// 记入系统错误日志。
+	runtime.RelayGo(func() {
+		if err := userstore.CacheIncrUserQuota(userId, int64(quotaAwarded)); err != nil {
+			common.SysError(fmt.Sprintf("failed to sync checkin quota to user cache (user_id=%d): %v", userId, err))
+		}
+	})
 
 	return checkin, nil
 }
@@ -169,13 +147,20 @@ func GetUserCheckinStats(userId int, month string) (map[string]interface{}, erro
 	}
 
 	// 检查今天是否已签到
-	hasCheckedToday, _ := HasCheckedInToday(userId)
+	hasCheckedToday, err := HasCheckedInToday(userId)
+	if err != nil {
+		return nil, err
+	}
 
 	// 获取用户所有时间的签到统计
 	var totalCheckins int64
+	if err := dbstore.DB.Model(&Checkin{}).Where("user_id = ?", userId).Count(&totalCheckins).Error; err != nil {
+		return nil, err
+	}
 	var totalQuota int64
-	dbstore.DB.Model(&Checkin{}).Where("user_id = ?", userId).Count(&totalCheckins)
-	dbstore.DB.Model(&Checkin{}).Where("user_id = ?", userId).Select("COALESCE(SUM(quota_awarded), 0)").Scan(&totalQuota)
+	if err := dbstore.DB.Model(&Checkin{}).Where("user_id = ?", userId).Select("COALESCE(SUM(quota_awarded), 0)").Scan(&totalQuota).Error; err != nil {
+		return nil, err
+	}
 
 	return map[string]interface{}{
 		"total_quota":      totalQuota,      // 所有时间累计获得的额度

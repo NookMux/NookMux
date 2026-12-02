@@ -1,72 +1,83 @@
 package dbcleanup
 
 import (
+	"fmt"
+
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/user"
-	"gorm.io/gorm"
 )
 
-// cleanupRemovedOAuth drops columns and tables left behind after removing
-// Telegram login, Discord OAuth and custom OAuth providers.
-// This migration is idempotent: it checks before acting and tolerates
-// "column does not exist" / "table does not exist" errors.
-func CleanupRemovedOAuth() {
+// removedOAuthOptionKeys 是 Telegram 登录与 Discord OAuth 留在 options 表里的配置键。
+var removedOAuthOptionKeys = []string{
+	"TelegramOAuthEnabled",
+	"TelegramBotToken",
+	"TelegramBotName",
+	"discord.enabled",
+	"discord.client_id",
+	"discord.client_secret",
+}
+
+// CleanupRemovedOAuth 清理 Telegram 登录、Discord OAuth 与自定义 OAuth 提供商下线后
+// 留下的结构与配置（540d24d5c）：users 表的 discord_id、telegram_id 列，
+// custom_oauth_providers 与 user_oauth_bindings 两张表，以及相关的配置行。由主节点在
+// 启动迁移里、AutoMigrate 之前调用，每次启动都执行。
+//
+// 必须排在 AutoMigrate 之前：SQLite 上删列会重建表，表上的索引随旧表一起消失，要由
+// 随后的 AutoMigrate 建齐。配置行所在的 options 表在空库上到 AutoMigrate 才建出，表还
+// 不存在时没有可删的配置行。
+//
+// 幂等：列、表、配置行已经不在就是清理完毕的状态，由 HasColumn、HasTable 与删除的
+// 行数判定并跳过——没有可清理的对象不算错误，此外的失败一律返回错误，由调用方终止
+// 迁移。主库连接尚未建立时不执行清理，返回错误。
+func CleanupRemovedOAuth() error {
 	if dbstore.DB == nil {
-		return
+		return mainDatabaseNotConnected("removed OAuth cleanup")
 	}
 
 	migrator := dbstore.DB.Migrator()
 
-	// ------------------------------------------------------------------
-	// 1) Drop columns from the users table
-	// ------------------------------------------------------------------
-	for _, col := range []string{"discord_id", "telegram_id"} {
-		if migrator.HasColumn(&userstore.User{}, col) {
-			if err := migrator.DropColumn(&userstore.User{}, col); err != nil {
-				common.SysError("failed to drop users." + col + ": " + err.Error())
-			} else {
-				common.SysLog("dropped column users." + col)
-			}
+	for _, column := range []string{"discord_id", "telegram_id"} {
+		if !migrator.HasColumn(&userstore.User{}, column) {
+			continue
 		}
+		if err := migrator.DropColumn(&userstore.User{}, column); err != nil {
+			return fmt.Errorf("drop column users.%s failed: %w", column, err)
+		}
+		common.SysLog("dropped column users." + column)
 	}
 
-	// ------------------------------------------------------------------
-	// 2) Drop custom_oauth_providers table
-	// ------------------------------------------------------------------
-	dropTableIfExists(migrator, "custom_oauth_providers")
+	for _, table := range []string{"custom_oauth_providers", "user_oauth_bindings"} {
+		if !migrator.HasTable(table) {
+			continue
+		}
+		if err := migrator.DropTable(table); err != nil {
+			return fmt.Errorf("drop table %s failed: %w", table, err)
+		}
+		common.SysLog("dropped table " + table)
+	}
 
-	// ------------------------------------------------------------------
-	// 3) Drop user_oauth_bindings table
-	// ------------------------------------------------------------------
-	dropTableIfExists(migrator, "user_oauth_bindings")
-
-	// ------------------------------------------------------------------
-	// 4) Remove related option rows that are no longer loaded
-	// ------------------------------------------------------------------
-	for _, key := range []string{
-		"TelegramOAuthEnabled",
-		"TelegramBotToken",
-		"TelegramBotName",
-		"discord.enabled",
-		"discord.client_id",
-		"discord.client_secret",
-	} {
-		if res := dbstore.DB.Delete(&optionstore.Option{Key: key}); res.Error != nil {
-			common.SysError("failed to remove option " + key + ": " + res.Error.Error())
-		} else if res.RowsAffected > 0 {
-			common.SysLog("removed obsolete option: " + key)
+	if !migrator.HasTable(&optionstore.Option{}) {
+		return nil
+	}
+	for _, key := range removedOAuthOptionKeys {
+		if err := removeOptionRow(key); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
-func dropTableIfExists(migrator gorm.Migrator, tableName string) {
-	if migrator.HasTable(tableName) {
-		if err := migrator.DropTable(tableName); err != nil {
-			common.SysError("failed to drop table " + tableName + ": " + err.Error())
-		} else {
-			common.SysLog("dropped table " + tableName)
-		}
+// removeOptionRow 按键删除一个配置行：包里按键删除配置行的位置统一走 optionstore.DeleteOptions。
+// 键已经不在时什么都不做；删除了才记日志。
+func removeOptionRow(key string) error {
+	removed, err := optionstore.DeleteOptions([]string{key})
+	if err != nil {
+		return fmt.Errorf("remove obsolete option %s failed: %w", key, err)
 	}
+	if removed > 0 {
+		common.SysLog("removed obsolete option: " + key)
+	}
+	return nil
 }

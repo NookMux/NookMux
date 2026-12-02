@@ -64,25 +64,18 @@ func Run() int {
 		common.SysLog("memory cache enabled")
 		common.SysLog(fmt.Sprintf("sync frequency: %d seconds", common.SyncFrequency))
 
-		// Add panic recovery and retry for InitChannelCache
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					common.SysLog(fmt.Sprintf("InitChannelCache panic: %v, retrying once", r))
-					// Retry once
-					_, _, fixErr := channelstore.FixAbility()
-					if fixErr != nil {
-						common.FatalLog(fmt.Sprintf("InitChannelCache failed: %s", fixErr.Error()))
-					}
-				}
-			}()
-			channelstore.InitChannelCache()
-		}()
+		if err := warmChannelCache(); err != nil {
+			common.FatalLog("failed to init channel cache: " + err.Error())
+			return 1
+		}
 
 		go channelstore.SyncChannelCache(common.SyncFrequency)
 	}
 
-	channelstore.InitDynamicRatioCache()
+	if err := loadDynamicRatioCache(); err != nil {
+		common.FatalLog(err.Error())
+		return 1
+	}
 
 	// 动态倍率缓存同步
 	go channelstore.SyncDynamicRatioCache(common.SyncFrequency)
@@ -204,4 +197,34 @@ func Run() int {
 	perfmetricsstore.FlushPerfMetrics()
 
 	return 0
+}
+
+// loadDynamicRatioCache 启动时按数据库加载动态倍率缓存。读库出错时返回带着原因的错误：此时缓存
+// 与数据库不一致，按缓存算出的倍率可能不是管理员配置的取值，进程不具备对外服务条件。
+func loadDynamicRatioCache() error {
+	if err := channelstore.InitDynamicRatioCache(); err != nil {
+		return fmt.Errorf("failed to init dynamic ratio cache: %w", err)
+	}
+	return nil
+}
+
+// warmChannelCache 用数据库里的渠道与能力预热内存渠道缓存。构建出错、或构建过程 panic 后经
+// FixAbility 重建渠道能力表仍出错，都把错误返回：此时缓存与数据库不一致，进程不具备对外服务条件。
+func warmChannelCache() error {
+	err, panicked := buildChannelCache()
+	if panicked == nil {
+		return err
+	}
+	common.SysLog(fmt.Sprintf("InitChannelCache panic: %v, rebuilding channel abilities", panicked))
+	_, _, err = channelstore.FixAbility()
+	return err
+}
+
+// buildChannelCache 构建内存渠道缓存，返回构建错误；构建过程 panic 时由 recovered 带回 panic 的值。
+func buildChannelCache() (err error, recovered any) {
+	defer func() {
+		recovered = recover()
+	}()
+	err = channelstore.InitChannelCache()
+	return
 }

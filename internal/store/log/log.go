@@ -201,13 +201,13 @@ func GetLogsByTokenId(params GetLogsByTokenIdParams) (logs []*Log, total int64, 
 	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
 	if err != nil {
 		common.SysError("failed to count logs by token id: " + err.Error())
-		return nil, 0, errors.New("查询日志失败")
+		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
 	}
 
 	err = tx.Order("created_at desc, id desc").Limit(params.Num).Offset(params.StartIdx).Find(&logs).Error
 	if err != nil {
 		common.SysError("failed to query logs by token id: " + err.Error())
-		return nil, 0, errors.New("查询日志失败")
+		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
 	}
 
 	FormatUserLogs(logs, params.StartIdx)
@@ -522,12 +522,12 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
 	if err != nil {
 		common.SysError("failed to count user logs: " + err.Error())
-		return nil, 0, errors.New("查询日志失败")
+		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
 	}
 	err = tx.Order("logs.created_at desc, logs.id desc").Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
 		common.SysError("failed to search user logs: " + err.Error())
-		return nil, 0, errors.New("查询日志失败")
+		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
 	}
 
 	FormatUserLogs(logs, startIdx)
@@ -671,19 +671,19 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, filter 
 	// 执行查询
 	if err := tx.Scan(&quotaResult).Error; err != nil {
 		common.SysError("failed to query log stat: " + err.Error())
-		return stat, errors.New("查询统计数据失败")
+		return stat, fmt.Errorf("查询统计数据失败: %w", err)
 	}
 	if err := rpmTpmQuery.Scan(&rpmTpmResult).Error; err != nil {
 		common.SysError("failed to query rpm/tpm stat: " + err.Error())
-		return stat, errors.New("查询统计数据失败")
+		return stat, fmt.Errorf("查询统计数据失败: %w", err)
 	}
 	if err := successQuery.Scan(&successResult).Error; err != nil {
 		common.SysError("failed to query success count stat: " + err.Error())
-		return stat, errors.New("查询统计数据失败")
+		return stat, fmt.Errorf("查询统计数据失败: %w", err)
 	}
 	if err := failQuery.Scan(&failResult).Error; err != nil {
 		common.SysError("failed to query fail count stat: " + err.Error())
-		return stat, errors.New("查询统计数据失败")
+		return stat, fmt.Errorf("查询统计数据失败: %w", err)
 	}
 
 	stat.Quota = quotaResult.Quota
@@ -711,67 +711,35 @@ func QueryRpmTpm(filter LogStatFilter) (rpm int, tpm int, err error) {
 	}
 	if err := q.Scan(&result).Error; err != nil {
 		common.SysError("failed to query rpm/tpm stat: " + err.Error())
-		return 0, 0, errors.New("查询RPM/TPM统计数据失败")
+		return 0, 0, fmt.Errorf("查询RPM/TPM统计数据失败: %w", err)
 	}
 	return result.Rpm, result.Tpm, nil
 }
 
-func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {
-	tx := dbstore.LOG_DB.Table("logs").Select("ifnull(sum(prompt_tokens),0) + ifnull(sum(completion_tokens),0)")
-	if username != "" {
-		tx = tx.Where("username = ?", username)
-	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-	}
-	if startTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
-	}
-	if endTimestamp != 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
-	}
-	if modelName != "" {
-		tx = tx.Where("model_name = ?", modelName)
-	}
-	tx.Where("type = ?", LogTypeConsume).Scan(&token)
-	return token
-}
-
-// DeleteOldLog 删除 created_at 早于 targetTimestamp 的日志，分批避免单次事务过大。
+// DeleteOldLog 删除 created_at 早于 targetTimestamp 的全部日志，返回删除的日志条数。
 // 已被 DeleteLogsInRange 取代，保留用于兼容。
 func DeleteOldLog(ctx context.Context, targetTimestamp int64, limit int) (int64, error) {
 	return DeleteLogsInRange(ctx, 0, targetTimestamp, limit)
 }
 
-// DeleteLogsInRange 删除 created_at 在 [startTimestamp, endTimestamp] 区间内的日志。
-// startTimestamp 为 0 表示不限下界，endTimestamp 为 0 表示不限上界。
-// 分批删除避免单次事务过大。
+// DeleteLogsInRange 删除 created_at 在 [startTimestamp, endTimestamp] 区间内的日志，
+// 返回删除的日志条数。startTimestamp 为 0 表示不限下界，endTimestamp 为 0 表示不限上界；
+// 两者都为 0 时没有删除范围，返回 gorm.ErrMissingWhereClause。
+// limit 是每条语句最多删除的条数（小于等于 0 时取 100）：按主键分批、循环到区间内的
+// 日志清空为止，各批自行提交；中途出错（含上下文取消）时返回已删除的条数与错误。
 func DeleteLogsInRange(ctx context.Context, startTimestamp, endTimestamp int64, limit int) (int64, error) {
+	if startTimestamp <= 0 && endTimestamp <= 0 {
+		return 0, gorm.ErrMissingWhereClause
+	}
 	if limit <= 0 {
 		limit = 100
 	}
-	var total int64 = 0
-
-	for {
-		if nil != ctx.Err() {
-			return total, ctx.Err()
-		}
-
-		tx := dbstore.LOG_DB.Where("created_at <= ?", endTimestamp)
-		if startTimestamp > 0 {
-			tx = tx.Where("created_at >= ?", startTimestamp)
-		}
-		result := tx.Limit(limit).Delete(&Log{})
-		if nil != result.Error {
-			return total, result.Error
-		}
-
-		total += result.RowsAffected
-
-		if result.RowsAffected < int64(limit) {
-			break
-		}
+	tx := dbstore.LOG_DB.WithContext(ctx).Model(&Log{})
+	if startTimestamp > 0 {
+		tx = tx.Where("created_at >= ?", startTimestamp)
 	}
-
-	return total, nil
+	if endTimestamp > 0 {
+		tx = tx.Where("created_at <= ?", endTimestamp)
+	}
+	return dbstore.DeleteInBatches(tx, limit)
 }

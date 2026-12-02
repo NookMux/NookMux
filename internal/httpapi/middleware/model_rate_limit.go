@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -53,7 +52,7 @@ func redisRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) g
 			successKey := redisUserRateLimitKey(ModelRequestRateLimitSuccessCountMark, c.GetInt("id"))
 			slot, err := limiter.SlidingWindowReserve(ctx, rdb, successKey, successMaxCount, time.Duration(duration)*time.Second)
 			if err != nil {
-				fmt.Println("检查成功请求数限制失败:", err.Error())
+				common.SysError("检查成功请求数限制失败: " + err.Error())
 				abortWithOpenAiMessage(c, http.StatusInternalServerError, i18n.T(c, i18n.MsgRateLimitCheckFailed))
 				return
 			}
@@ -71,7 +70,7 @@ func redisRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) g
 			totalKey := redisUserRateLimitKey(ModelRequestRateLimitCountMark, c.GetInt("id"))
 			allowed, err := limiter.SlidingWindowTake(ctx, rdb, totalKey, totalMaxCount, time.Duration(duration)*time.Second)
 			if err != nil {
-				fmt.Println("检查总请求数限制失败:", err.Error())
+				common.SysError("检查总请求数限制失败: " + err.Error())
 				abortWithOpenAiMessage(c, http.StatusInternalServerError, i18n.T(c, i18n.MsgRateLimitCheckFailed))
 				return
 			}

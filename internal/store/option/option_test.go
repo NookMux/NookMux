@@ -55,7 +55,9 @@ func TestLoadOptionsMigratesToolBillingRulesAndRefreshesRuntimeConfig(t *testing
 		t.Fatalf("insert legacy option: %v", err)
 	}
 
-	loadOptionsFromDatabase()
+	if err := loadOptionsFromDatabase(); err != nil {
+		t.Fatalf("loadOptionsFromDatabase: %v", err)
+	}
 
 	price, ok := operation.GetToolBillingPrice("web_search", map[string]string{
 		"model":    "gpt-4o",
