@@ -18,7 +18,8 @@ import (
 // FaultError 是故障注入让语句失败时返回的错误。
 var FaultError = errors.New("注入的数据库错误")
 
-// OpenTestDB 用临时文件上的 SQLite 库替换主库与日志库句柄，按 models 建表。
+// OpenTestDB 用临时文件上的 SQLite 库替换主库与日志库句柄（两者是同一个句柄，与日志库未单独配置时
+// 的生产状态一致），按 models 建表。
 // 替换句柄前排空后台任务，之前用例留下的后台协程不会再用到被替换下去的句柄；
 // 测试结束时排空后台任务、关闭连接，并复原各句柄。
 func OpenTestDB(t testing.TB, models ...any) {
@@ -26,19 +27,21 @@ func OpenTestDB(t testing.TB, models ...any) {
 
 	runtime.WaitRelayTasks()
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "test.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "test.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开 SQLite 测试库失败: %v", err)
 	}
-	if err := handle.AutoMigrate(models...); err != nil {
+	if err := db.AutoMigrate(models...); err != nil {
 		t.Fatalf("迁移 SQLite 测试库失败: %v", err)
 	}
-	dbstore.DB, dbstore.LOG_DB = dbstore.NewHandle(handle, dialect.SQLite), dbstore.NewHandle(handle, dialect.SQLite)
+	// 日志库没有单独配置时，生产里的两个句柄是同一个指针。
+	handle := dbstore.NewHandle(db, dialect.SQLite)
+	dbstore.DB, dbstore.LOG_DB = handle, handle
 	disableCache(t)
 
 	t.Cleanup(func() {
 		runtime.WaitRelayTasks()
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB, dbstore.LOG_DB = previousDB, previousLogDB
