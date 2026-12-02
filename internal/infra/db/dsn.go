@@ -101,6 +101,21 @@ func NormalizeMySQLDsn(dsn string) (string, error) {
 	return cfg.FormatDSN(), nil
 }
 
+// maskedDsnPassword 是驱动 DSN 里的口令被遮蔽后写回的占位文本。
+const maskedDsnPassword = "***"
+
+// MaskMySQLDsnPassword 把 go-sql-driver 形态 MySQL DSN 里的口令换成 ***，用户名、地址、库名
+// 与连接参数保持原样，供审计与日志输出连接串时使用。DSN 无法按驱动语义解析、或其中没有口令时
+// 原样返回。
+func MaskMySQLDsnPassword(dsn string) string {
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil || cfg.Passwd == "" {
+		return dsn
+	}
+	cfg.Passwd = maskedDsnPassword
+	return cfg.FormatDSN()
+}
+
 // SQLite 驱动 DSN 的连接参数，含义见 NormalizeSQLiteDsn。
 const (
 	sqliteBusyTimeoutMs = 30000

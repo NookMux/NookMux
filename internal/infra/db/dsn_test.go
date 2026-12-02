@@ -395,3 +395,23 @@ func TestNormalizeSQLiteDsnDriverParams(t *testing.T) {
 		}
 	})
 }
+
+func TestMaskMySQLDsnPassword(t *testing.T) {
+	tests := []struct {
+		name string
+		dsn  string
+		want string
+	}{
+		{name: "口令换成占位文本", dsn: "user:secret@tcp(127.0.0.1:3306)/nookmux?parseTime=true", want: "user:***@tcp(127.0.0.1:3306)/nookmux?parseTime=true"},
+		{name: "没有口令时原样返回", dsn: "user@tcp(127.0.0.1:3306)/nookmux", want: "user@tcp(127.0.0.1:3306)/nookmux"},
+		{name: "无法解析时原样返回", dsn: "not a dsn", want: "not a dsn"},
+		{name: "空串原样返回", dsn: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MaskMySQLDsnPassword(tt.dsn); got != tt.want {
+				t.Fatalf("MaskMySQLDsnPassword(%q) = %q, want %q", tt.dsn, got, tt.want)
+			}
+		})
+	}
+}

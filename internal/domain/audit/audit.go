@@ -7,11 +7,11 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config/operation"
+	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/audit"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
-	"github.com/go-sql-driver/mysql"
 )
 
 // sensitiveFieldSuffixes 字段名包含这些子串（小写匹配）时需要脱敏。
@@ -43,8 +43,9 @@ func isSensitiveField(fieldName string) bool {
 const maskedPasswordPlaceholder = "***"
 
 // MaskCredential 遮蔽字符串中 DSN 或带凭据 URL 的口令部分，供审计链路在字段名
-// 之外按值兜底识别凭据。识别与解析分别使用 net/url（scheme://user:pass@host 形态）
-// 和 go-sql-driver/mysql（user:pass@tcp(host:port)/db 形态），不使用正则。
+// 之外按值兜底识别凭据。带凭据的 URL（scheme://user:pass@host 形态）用 net/url 解析；
+// go-sql-driver 形态的 MySQL DSN（user:pass@tcp(host:port)/db）由 internal/infra/db
+// 的 MaskMySQLDsnPassword 按驱动的语义解析。不使用正则。
 // 口令替换为 ***，scheme、用户名、主机、端口等非敏感骨架保留以便审计排查；
 // 非上述形态的输入原样返回。
 func MaskCredential(raw string) string {
@@ -58,7 +59,7 @@ func MaskCredential(raw string) string {
 	if !strings.Contains(raw, "@") {
 		return raw
 	}
-	return maskDriverDSNPassword(raw)
+	return infradb.MaskMySQLDsnPassword(raw)
 }
 
 // maskCredentialURLPassword 遮蔽 URL userinfo 中的口令，用户名与无口令形态原样返回。
@@ -92,17 +93,6 @@ func maskCredentialURLPassword(raw string) string {
 		return raw
 	}
 	return raw[:authorityStart+colon+1] + maskedPasswordPlaceholder + raw[authorityStart+at:]
-}
-
-// maskDriverDSNPassword 遮蔽 go-sql-driver 形态 MySQL DSN 的口令部分；
-// 无法按驱动语义解析或不含口令时原样返回。
-func maskDriverDSNPassword(raw string) string {
-	cfg, err := mysql.ParseDSN(raw)
-	if err != nil || cfg.Passwd == "" {
-		return raw
-	}
-	cfg.Passwd = maskedPasswordPlaceholder
-	return cfg.FormatDSN()
 }
 
 // RecordAudit 记录审计日志。
