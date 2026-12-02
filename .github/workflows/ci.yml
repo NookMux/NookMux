@@ -113,7 +113,9 @@ jobs:
       - name: Go mod tidy check
         run: go mod tidy -diff
 
-      # 门禁 errcheck / ineffassign / unused / staticcheck(SA+S)，配置见 .golangci.yml
+      # 门禁 errcheck / ineffassign / unused / staticcheck(SA+S) / depguard，配置见 .golangci.yml。
+      # depguard 是守门规则 A1 的第二道防线：internal/store 之外的非测试代码不得导入 GORM、数据库驱动
+      # 与 database/sql；第一道是 internal/store/storetest/boundary_test.go 的守门测试。
       - name: Golangci lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:

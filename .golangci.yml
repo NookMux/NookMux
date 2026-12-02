@@ -1,10 +1,12 @@
 # golangci-lint v2 配置。
 #
 # 门禁范围与 .github/workflows/ci.yml 的 Golangci lint 步骤注释声明的契约保持一致：
-#   errcheck / ineffassign / unused / staticcheck(SA+S)
+#   errcheck / ineffassign / unused / staticcheck(SA+S) / depguard
 #   - staticcheck 收窄为 SA（正确性）与 S（简化建议）两族，禁用 QF/ST 快修类
 #     （QF1003 tagged switch、QF1008 内嵌字段选择器、ST1017 Yoda 条件等风格化
 #     建议不属于本门禁契约，避免噪声淹没真实问题）。
+#   - depguard 是守门规则 A1 的第二道防线（第一道是 internal/store/storetest/boundary_test.go
+#     的守门测试）：internal/store 之外的非测试代码不得导入 GORM、数据库驱动与 database/sql。
 #   - exclusions.presets 启用官方 std-error-handling 预设：仅放行约定俗成的
 #     忽略点（io.Closer 的 Close、fmt.Fprint*、os.Remove 等标准库错误处理惯例），
 #     不放行任何业务写路径的错误忽略。
@@ -25,6 +27,7 @@ linters:
     - ineffassign
     - staticcheck
     - unused
+    - depguard
 
   settings:
     staticcheck:
@@ -32,6 +35,40 @@ linters:
         - all
         - -ST*
         - -QF*
+
+    # A1：internal/store 之外的非测试代码不得导入 GORM、数据库驱动与 database/sql（数据库访问经
+    # internal/store 的资源包与 dbstore 的白名单）。文件按绝对路径匹配：排除测试文件、
+    # internal/store 自身，以及例外清单里的三个路径；deny 的 pkg 是导入路径前缀，与守门测试的
+    # driverImportPrefixes 一致。
+    depguard:
+      rules:
+        no-database-imports-outside-store:
+          files:
+            - $all
+            - "!$test"
+            - "!**/internal/store/**"
+            - "!**/internal/infra/db/**"
+            - "!**/internal/httpapi/controller/testsupport/**"
+            - "!**/internal/infra/redis/redis.go"
+          deny:
+            - pkg: database/sql
+              desc: &a1 "A1：internal/store 之外的非测试代码不得导入 GORM、数据库驱动与 database/sql"
+            - pkg: gorm.io/
+              desc: *a1
+            - pkg: github.com/glebarez/
+              desc: *a1
+            - pkg: modernc.org/sqlite
+              desc: *a1
+            - pkg: github.com/go-sql-driver/mysql
+              desc: *a1
+            - pkg: github.com/jackc/pgx
+              desc: *a1
+            - pkg: github.com/godoes/
+              desc: *a1
+            - pkg: gitcode.com/opengauss/
+              desc: *a1
+            - pkg: github.com/lib/pq
+              desc: *a1
 
   exclusions:
     # 标准库错误处理惯例（Close / Fprint / Remove 等）不阻塞门禁。
