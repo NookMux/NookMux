@@ -272,6 +272,35 @@ func TestLiveTopUpOrderByTradeNo(t *testing.T) {
 		}
 	})
 
+	// % 在订单号里匹配任意长度的字符：夹在两段文字之间、或后面还跟着文字时都生效；下划线按字面比较。
+	t.Run("订单号里 % 作为通配符仍然生效", func(t *testing.T) {
+		orders, total, err := topupstore.SearchUserTopUps(userId, "live-%-alipay", pageInfo())
+		if err != nil {
+			t.Fatalf("SearchUserTopUps 失败: %v", err)
+		}
+		// 订单号 live-manual-alipay 与 live-epay-alipay；id 倒序，即写入顺序的逆序。
+		if want := []string{tradeManual, tradeEpay}; !slices.Equal(topUpTradeNos(orders), want) || total != int64(len(want)) {
+			t.Fatalf("搜索结果 = %q, total = %d, want %q", topUpTradeNos(orders), total, want)
+		}
+
+		// 订单号里没有下划线：下划线按字面比较时什么也匹配不到。
+		orders, total, err = topupstore.SearchUserTopUps(userId, "live-manual-alipa_", pageInfo())
+		if err != nil {
+			t.Fatalf("SearchUserTopUps 失败: %v", err)
+		}
+		if len(orders) != 0 || total != 0 {
+			t.Fatalf("下划线按字面比较的搜索结果 = %q, total = %d, want 空", topUpTradeNos(orders), total)
+		}
+
+		all, total, err := topupstore.SearchAllTopUps("live-re%ge%", pageInfo())
+		if err != nil {
+			t.Fatalf("SearchAllTopUps 失败: %v", err)
+		}
+		if want := []string{tradeRecharge}; !slices.Equal(topUpTradeNos(all), want) || total != int64(len(want)) {
+			t.Fatalf("搜索结果 = %q, total = %d, want %q", topUpTradeNos(all), total, want)
+		}
+	})
+
 	t.Run("订单列表", func(t *testing.T) {
 		mine, total, err := topupstore.GetUserTopUps(userId, pageInfo())
 		if err != nil {

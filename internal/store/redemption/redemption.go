@@ -48,9 +48,9 @@ func GetAllRedemptions(startIdx int, num int) ([]*Redemption, int64, error) {
 	return redemptions, total, nil
 }
 
-// SearchRedemptions 按关键词搜索未软删除的兑换码：关键词是整数时按 id 精确或名称前缀
-// 匹配，否则按名称前缀匹配，结果按 id 倒序。总数与当前页各是一条独立的查询，不开事务，
-// 读取不占用写锁。
+// SearchRedemptions 按关键词搜索未软删除的兑换码：关键词是整数时按 id 精确或名称前缀匹配，否则按名称前缀
+// 匹配；名称按字面前缀匹配，关键字里的 % 与 _ 不作通配符。结果按 id 倒序。总数与当前页各是一条独立的查询，
+// 不开事务，读取不占用写锁。
 func SearchRedemptions(keyword string, startIdx int, num int) ([]*Redemption, int64, error) {
 	var redemptions []*Redemption
 	var total int64
@@ -58,11 +58,12 @@ func SearchRedemptions(keyword string, startIdx int, num int) ([]*Redemption, in
 	// Build query based on keyword type
 	query := dbstore.DB.Model(&Redemption{})
 
+	prefix := dbstore.EscapeLike(keyword) + "%"
 	// Only try to convert to ID if the string represents a valid integer
 	if id, err := strconv.Atoi(keyword); err == nil {
-		query = query.Where("id = ? OR name LIKE ?", id, keyword+"%")
+		query = query.Where("id = ? OR name LIKE ? ESCAPE '!'", id, prefix)
 	} else {
-		query = query.Where("name LIKE ?", keyword+"%")
+		query = query.Where("name LIKE ? ESCAPE '!'", prefix)
 	}
 
 	if err := query.Count(&total).Error; err != nil {
@@ -94,10 +95,10 @@ func Redeem(key string, userId int) (quota int, err error) {
 	}
 	redemption := &Redemption{}
 
-	keyCol := dbstore.CommonKeyCol
 	common.RandomSleep()
 	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(keyCol+" = ?", key).First(redemption).Error
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: key}).First(redemption).Error
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return errors.New("无效的兑换码")
 		}
@@ -149,6 +150,25 @@ func Redeem(key string, userId int) (quota int, err error) {
 func (redemption *Redemption) Insert() error {
 	err := dbstore.DB.Create(redemption).Error
 	return err
+}
+
+// CreateRedemptions 在同一个事务里逐条写入这一批兑换码，整批成功或整批回滚。返回它们的密钥，顺序与
+// redemptions 一致。
+func CreateRedemptions(redemptions []*Redemption) ([]string, error) {
+	keys := make([]string, 0, len(redemptions))
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		for _, redemption := range redemptions {
+			if err := tx.Create(redemption).Error; err != nil {
+				return err
+			}
+			keys = append(keys, redemption.Key)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 
 func (redemption *Redemption) SelectUpdate() error {

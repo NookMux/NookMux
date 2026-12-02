@@ -14,11 +14,11 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/log"
 	"github.com/NookMux/NookMux/internal/infra/passwordcrypto"
 	"github.com/NookMux/NookMux/internal/infra/security"
+	"github.com/NookMux/NookMux/internal/store/account"
 	"github.com/NookMux/NookMux/internal/store/audit"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
-	"github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/redemption"
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/NookMux/NookMux/internal/store/twofa"
@@ -427,9 +427,7 @@ func GenerateAccessToken(c *gin.Context) {
 		return
 	}
 
-	// 查重使用独立对象，避免把当前用户快照覆盖成撞号记录。
-	var conflict userstore.User
-	taken, err := dbstore.RecordExist(dbstore.DB.Where("access_token = ?", key).First(&conflict).Error)
+	taken, err := userstore.IsAccessTokenTaken(key)
 	if err != nil {
 		common.SysError("failed to check access token conflict: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
@@ -662,18 +660,7 @@ func UpdateUser(c *gin.Context) {
 	}
 	updatePassword := updatedUser.Password != ""
 	// 资料写入与重置口令时的凭证版本号递增在同一个事务里完成，任一步失败整体回滚。
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if editErr := updatedUser.EditTx(tx, updatePassword); editErr != nil {
-			return fmt.Errorf("edit user failed: %w", editErr)
-		}
-		if updatePassword {
-			if bumpErr := userstore.BumpAuthVersionTx(tx, updatedUser.Id); bumpErr != nil {
-				return fmt.Errorf("failed to bump auth version after admin password reset: %w", bumpErr)
-			}
-		}
-		return nil
-	})
-	if err != nil {
+	if err := updatedUser.Edit(updatePassword); err != nil {
 		respondUserMissingOrDatabaseError(c, "failed to edit user", err)
 		return
 	}
@@ -734,18 +721,7 @@ func UpdateSelf(c *gin.Context) {
 		return
 	}
 	// 资料写入与改密时的凭证版本号递增在同一个事务里完成，任一步失败整体回滚。
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if updateErr := cleanUser.UpdateTx(tx, updatePassword); updateErr != nil {
-			return fmt.Errorf("update user failed: %w", updateErr)
-		}
-		if updatePassword {
-			if bumpErr := userstore.BumpAuthVersionTx(tx, cleanUser.Id); bumpErr != nil {
-				return fmt.Errorf("failed to bump auth version after self password change: %w", bumpErr)
-			}
-		}
-		return nil
-	})
-	if err != nil {
+	if err := cleanUser.UpdateSelf(updatePassword); err != nil {
 		common.SysError("failed to update user: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -802,19 +778,7 @@ func DeleteUser(c *gin.Context) {
 	}
 	// 同一事务内硬删除用户行及其全部认证数据（API 令牌、2FA、passkey），
 	// 消除孤儿凭据；随后统一失效缓存。
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if err := tokenstore.DeleteTokensByUserIdTx(tx, id); err != nil {
-			return err
-		}
-		if err := passkeystore.DeletePasskeyByUserIDTx(tx, id); err != nil {
-			return err
-		}
-		if err := twofastore.DeleteTwoFAByUserIdTx(tx, id); err != nil {
-			return err
-		}
-		return userstore.HardDeleteUserByIdTx(tx, id)
-	})
-	if err != nil {
+	if err := accountstore.HardDeleteUserWithCredentials(id); err != nil {
 		common.SysError("failed to hard delete user: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -845,7 +809,7 @@ func DeleteSelf(c *gin.Context) {
 		return
 	}
 
-	if err := userstore.SoftDeleteUserByIdTx(dbstore.DB, id); err != nil {
+	if err := userstore.SoftDeleteUserById(id); err != nil {
 		common.SysError("failed to delete user: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
@@ -932,18 +896,15 @@ func ManageUser(c *gin.Context) {
 		httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	user := userstore.User{
-		Id: req.Id,
-	}
-	// Fill attributes
-	exists, err := dbstore.RecordExist(dbstore.DB.Unscoped().Where(&user).First(&user).Error)
+	// 读出整行（含已软删除的用户）：随后要用它的角色、备注与额度。
+	user, err := userstore.GetUserByIdUnscoped(req.Id)
 	if err != nil {
+		if errors.Is(err, dbstore.ErrNotFound) {
+			httpapi.ApiErrorI18n(c, i18n.MsgUserNotExists)
+			return
+		}
 		common.SysError("failed to get user by id: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
-		return
-	}
-	if !exists {
-		httpapi.ApiErrorI18n(c, i18n.MsgUserNotExists)
 		return
 	}
 	myRole := c.GetInt("role")
@@ -979,16 +940,7 @@ func ManageUser(c *gin.Context) {
 		}
 		// 递增凭证版本号与软删除在同一个事务里完成，任一步失败整体回滚。凭证版本号先于软删除写入：
 		// 用户行被软删除之后，带软删除条件的更新不再命中它。
-		err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-			if bumpErr := userstore.BumpAuthVersionTx(tx, user.Id); bumpErr != nil {
-				return fmt.Errorf("failed to bump auth version for user deletion: %w", bumpErr)
-			}
-			if deleteErr := userstore.SoftDeleteUserByIdTx(tx, user.Id); deleteErr != nil {
-				return fmt.Errorf("delete user failed: %w", deleteErr)
-			}
-			return nil
-		})
-		if err != nil {
+		if err := userstore.SoftDeleteUserByIdAndBumpAuthVersion(user.Id); err != nil {
 			common.SysError("failed to delete user: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 			return
@@ -1038,7 +990,7 @@ func ManageUser(c *gin.Context) {
 				httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 				return
 			}
-			if err := userstore.IncreaseUserQuotaTx(dbstore.DB, user.Id, req.Value); err != nil {
+			if err := userstore.AddUserQuota(user.Id, req.Value); err != nil {
 				common.SysError("failed to increase user quota: " + err.Error())
 				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 				return
@@ -1049,7 +1001,7 @@ func ManageUser(c *gin.Context) {
 				httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 				return
 			}
-			if err := userstore.DecreaseUserQuotaTx(dbstore.DB, user.Id, req.Value); err != nil {
+			if err := userstore.SubtractUserQuota(user.Id, req.Value); err != nil {
 				common.SysError("failed to decrease user quota: " + err.Error())
 				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 				return
@@ -1061,7 +1013,7 @@ func ManageUser(c *gin.Context) {
 				httpapi.ApiErrorI18n(c, i18n.MsgInvalidParams)
 				return
 			}
-			if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", user.Id).Update("quota", req.Value).Error; err != nil {
+			if err := userstore.OverrideUserQuota(user.Id, req.Value); err != nil {
 				common.SysError("failed to override user quota: " + err.Error())
 				httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 				return
@@ -1091,7 +1043,7 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 
-	if err := user.UpdateTx(dbstore.DB, false); err != nil {
+	if err := user.Update(); err != nil {
 		respondUserMissingOrDatabaseError(c, "failed to update user", err)
 		return
 	}
@@ -1157,13 +1109,13 @@ func EmailBind(c *gin.Context) {
 		return
 	}
 	// 只写邮箱列：绑定的并发封禁/降权/配额变更不可能被旧快照回滚。
-	var statusCheck userstore.User
-	if err := dbstore.DB.Select("id", "status").Where("id = ?", id).First(&statusCheck).Error; err != nil {
+	status, err := userstore.GetUserStatusById(id)
+	if err != nil {
 		common.SysError("failed to load user status during email bind: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
-	if statusCheck.Status != common.UserStatusEnabled {
+	if status != common.UserStatusEnabled {
 		session.Clear()
 		if err := session.Save(); err != nil {
 			common.SysError("clear session of disabled user during email bind failed: " + err.Error())

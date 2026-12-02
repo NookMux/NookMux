@@ -7,7 +7,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/audit"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/redemption"
 	"github.com/NookMux/NookMux/internal/store/user"
@@ -124,26 +123,19 @@ func AddRedemption(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": msg})
 		return
 	}
-	var keys []string
-	// 使用事务保证原子性：整批成功或整批回滚，避免部分写入导致数据不一致
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		for i := 0; i < redemption.Count; i++ {
-			key := common.GetUUID()
-			cleanRedemption := redemptionstore.Redemption{
-				UserId:      c.GetInt("id"),
-				Name:        redemption.Name,
-				Key:         key,
-				CreatedTime: common.GetTimestamp(),
-				Quota:       redemption.Quota,
-				ExpiredTime: redemption.ExpiredTime,
-			}
-			if err := tx.Create(&cleanRedemption).Error; err != nil {
-				return err
-			}
-			keys = append(keys, key)
-		}
-		return nil
-	})
+	// 整批兑换码在同一个事务里写入：整批成功或整批回滚，避免部分写入导致数据不一致。
+	batch := make([]*redemptionstore.Redemption, 0, redemption.Count)
+	for i := 0; i < redemption.Count; i++ {
+		batch = append(batch, &redemptionstore.Redemption{
+			UserId:      c.GetInt("id"),
+			Name:        redemption.Name,
+			Key:         common.GetUUID(),
+			CreatedTime: common.GetTimestamp(),
+			Quota:       redemption.Quota,
+			ExpiredTime: redemption.ExpiredTime,
+		})
+	}
+	keys, err := redemptionstore.CreateRedemptions(batch)
 	if err != nil {
 		common.SysError("failed to batch insert redemptions: " + err.Error())
 		c.JSON(http.StatusOK, gin.H{

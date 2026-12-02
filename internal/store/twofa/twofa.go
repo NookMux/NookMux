@@ -189,6 +189,24 @@ func CreateBackupCodes(userId int, codes []string) error {
 	})
 }
 
+// ErrBackupCodesSaveFailed 表示替换备用码的那一步写不进库；错误里同时带着数据库的原因，用 errors.Is 判定。
+var ErrBackupCodesSaveFailed = errors.New("保存备用码失败")
+
+// CreateBackupCodesAndBumpAuthVersion 用新的备用码 codes 替换用户 userId 现有的备用码，并让该用户的既有会话失效：
+// 两步在同一个事务里完成，任一步失败整体回滚，原有的备用码保持可用。备用码写不进库时返回的错误包含
+// ErrBackupCodesSaveFailed。不触碰缓存，用户缓存在事务提交之后由调用方失效。
+func CreateBackupCodesAndBumpAuthVersion(userId int, codes []string) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := CreateBackupCodesTx(tx, userId, codes); err != nil {
+			return fmt.Errorf("%w: %w", ErrBackupCodesSaveFailed, err)
+		}
+		if err := userstore.BumpAuthVersionTx(tx, userId); err != nil {
+			return fmt.Errorf("failed to bump auth version after regenerating backup codes: %w", err)
+		}
+		return nil
+	})
+}
+
 // CreateBackupCodesTx 在 tx 内用新的备用码 codes 替换用户 userId 现有的备用码。调用方把随这一步生效的其它写入
 // 放进同一个事务：事务回滚时原有的备用码保持可用。
 func CreateBackupCodesTx(tx *dbstore.Handle, userId int, codes []string) error {
@@ -279,6 +297,22 @@ func DisableTwoFATx(tx *dbstore.Handle, userId int) error {
 	}
 
 	return twoFA.deleteTx(tx)
+}
+
+// DisableTwoFAAndBumpAuthVersion 禁用用户 userId 的 2FA 并让该用户的既有会话失效：删除 2FA 设置与全部备用码记录、
+// 递增凭证版本号在同一个事务里完成，任一步失败整体回滚，2FA 保持启用。用户没有 2FA 设置时返回
+// ErrTwoFANotEnabled。bumpFailure 是凭证版本号写不进库时错误里说明这一步的文字。不触碰缓存，用户缓存在事务
+// 提交之后由调用方失效。
+func DisableTwoFAAndBumpAuthVersion(userId int, bumpFailure string) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := DisableTwoFATx(tx, userId); err != nil {
+			return fmt.Errorf("disable twofa failed: %w", err)
+		}
+		if err := userstore.BumpAuthVersionTx(tx, userId); err != nil {
+			return fmt.Errorf("%s: %w", bumpFailure, err)
+		}
+		return nil
+	})
 }
 
 // Enable 启用2FA，同时清零失败次数、解除锁定；写入成功后本对象随之更新。

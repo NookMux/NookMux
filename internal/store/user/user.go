@@ -168,8 +168,8 @@ func SearchUsers(keyword string, group string, status string, startIdx int, num 
 	return SearchUsersAdvanced(keyword, "", "", "", "", status, "", group, startIdx, num)
 }
 
-// SearchUsersAdvanced 按用户名、显示名、邮箱、第三方账号模糊匹配，并按状态、角色、分组
-// 过滤，结果含软删除用户、按 id 倒序。总数与当前页各是一条独立的查询，不开事务，
+// SearchUsersAdvanced 按用户名、显示名、邮箱、第三方账号做字面子串匹配（关键字里的 % 与 _ 不作通配符），
+// 并按状态、角色、分组过滤，结果含软删除用户、按 id 倒序。总数与当前页各是一条独立的查询，不开事务，
 // 读取不占用写锁。
 func SearchUsersAdvanced(username, displayName, email, linuxDoId, githubId, status, role, group string, startIdx, num int) ([]*User, int64, error) {
 	var users []*User
@@ -178,19 +178,19 @@ func SearchUsersAdvanced(username, displayName, email, linuxDoId, githubId, stat
 	query := dbstore.DB.Unscoped().Model(&User{})
 
 	if username != "" {
-		query = query.Where("username LIKE ?", "%"+username+"%")
+		query = query.Where(dbstore.Contains(clause.Column{Name: "username"}, username))
 	}
 	if displayName != "" {
-		query = query.Where("display_name LIKE ?", "%"+displayName+"%")
+		query = query.Where(dbstore.Contains(clause.Column{Name: "display_name"}, displayName))
 	}
 	if email != "" {
-		query = query.Where("email LIKE ?", "%"+email+"%")
+		query = query.Where(dbstore.Contains(clause.Column{Name: "email"}, email))
 	}
 	if linuxDoId != "" {
-		query = query.Where("linux_do_id LIKE ?", "%"+linuxDoId+"%")
+		query = query.Where(dbstore.Contains(clause.Column{Name: "linux_do_id"}, linuxDoId))
 	}
 	if githubId != "" {
-		query = query.Where("github_id LIKE ?", "%"+githubId+"%")
+		query = query.Where(dbstore.Contains(clause.Column{Name: "github_id"}, githubId))
 	}
 
 	switch status {
@@ -209,7 +209,7 @@ func SearchUsersAdvanced(username, displayName, email, linuxDoId, githubId, stat
 	}
 
 	if group != "" {
-		query = query.Where(dbstore.CommonGroupCol+" = ?", group)
+		query = query.Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: group})
 	}
 
 	if err := query.Count(&total).Error; err != nil {
@@ -235,6 +235,23 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 		err = dbstore.DB.Omit("password", "access_token").First(&user, "id = ?", id).Error
 	}
 	return &user, err
+}
+
+// GetUserByIdUnscoped 按主键读出用户整行，已软删除的用户同样读得到。没有这一行时返回 dbstore.ErrNotFound，
+// 其余数据库错误原样返回。
+func GetUserByIdUnscoped(id int) (User, error) {
+	user := User{Id: id}
+	err := dbstore.DB.Unscoped().Where(&user).First(&user).Error
+	return user, err
+}
+
+// GetUserStatusById 按主键读出未软删除用户的状态。用户不存在时返回 dbstore.ErrNotFound，其余数据库错误原样返回。
+func GetUserStatusById(id int) (int, error) {
+	var user User
+	if err := dbstore.DB.Select("id", "status").Where("id = ?", id).First(&user).Error; err != nil {
+		return 0, err
+	}
+	return user.Status, nil
 }
 
 func GetUserIdByAffCode(affCode string) (int, error) {
@@ -282,35 +299,21 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 		return i18n.NewError(i18n.MsgUserTransferMinQuota, map[string]any{"Min": log.LogQuota(int(common.QuotaPerUnit))})
 	}
 
-	// 开始数据库事务
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
-	defer tx.Rollback() // 确保在函数退出时事务能回滚
+	// 加锁读出当前行再写入：行锁保证并发划转不会覆盖彼此的余额，任一步失败整体回滚。
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, user.Id).Error; err != nil {
+			return err
+		}
 
-	// 加锁查询用户以确保数据一致性
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, user.Id).Error
-	if err != nil {
-		return err
-	}
+		// 在行锁内检查用户的邀请剩余额度是否足够
+		if user.AffQuota < quota {
+			return i18n.NewError(i18n.MsgUserTransferInsufficientAffQuota)
+		}
 
-	// 再次检查用户的AffQuota是否足够
-	if user.AffQuota < quota {
-		return i18n.NewError(i18n.MsgUserTransferInsufficientAffQuota)
-	}
-
-	// 更新用户额度
-	user.AffQuota -= quota
-	user.Quota += quota
-
-	// 保存用户状态
-	if err := tx.Save(user).Error; err != nil {
-		return err
-	}
-
-	// 提交事务
-	return tx.Commit().Error
+		user.AffQuota -= quota
+		user.Quota += quota
+		return tx.Save(user).Error
+	})
 }
 
 // RegistrationRewards 是一次建号发放的注册赠送：新用户注册赠送的额度随用户行写入，邀请码赠送发给
@@ -453,6 +456,45 @@ func (user *User) GrantRegistrationRewardsTx(tx *dbstore.Handle, inviterId int) 
 	return rewards, rewards.grantTx(tx, user.Id, inviterId)
 }
 
+// InsertWithOAuthBinding 建号、绑定第三方账号并发放注册赠送。用户行、两个第三方绑定列、邀请码赠送与邀请奖励
+// 在同一个事务里写入，任一步失败整体回滚。githubID 与 linuxDOID 是两个第三方绑定列的写入值，不绑定的那一个
+// 传空串。返回这次建号的注册赠送，事务提交之后经它的 RecordLogs 写下赠送日志。
+func (user *User) InsertWithOAuthBinding(githubID, linuxDOID string, inviterId int) (RegistrationRewards, error) {
+	var rewards RegistrationRewards
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := user.InsertWithTx(tx, inviterId); err != nil {
+			return err
+		}
+		if err := bindOAuthIDsTx(tx, user.Id, githubID, linuxDOID); err != nil {
+			return err
+		}
+		granted, err := user.GrantRegistrationRewardsTx(tx, inviterId)
+		if err != nil {
+			return err
+		}
+		rewards = granted
+		return nil
+	})
+	if err != nil {
+		return RegistrationRewards{}, err
+	}
+	return rewards, nil
+}
+
+// BindOAuthIDs 把用户 userId 的两个第三方绑定列写成 githubID 与 linuxDOID：两个值在同一条更新里写入，不带用户快照，
+// 并发的封禁、降权与配额变更不可能被旧快照回滚。
+func BindOAuthIDs(userId int, githubID, linuxDOID string) error {
+	return bindOAuthIDsTx(dbstore.DB, userId, githubID, linuxDOID)
+}
+
+// bindOAuthIDsTx 在 h 上把用户 userId 的两个第三方绑定列写成 githubID 与 linuxDOID。
+func bindOAuthIDsTx(h *dbstore.Handle, userId int, githubID, linuxDOID string) error {
+	return h.Model(&User{Id: userId}).Updates(map[string]interface{}{
+		"github_id":   githubID,
+		"linux_do_id": linuxDOID,
+	}).Error
+}
+
 // InsertBannedPlaceholder inserts an admin pre-created, already-banned placeholder user
 // (used by /api/user/ban to block OAuth identifiers of users who never logged in).
 // Unlike Insert/InsertWithTx it grants no new-user quota and writes no bonus logs.
@@ -562,6 +604,29 @@ func (user *User) UpdateTx(tx *dbstore.Handle, updatePassword bool) error {
 		Updates(newUser).Error
 }
 
+// Update 按本对象写入用户行，口令取本对象里的值、不做哈希。先读出当前行、再更新，两条语句各自提交、不开
+// 事务；行读不出来（不存在或查询出错）就不更新，用户不存在时返回 dbstore.ErrNotFound。不触碰缓存，用户缓存
+// 与令牌缓存在写入成功之后由调用方失效。
+func (user *User) Update() error {
+	return user.UpdateTx(dbstore.DB, false)
+}
+
+// UpdateSelf 修改用户自己的资料，并在 updatePassword 为 true 时让既有会话失效：资料与新口令的写入、凭证版本号的
+// 递增在同一个事务里完成，任一步失败整体回滚。不触碰缓存，用户缓存在事务提交之后由调用方失效。
+func (user *User) UpdateSelf(updatePassword bool) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := user.UpdateTx(tx, updatePassword); err != nil {
+			return fmt.Errorf("update user failed: %w", err)
+		}
+		if updatePassword {
+			if err := BumpAuthVersionTx(tx, user.Id); err != nil {
+				return fmt.Errorf("failed to bump auth version after self password change: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
 // EditTx 在 tx 内按管理员提交的资料更新用户：写入用户名、显示名、分组、额度与备注，
 // updatePassword 为 true 时先把新口令做 bcrypt 哈希并一同写入。不触碰缓存；调用方把随这次写入
 // 一同生效的其它写入（重置口令时递增凭证版本号）放进同一个事务，用户缓存在事务提交之后由
@@ -594,6 +659,23 @@ func (user *User) EditTx(tx *dbstore.Handle, updatePassword bool) error {
 	return tx.Model(user).Updates(updates).Error
 }
 
+// Edit 按管理员提交的资料更新用户，并在 updatePassword 为 true 时让该用户的既有会话失效：资料与新口令的写入、
+// 凭证版本号的递增在同一个事务里完成，任一步失败整体回滚。不触碰缓存，用户缓存与令牌缓存在事务提交之后由
+// 调用方失效。用户不存在时返回包裹 dbstore.ErrNotFound 的错误。
+func (user *User) Edit(updatePassword bool) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := user.EditTx(tx, updatePassword); err != nil {
+			return fmt.Errorf("edit user failed: %w", err)
+		}
+		if updatePassword {
+			if err := BumpAuthVersionTx(tx, user.Id); err != nil {
+				return fmt.Errorf("failed to bump auth version after admin password reset: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
 // SoftDeleteUserByIdTx 在 tx 内软删除用户行，不触碰缓存。调用方把随这次删除一同生效的其它写入放进
 // 同一个事务，缓存与令牌缓存在事务提交之后由调用方失效。
 func SoftDeleteUserByIdTx(tx *dbstore.Handle, id int) error {
@@ -601,6 +683,26 @@ func SoftDeleteUserByIdTx(tx *dbstore.Handle, id int) error {
 		return errors.New("id 为空！")
 	}
 	return tx.Delete(&User{Id: id}).Error
+}
+
+// SoftDeleteUserById 软删除用户行，不开事务、不触碰缓存：缓存与令牌缓存在写入成功之后由调用方失效。
+func SoftDeleteUserById(id int) error {
+	return SoftDeleteUserByIdTx(dbstore.DB, id)
+}
+
+// SoftDeleteUserByIdAndBumpAuthVersion 删除用户并让该用户的既有会话失效：凭证版本号的递增与软删除在同一个
+// 事务里完成，任一步失败整体回滚。凭证版本号先于软删除写入：用户行被软删除之后，带软删除条件的更新不再
+// 命中它。不触碰缓存，缓存与令牌缓存在事务提交之后由调用方失效。
+func SoftDeleteUserByIdAndBumpAuthVersion(id int) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := BumpAuthVersionTx(tx, id); err != nil {
+			return fmt.Errorf("failed to bump auth version for user deletion: %w", err)
+		}
+		if err := SoftDeleteUserByIdTx(tx, id); err != nil {
+			return fmt.Errorf("delete user failed: %w", err)
+		}
+		return nil
+	})
 }
 
 // dummyLoginPassword 是哑哈希的固定占位口令，仅用于生成 dummyPasswordHash，
@@ -676,7 +778,7 @@ func (user *User) FillUserByGitHubId() error {
 
 // IsEmailAlreadyTaken 报告邮箱是否已被占用，软删除的用户计入。查询出错时返回错误。
 func IsEmailAlreadyTaken(email string) (bool, error) {
-	return userExistsUnscoped("email = ?", email)
+	return userExistsUnscoped(clause.Eq{Column: clause.Column{Name: "email"}, Value: email})
 }
 
 // NormalizeEmail 统一邮箱规范形式（去首尾空白 + 小写）：六库默认大小写
@@ -761,7 +863,7 @@ func ResetUserPasswordByEmail(email string, password string) (int, error) {
 // IsGitHubIdAlreadyTaken 报告 GitHub 账号是否已被占用，软删除的用户计入。查询出错时
 // 返回错误。
 func IsGitHubIdAlreadyTaken(githubId string) (bool, error) {
-	return userExistsUnscoped("github_id = ?", githubId)
+	return userExistsUnscoped(clause.Eq{Column: clause.Column{Name: "github_id"}, Value: githubId})
 }
 
 func normalizeAccessToken(authorization string) string {
@@ -777,6 +879,12 @@ func normalizeAccessToken(authorization string) string {
 		return strings.TrimSpace(parts[1])
 	}
 	return authorization
+}
+
+// IsAccessTokenTaken 报告访问令牌 token 是否已被某个未软删除的用户占用。查询出错时返回错误。
+func IsAccessTokenTaken(token string) (bool, error) {
+	var user User
+	return dbstore.RecordExist(dbstore.DB.Where("access_token = ?", token).First(&user).Error)
 }
 
 func ValidateAccessToken(authorization string) (user *User, err error) {
@@ -856,7 +964,8 @@ func GetUserGroup(id int, fromDB bool) (group string, err error) {
 		// Don't return error - fall through to DB
 	}
 	fromDB = true
-	err = dbstore.DB.Model(&User{}).Where("id = ?", id).Select(dbstore.CommonGroupCol).Find(&group).Error
+	err = dbstore.DB.Model(&User{}).Where("id = ?", id).
+		Clauses(clause.Select{Columns: []clause.Column{{Name: "group"}}}).Find(&group).Error
 	if err != nil {
 		return "", err
 	}
@@ -956,6 +1065,24 @@ func DecreaseUserQuota(id int, quota int) (err error) {
 	return nil
 }
 
+// AddUserQuota 把 value 加到用户 id 的余额上，只写库、不开事务、不触碰缓存：用户缓存与令牌缓存由调用方在
+// 操作日志与审计日志之后失效一次。
+func AddUserQuota(id int, value int) error {
+	return IncreaseUserQuotaTx(dbstore.DB, id, value)
+}
+
+// SubtractUserQuota 从用户 id 的余额扣减 value，只写库、不开事务、不触碰缓存：用户缓存与令牌缓存由调用方在
+// 操作日志与审计日志之后失效一次。余额不足时不落库并返回 ErrUserQuotaNotEnough。
+func SubtractUserQuota(id int, value int) error {
+	return DecreaseUserQuotaTx(dbstore.DB, id, value)
+}
+
+// OverrideUserQuota 把用户 id 的余额写成 quota，只写库、不开事务、不触碰缓存：用户缓存与令牌缓存由调用方在
+// 操作日志与审计日志之后失效一次。
+func OverrideUserQuota(id int, quota int) error {
+	return dbstore.DB.Model(&User{}).Where("id = ?", id).Update("quota", quota).Error
+}
+
 func DeltaUpdateUserQuota(id int, delta int) (err error) {
 	if delta == 0 {
 		return nil
@@ -972,14 +1099,19 @@ func DeltaUpdateUserQuota(id int, delta int) (err error) {
 //	return email
 //}
 
-// GetRootUser 返回主键最小的未软删除的超级管理员；没有时返回未找到错误，其余数据库
-// 错误原样返回。
-func GetRootUser() (*User, error) {
+// FindRootUser 返回主键最小的未软删除的超级管理员；没有时返回 dbstore.ErrNotFound，其余数据库错误原样返回。
+func FindRootUser() (*User, error) {
 	var user *User
 	if err := dbstore.DB.Where("role = ?", common.RoleRootUser).First(&user).Error; err != nil {
 		return nil, err
 	}
 	return user, nil
+}
+
+// GetRootUser 返回主键最小的未软删除的超级管理员；没有时返回未找到错误，其余数据库
+// 错误原样返回。
+func GetRootUser() (*User, error) {
+	return FindRootUser()
 }
 
 func UpdateUserUsedQuotaAndRequestCount(id int, quota int) {
@@ -1076,7 +1208,7 @@ func GetUsernameById(id int, fromDB bool) (username string, err error) {
 // IsLinuxDOIdAlreadyTaken 报告 Linux.do 账号是否已被占用，软删除的用户计入。查询出错时
 // 返回错误。
 func IsLinuxDOIdAlreadyTaken(linuxDOId string) (bool, error) {
-	return userExistsUnscoped("linux_do_id = ?", linuxDOId)
+	return userExistsUnscoped(clause.Eq{Column: clause.Column{Name: "linux_do_id"}, Value: linuxDOId})
 }
 
 // FillUserByLinuxDOId 按 Linux.do 账号把未软删除的用户读入 user。用户不存在时返回
@@ -1088,10 +1220,9 @@ func (user *User) FillUserByLinuxDOId() error {
 	return dbstore.DB.Where("linux_do_id = ?", user.LinuxDOId).First(user).Error
 }
 
-// userExistsUnscoped 报告含软删除用户在内是否有行满足 query，查询出错时原样返回
-// 错误。
-func userExistsUnscoped(query string, arg any) (bool, error) {
-	result := dbstore.DB.Unscoped().Where(query, arg).Limit(1).Find(&User{})
+// userExistsUnscoped 报告含软删除用户在内是否有行满足 condition，查询出错时原样返回错误。
+func userExistsUnscoped(condition clause.Expression) (bool, error) {
+	result := dbstore.DB.Unscoped().Where(condition).Limit(1).Find(&User{})
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -1105,6 +1236,13 @@ func GetUsersByEmailUnscoped(email string) ([]User, error) {
 	var users []User
 	err := dbstore.DB.Unscoped().Where("email = ?", email).Find(&users).Error
 	return users, err
+}
+
+// CountUsersByEmailUnscoped 统计占用邮箱 email 的用户数，软删除的用户计入。查询出错时原样返回错误。
+func CountUsersByEmailUnscoped(email string) (int64, error) {
+	var count int64
+	err := dbstore.DB.Unscoped().Model(&User{}).Where("email = ?", email).Count(&count).Error
+	return count, err
 }
 
 func GetUsersByGitHubIdUnscoped(githubId string) ([]User, error) {
@@ -1122,7 +1260,7 @@ func GetUsersByLinuxDOIdUnscoped(linuxDOId string) ([]User, error) {
 // IsUsernameTakenUnscoped 报告用户名是否已被占用，软删除的用户计入。查询出错时返回
 // 错误。
 func IsUsernameTakenUnscoped(username string) (bool, error) {
-	return userExistsUnscoped("username = ?", username)
+	return userExistsUnscoped(clause.Eq{Column: clause.Column{Name: "username"}, Value: username})
 }
 
 // UpdateLastLoginAt updates the user's last login timestamp

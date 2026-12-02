@@ -23,7 +23,6 @@ import (
 	relayconstant "github.com/NookMux/NookMux/internal/relay/constant"
 	"github.com/NookMux/NookMux/internal/relay/helper"
 	"github.com/NookMux/NookMux/internal/store/channel"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
@@ -87,12 +86,9 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 		}
 	}
 
-	var rootUser userstore.User
-	if err := dbstore.DB.Select("id").Where("role = ?", common.RoleRootUser).First(&rootUser).Error; err != nil {
+	rootUser, err := userstore.FindRootUser()
+	if err != nil {
 		return 0, fmt.Errorf("failed to resolve channel test user: %w", err)
-	}
-	if rootUser.Id == 0 {
-		return 0, errors.New("failed to resolve channel test user")
 	}
 	return rootUser.Id, nil
 }

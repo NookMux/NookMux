@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
@@ -21,18 +20,9 @@ func setupTokenAuthErrorTestDB(t *testing.T) {
 	oldDB := dbstore.DB
 	oldRedisEnabled := redis.RedisEnabled
 	oldMemoryCacheEnabled := common.MemoryCacheEnabled
-	oldUsingSQLite := infradb.UsingSQLite
-	oldUsingPostgreSQL := infradb.UsingPostgreSQL
-	oldUsingMySQL := infradb.UsingMySQL
 
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false
-	infradb.UsingSQLite = true
-	infradb.UsingPostgreSQL = false
-	infradb.UsingMySQL = false
-	if err := dbstore.InitCol(); err != nil {
-		t.Fatalf("InitCol: %v", err)
-	}
 
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	if err != nil {
@@ -50,12 +40,6 @@ func setupTokenAuthErrorTestDB(t *testing.T) {
 		dbstore.DB = oldDB
 		redis.RedisEnabled = oldRedisEnabled
 		common.MemoryCacheEnabled = oldMemoryCacheEnabled
-		infradb.UsingSQLite = oldUsingSQLite
-		infradb.UsingPostgreSQL = oldUsingPostgreSQL
-		infradb.UsingMySQL = oldUsingMySQL
-		if err := dbstore.InitCol(); err != nil {
-			t.Errorf("InitCol: %v", err)
-		}
 	})
 }
 

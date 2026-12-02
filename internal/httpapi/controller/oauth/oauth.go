@@ -229,15 +229,15 @@ func handleOAuthBind(c *gin.Context, provider oauth.Provider) {
 		})
 		return
 	}
-	var statusCheck userstore.User
-	if err := dbstore.DB.Select("id", "status").Where("id = ?", id).First(&statusCheck).Error; err != nil {
+	status, err := userstore.GetUserStatusById(id)
+	if err != nil {
 		common.SysError("failed to load user status during oauth bind: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return
 	}
 	// Re-check the authoritative status from DB; the session snapshot may be
 	// stale if an admin disabled this user after login.
-	if statusCheck.Status != common.UserStatusEnabled {
+	if status != common.UserStatusEnabled {
 		session.Clear()
 		if err := session.Save(); err != nil {
 			common.SysError("clear session of disabled user during oauth bind failed: " + err.Error())
@@ -305,8 +305,8 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		}
 		if existingUser.Id != 0 {
 			// Verify this email belongs to exactly one active user
-			var count int64
-			if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where("email = ?", oauthUser.Email).Count(&count).Error; err != nil {
+			count, err := userstore.CountUsersByEmailUnscoped(oauthUser.Email)
+			if err != nil {
 				return nil, &OAuthAccountError{Err: err}
 			}
 			if count != 1 {
@@ -328,10 +328,7 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 				} else {
 					// Bind OAuth to the existing account
 					provider.SetProviderUserID(existingUser, oauthUser.ProviderUserID)
-					if err := dbstore.DB.Model(existingUser).Updates(map[string]interface{}{
-						"github_id":   existingUser.GitHubId,
-						"linux_do_id": existingUser.LinuxDOId,
-					}).Error; err != nil {
+					if err := userstore.BindOAuthIDs(existingUser.Id, existingUser.GitHubId, existingUser.LinuxDOId); err != nil {
 						return nil, &OAuthAccountError{Err: err}
 					}
 					common.SysLog(fmt.Sprintf("[OAuth] Merged OAuth account (provider=%s, provider_uid=%s) into existing user %d by email match",
@@ -369,27 +366,8 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 	}
 
 	// 用户行、第三方绑定、邀请码赠送与邀请奖励在同一个事务里写入，任一步失败整体回滚。
-	var rewards userstore.RegistrationRewards
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if err := user.InsertWithTx(tx, inviterId); err != nil {
-			return err
-		}
-
-		provider.SetProviderUserID(user, oauthUser.ProviderUserID)
-		if err := tx.Model(user).Updates(map[string]interface{}{
-			"github_id":   user.GitHubId,
-			"linux_do_id": user.LinuxDOId,
-		}).Error; err != nil {
-			return err
-		}
-
-		granted, err := user.GrantRegistrationRewardsTx(tx, inviterId)
-		if err != nil {
-			return err
-		}
-		rewards = granted
-		return nil
-	})
+	provider.SetProviderUserID(user, oauthUser.ProviderUserID)
+	rewards, err := user.InsertWithOAuthBinding(user.GitHubId, user.LinuxDOId, inviterId)
 	if err != nil {
 		return nil, &OAuthAccountError{Err: err}
 	}

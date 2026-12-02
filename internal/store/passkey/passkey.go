@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strings"
 	"time"
 )
@@ -156,20 +157,18 @@ func GetPasskeyByUserID(userID int) (*PasskeyCredential, error) {
 	return &credential, nil
 }
 
-// GetPasskeysByUserID 按最近使用时间从新到旧列出用户的全部 Passkey 凭据，没有凭据时是空列表，
-// 查询出错时原样返回数据库错误。
+// GetPasskeysByUserID 按最近使用时间从新到旧列出用户的全部 Passkey 凭据，同一时间按登记时间从新到旧；
+// 没有使用记录（last_used_at 为空）的凭据排在最后。没有凭据时是空列表，查询出错时原样返回数据库错误。
 func GetPasskeysByUserID(userID int) ([]*PasskeyCredential, error) {
 	if userID == 0 {
 		return nil, fmt.Errorf("无效的用户 ID")
 	}
 	var credentials []*PasskeyCredential
-	query := dbstore.DB.Where("user_id = ?", userID)
-	if infradb.UsingMySQL {
-		query = query.Order("IFNULL(last_used_at, '1970-01-01') DESC, created_at DESC")
-	} else {
-		query = query.Order("last_used_at DESC NULLS LAST, created_at DESC")
-	}
-	if err := query.Find(&credentials).Error; err != nil {
+	err := dbstore.DB.Where("user_id = ?", userID).
+		NullsLast(clause.Column{Name: "last_used_at"}, true).
+		Order("created_at DESC").
+		Find(&credentials).Error
+	if err != nil {
 		return nil, err
 	}
 	return credentials, nil
@@ -314,4 +313,18 @@ func DeletePasskeyByUserIDTx(tx *dbstore.Handle, userID int) error {
 		return fmt.Errorf("delete passkey credentials of user %d: %w", userID, err)
 	}
 	return nil
+}
+
+// DeletePasskeyByUserIDAndBumpAuthVersion 删除用户的全部 Passkey 凭据并让该用户的既有会话失效：删除凭据与递增
+// 凭证版本号在同一个事务里完成，任一步失败整体回滚。不触碰缓存，用户缓存在事务提交之后由调用方失效。
+func DeletePasskeyByUserIDAndBumpAuthVersion(userID int) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := DeletePasskeyByUserIDTx(tx, userID); err != nil {
+			return fmt.Errorf("delete passkey by user id failed: %w", err)
+		}
+		if err := userstore.BumpAuthVersionTx(tx, userID); err != nil {
+			return fmt.Errorf("failed to bump auth version after admin resetting passkey: %w", err)
+		}
+		return nil
+	})
 }

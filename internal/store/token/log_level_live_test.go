@@ -13,6 +13,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // seedLogLevelToken 以 map 行为用户 userID 写入一枚启用的令牌，columns 覆盖同名列。返回令牌的主键与密钥。
@@ -35,7 +36,7 @@ func seedLogLevelToken(t *testing.T, userID int, columns map[string]any) (id int
 		t.Fatalf("写入令牌失败: %v", err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&tokenstore.Token{}).Where(dbstore.CommonKeyCol+" = ?", key).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&tokenstore.Token{}).Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: key}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回令牌的主键失败: %v", err)
 	}
 	if len(ids) != 1 {

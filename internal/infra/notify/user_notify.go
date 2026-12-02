@@ -17,7 +17,7 @@ import (
 )
 
 func NotifyRootUser(t string, subject string, content string) {
-	user, err := userstore.GetRootUser()
+	user, err := userstore.FindRootUser()
 	if err != nil {
 		common.SysError(fmt.Sprintf("failed to load root user: %s", err.Error()))
 		return

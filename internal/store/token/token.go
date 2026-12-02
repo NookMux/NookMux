@@ -9,8 +9,10 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"github.com/samber/lo"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strings"
 	"sync"
 )
@@ -203,7 +205,7 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 
 	// group 非空才加等值过滤，空字符串保留原有不过滤行为
 	if group != "" {
-		baseQuery = baseQuery.Where(dbstore.CommonGroupCol+" = ?", group)
+		baseQuery = baseQuery.Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: group})
 	}
 
 	// status > 0 时按等值过滤（1=启用 2=禁用 3=过期 4=额度耗尽）；
@@ -222,7 +224,8 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 		if err != nil {
 			return nil, 0, err
 		}
-		baseQuery = baseQuery.Where("(name LIKE ? ESCAPE '!' OR "+dbstore.CommonKeyCol+" LIKE ? ESCAPE '!')", keywordPattern, tokenPattern)
+		baseQuery = baseQuery.Where(dbstore.Expr("(? LIKE ? ESCAPE '!' OR ? LIKE ? ESCAPE '!')",
+			clause.Column{Name: "name"}, keywordPattern, clause.Column{Name: "key"}, tokenPattern))
 	} else {
 		if keyword != "" {
 			keywordPattern, err := SanitizeLikePattern(keyword)
@@ -236,7 +239,7 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 			if err != nil {
 				return nil, 0, err
 			}
-			baseQuery = baseQuery.Where(dbstore.CommonKeyCol+" LIKE ? ESCAPE '!'", tokenPattern)
+			baseQuery = baseQuery.Where(dbstore.Expr("? LIKE ? ESCAPE '!'", clause.Column{Name: "key"}, tokenPattern))
 		}
 	}
 
@@ -437,7 +440,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	fromDB = true
 	loaded, loadErr, _ := tokenLoadGroup.Do(key, func() (interface{}, error) {
 		var dbToken *Token
-		err := dbstore.DB.Where(dbstore.CommonKeyCol+" = ?", key).First(&dbToken).Error
+		err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: key}).First(&dbToken).Error
 		return dbToken, err
 	})
 	if loadErr != nil {
@@ -455,7 +458,8 @@ func (token *Token) Insert() error {
 	return err
 }
 
-// Update Make sure your token's fields is completed, because this will update non-zero values
+// Update 按本对象更新令牌的可编辑列，零值一并写入。主键、归属、密钥、登记与访问时间、已用额度与软删除标记
+// 不在写入范围内，沿用库里的值。
 func (token *Token) Update() (err error) {
 	defer func() {
 		if dbstore.ShouldUpdateRedis(true, err) {
@@ -467,11 +471,10 @@ func (token *Token) Update() (err error) {
 			}
 		}
 	}()
-	err = dbstore.DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
-		"model_limits_enabled", "model_limits", "model_mapping", "allow_ips", "group", "cross_group_retry",
-		"quota_type", "window_hours", "window_quota", "window_start_hour",
-		"cycle_days", "cycle_quota",
-		"window_used_quota", "window_start_time", "cycle_used_quota", "cycle_start_time").Updates(token).Error
+	err = dbstore.DB.Model(token).
+		Select("*").
+		Omit("id", "user_id", "key", "created_time", "accessed_time", "used_quota", "deleted_at").
+		Updates(token).Error
 	return err
 }
 
@@ -896,26 +899,28 @@ func ResetTokenKey(id int, userId int) (newKey string, err error) {
 	return newKey, nil
 }
 
-// BatchDeleteTokens 删除指定用户的一组令牌，返回成功删除数量
+// BatchDeleteTokens 删除指定用户的一组令牌，返回删除的数量。读出待删除的令牌与删除在同一个事务里完成，任一步
+// 失败整体回滚；主键列表按 dbstore.MaxInListItems 分段，每一段各读一次、删除一次。
 func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	if len(ids) == 0 {
 		return 0, errors.New("ids 不能为空！")
 	}
 
-	tx := dbstore.DB.Begin()
-
 	var tokens []Token
-	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Find(&tokens).Error; err != nil {
-		tx.Rollback()
-		return 0, err
-	}
-
-	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Delete(&Token{}).Error; err != nil {
-		tx.Rollback()
-		return 0, err
-	}
-
-	if err := tx.Commit().Error; err != nil {
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
+			var found []Token
+			if err := tx.Where("user_id = ? AND id IN (?)", userId, chunk).Find(&found).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("user_id = ? AND id IN (?)", userId, chunk).Delete(&Token{}).Error; err != nil {
+				return err
+			}
+			tokens = append(tokens, found...)
+		}
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
 
@@ -936,7 +941,8 @@ func InvalidateUserTokensCache(userId int) error {
 	}
 
 	var tokens []Token
-	if err := dbstore.DB.Select("key").Where("user_id = ?", userId).Find(&tokens).Error; err != nil {
+	if err := dbstore.DB.Clauses(clause.Select{Columns: []clause.Column{{Name: "key"}}}).
+		Where("user_id = ?", userId).Find(&tokens).Error; err != nil {
 		return err
 	}
 	for _, token := range tokens {

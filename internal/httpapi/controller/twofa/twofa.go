@@ -2,7 +2,6 @@ package twofacontroller
 
 import (
 	"errors"
-	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	audit "github.com/NookMux/NookMux/internal/domain/audit"
 	"github.com/NookMux/NookMux/internal/httpapi"
@@ -258,7 +257,7 @@ func Disable2FA(c *gin.Context) {
 	}
 
 	// 禁用 2FA 与失效该用户全部既有会话（全端强制下线）在同一个事务里完成，任一步失败整体回滚。
-	if err := disableTwoFAAndBumpAuthVersion(userId, "failed to bump auth version after disabling 2fa"); err != nil {
+	if err := twofastore.DisableTwoFAAndBumpAuthVersion(userId, "failed to bump auth version after disabling 2fa"); err != nil {
 		if errors.Is(err, twofastore.ErrTwoFANotEnabled) {
 			httpapi.ApiErrorI18n(c, i18n.MsgTwoFANotEnabled)
 			return
@@ -369,20 +368,9 @@ func RegenerateBackupCodes(c *gin.Context) {
 	}
 
 	// 备用码属登录凭证：保存新的备用码与失效既有会话在同一个事务里完成，任一步失败整体回滚，原有备用码保持可用。
-	var backupCodesErr error
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if saveErr := twofastore.CreateBackupCodesTx(tx, userId, backupCodes); saveErr != nil {
-			backupCodesErr = fmt.Errorf("保存备用码失败: %w", saveErr)
-			return backupCodesErr
-		}
-		if bumpErr := userstore.BumpAuthVersionTx(tx, userId); bumpErr != nil {
-			return fmt.Errorf("failed to bump auth version after regenerating backup codes: %w", bumpErr)
-		}
-		return nil
-	})
-	if err != nil {
+	if err := twofastore.CreateBackupCodesAndBumpAuthVersion(userId, backupCodes); err != nil {
 		common.SysError(err.Error())
-		if backupCodesErr != nil {
+		if errors.Is(err, twofastore.ErrBackupCodesSaveFailed) {
 			httpapi.ApiErrorI18n(c, i18n.MsgTwoFABackupSaveFailed)
 			return
 		}
@@ -541,7 +529,7 @@ func AdminDisable2FA(c *gin.Context) {
 	}
 
 	// 禁用 2FA 与失效目标用户全部既有会话在同一个事务里完成，任一步失败整体回滚。
-	if err := disableTwoFAAndBumpAuthVersion(userId, "failed to bump auth version after admin disabling 2fa"); err != nil {
+	if err := twofastore.DisableTwoFAAndBumpAuthVersion(userId, "failed to bump auth version after admin disabling 2fa"); err != nil {
 		if errors.Is(err, twofastore.ErrTwoFANotEnabled) {
 			httpapi.ApiErrorI18n(c, i18n.MsgTwoFANotEnabled)
 			return
@@ -569,19 +557,4 @@ func AdminDisable2FA(c *gin.Context) {
 	}
 
 	httpapi.ApiSuccessI18n(c, i18n.MsgTwoFAAdminDisabled, nil)
-}
-
-// disableTwoFAAndBumpAuthVersion 在同一个事务里删除用户 userId 的 2FA 设置与备用码并递增凭证版本号，该用户的既有
-// 会话随之在下一请求被拒绝；任一步失败整体回滚，2FA 保持启用。bumpFailure 是凭证版本号写不进库时错误里说明
-// 这一步的文字。
-func disableTwoFAAndBumpAuthVersion(userId int, bumpFailure string) error {
-	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if err := twofastore.DisableTwoFATx(tx, userId); err != nil {
-			return fmt.Errorf("disable twofa failed: %w", err)
-		}
-		if err := userstore.BumpAuthVersionTx(tx, userId); err != nil {
-			return fmt.Errorf("%s: %w", bumpFailure, err)
-		}
-		return nil
-	})
 }

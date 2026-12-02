@@ -552,16 +552,7 @@ func AdminResetPasskey(c *gin.Context) {
 	}
 
 	// 删除用户的全部 Passkey 凭据与失效目标用户全部既有会话在同一个事务里完成，任一步失败整体回滚。
-	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if deleteErr := passkeystore.DeletePasskeyByUserIDTx(tx, user.Id); deleteErr != nil {
-			return fmt.Errorf("delete passkey by user id failed: %w", deleteErr)
-		}
-		if bumpErr := userstore.BumpAuthVersionTx(tx, user.Id); bumpErr != nil {
-			return fmt.Errorf("failed to bump auth version after admin resetting passkey: %w", bumpErr)
-		}
-		return nil
-	})
-	if err != nil {
+	if err := passkeystore.DeletePasskeyByUserIDAndBumpAuthVersion(user.Id); err != nil {
 		common.SysError(err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		return

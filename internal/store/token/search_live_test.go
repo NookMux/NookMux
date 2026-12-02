@@ -168,6 +168,27 @@ func TestLiveSearchUserTokens(t *testing.T) {
 			wantTotal: 1,
 		},
 		{
+			name:      "名称里 % 作为通配符仍然生效",
+			keyword:   "%境%",
+			limit:     100,
+			wantNames: []string{"生产环境-中文分组", "测试环境-默认", "生产环境-默认"},
+			wantTotal: 3,
+		},
+		{
+			name:      "名称里 % 匹配任意长度的字符",
+			keyword:   "%产%组",
+			limit:     100,
+			wantNames: []string{"生产环境-中文分组"},
+			wantTotal: 1,
+		},
+		{
+			name:      "密钥里 % 作为通配符仍然生效",
+			token:     "sk-search-10%",
+			limit:     100,
+			wantNames: owned,
+			wantTotal: 6,
+		},
+		{
 			name:      "分组加模糊匹配时下划线按字面比较",
 			keyword:   "a_%",
 			group:     groupChinese,

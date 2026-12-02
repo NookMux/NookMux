@@ -11,7 +11,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/oauth"
 	"github.com/NookMux/NookMux/internal/store/audit"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
@@ -282,7 +281,7 @@ func banResolvedUser(c *gin.Context, target *userstore.User, remark string) bool
 	if remark != "" {
 		target.Remark = remark
 	}
-	if err := target.UpdateTx(dbstore.DB, false); err != nil {
+	if err := target.Update(); err != nil {
 		respondUserMissingOrDatabaseError(c, "failed to update user during ban", err)
 		return false
 	}
