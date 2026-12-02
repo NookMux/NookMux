@@ -5,7 +5,6 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
 	"github.com/NookMux/NookMux/internal/domain/shared"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	relayconstant "github.com/NookMux/NookMux/internal/relay/constant"
 	"github.com/NookMux/NookMux/internal/store/db"
@@ -23,21 +22,12 @@ func setupChannelCacheTestDB(t *testing.T) {
 	oldRedisEnabled := redis.RedisEnabled
 	oldMemoryCacheEnabled := common.MemoryCacheEnabled
 	oldBatchUpdateEnabled := common.BatchUpdateEnabled
-	oldUsingSQLite := infradb.UsingSQLite
-	oldUsingPostgreSQL := infradb.UsingPostgreSQL
-	oldUsingMySQL := infradb.UsingMySQL
 	oldGroup2Model2Channels := group2model2channels
 	oldChannelsIDM := channelsIDM
 
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = true
 	common.BatchUpdateEnabled = false
-	infradb.UsingSQLite = true
-	infradb.UsingPostgreSQL = false
-	infradb.UsingMySQL = false
-	if err := dbstore.InitCol(); err != nil {
-		t.Fatalf("InitCol: %v", err)
-	}
 
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	if err != nil {
@@ -59,12 +49,6 @@ func setupChannelCacheTestDB(t *testing.T) {
 		redis.RedisEnabled = oldRedisEnabled
 		common.MemoryCacheEnabled = oldMemoryCacheEnabled
 		common.BatchUpdateEnabled = oldBatchUpdateEnabled
-		infradb.UsingSQLite = oldUsingSQLite
-		infradb.UsingPostgreSQL = oldUsingPostgreSQL
-		infradb.UsingMySQL = oldUsingMySQL
-		if err := dbstore.InitCol(); err != nil {
-			t.Errorf("InitCol: %v", err)
-		}
 		group2model2channels = oldGroup2Model2Channels
 		channelsIDM = oldChannelsIDM
 	})
@@ -103,7 +87,7 @@ func createChannelCacheTestChannel(t *testing.T, channel Channel) Channel {
 	if err := dbstore.DB.Create(&channel).Error; err != nil {
 		t.Fatalf("create channel: %v", err)
 	}
-	if err := channel.AddAbilities(dbstore.DB); err != nil {
+	if err := channel.AddAbilities(); err != nil {
 		t.Fatalf("create abilities: %v", err)
 	}
 	return channel
@@ -154,7 +138,7 @@ func TestChannelTagQueriesApplyGroupFilter(t *testing.T) {
 	createChannelCacheTestChannel(t, Channel{Name: "beta tagged", Group: "beta", Models: "gpt-test", Tag: channelCacheTestStringPtr("shared")})
 	createChannelCacheTestChannel(t, Channel{Name: "beta only", Group: "beta", Models: "gpt-test", Tag: channelCacheTestStringPtr("beta-only")})
 
-	total, err := CountChannelTags(ApplyChannelGroupFilter(dbstore.DB.Model(&Channel{}), "alpha"))
+	total, err := CountChannelTags("alpha", -1, -1)
 	if err != nil {
 		t.Fatalf("CountChannelTags error = %v", err)
 	}
@@ -162,9 +146,9 @@ func TestChannelTagQueriesApplyGroupFilter(t *testing.T) {
 		t.Fatalf("tag total = %d, want 1", total)
 	}
 
-	tags, err := GetPaginatedChannelTags(ApplyChannelGroupFilter(dbstore.DB.Model(&Channel{}), "alpha"), 0, 20)
+	tags, err := ListChannelTags("alpha", -1, -1, 0, 20)
 	if err != nil {
-		t.Fatalf("GetPaginatedChannelTags error = %v", err)
+		t.Fatalf("ListChannelTags error = %v", err)
 	}
 	if len(tags) != 1 || tags[0] == nil || *tags[0] != "shared" {
 		t.Fatalf("tags = %#v, want only shared", tags)
@@ -189,13 +173,13 @@ func TestApplyChannelGroupFilterNormalizesAllAndNull(t *testing.T) {
 	createChannelCacheTestChannel(t, Channel{Name: "vip-channel", Group: "vip"})
 
 	var count int64
-	if err := ApplyChannelGroupFilter(dbstore.DB.Model(&Channel{}), "all").Count(&count).Error; err != nil {
+	if err := applyChannelGroupFilter(dbstore.DB.Model(&Channel{}), "all").Count(&count).Error; err != nil {
 		t.Fatalf("count all group: %v", err)
 	}
 	if count != 2 {
 		t.Fatalf("all group count = %d, want 2", count)
 	}
-	if err := ApplyChannelGroupFilter(dbstore.DB.Model(&Channel{}), "null").Count(&count).Error; err != nil {
+	if err := applyChannelGroupFilter(dbstore.DB.Model(&Channel{}), "null").Count(&count).Error; err != nil {
 		t.Fatalf("count null group: %v", err)
 	}
 	if count != 2 {

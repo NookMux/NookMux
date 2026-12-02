@@ -1,12 +1,16 @@
 package voicestore_test
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common"
+	channelconstant "github.com/NookMux/NookMux/internal/domain/channel/constant"
+	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	dbmigrate "github.com/NookMux/NookMux/internal/store/db/migrate"
 	"github.com/NookMux/NookMux/internal/store/storetest"
@@ -131,4 +135,77 @@ func recordVoiceDeletes(t *testing.T) *statementRows {
 		t.Fatalf("注册 DELETE 语句记录回调失败: %v", err)
 	}
 	return recorded
+}
+
+// voiceIdsOf 取出音色记录的对外音色 ID。
+func voiceIdsOf(items []*voicestore.Voice) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.VoiceId)
+	}
+	return ids
+}
+
+// TestLiveListVoicesMatchesVoiceIdLiterally 音色 ID 的模糊匹配按字面子串进行：过滤词里的 %、_ 与 !
+// 都是普通字符，不当通配符或转义符用。
+func TestLiveListVoicesMatchesVoiceIdLiterally(t *testing.T) {
+	bootVoiceStore(t)
+
+	for _, voiceId := range []string{"ab_cd", "abXcd", "a!b", "axb", "a%b"} {
+		insertVoiceRow(t, voiceId, voicestore.VoiceTypeCreated, 1)
+	}
+
+	for _, tc := range []struct {
+		label, keyword, want string
+	}{
+		{"过滤词里的 _", "ab_cd", "ab_cd"},
+		{"过滤词里的 !", "a!b", "a!b"},
+		{"过滤词里的 %", "a%b", "a%b"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			result, err := voicestore.ListVoices(voicestore.VoiceListParams{VoiceId: tc.keyword, Page: 1, PageSize: 10})
+			if err != nil {
+				t.Fatalf("ListVoices 失败: %v", err)
+			}
+			if got, want := voiceIdsOf(result.Items), []string{tc.want}; !slices.Equal(got, want) || result.Total != 1 {
+				t.Errorf("按 %q 过滤: 总数 = %d、音色 = %q, want 1、%q", tc.keyword, result.Total, got, want)
+			}
+		})
+	}
+}
+
+// TestLiveEnabledMiniMaxChannelForGroup 按分组取启用的 MiniMax 渠道：分组列表包含该分组、类型为
+// MiniMax 且启用的渠道才是候选；分组下没有这样的渠道时返回 dbstore.ErrNotFound。
+func TestLiveEnabledMiniMaxChannelForGroup(t *testing.T) {
+	bootVoiceStore(t)
+
+	seed := func(name string, channelType int, group string, status int) {
+		t.Helper()
+		if err := dbstore.DB.Model(&channelstore.Channel{}).Create(map[string]any{
+			"type":   channelType,
+			"key":    "sk-" + name,
+			"name":   name,
+			"status": status,
+			"models": "voice-channel-model",
+			"group":  group,
+		}).Error; err != nil {
+			t.Fatalf("写入渠道 %s 失败: %v", name, err)
+		}
+	}
+	// vip 分组里只有 voice-channel-enabled 同时满足类型与启用状态：voice-channel-disabled 已停用，
+	// voice-channel-openai 类型不符；voice-channel-default 不在 vip 分组
+	const enabledName = "voice-channel-enabled"
+	seed(enabledName, channelconstant.ChannelTypeMiniMax, "default,vip", common.ChannelStatusEnabled)
+	seed("voice-channel-disabled", channelconstant.ChannelTypeMiniMax, "vip", common.ChannelStatusManuallyDisabled)
+	seed("voice-channel-openai", channelconstant.ChannelTypeOpenAI, "vip", common.ChannelStatusEnabled)
+	seed("voice-channel-default", channelconstant.ChannelTypeMiniMax, "default", common.ChannelStatusEnabled)
+
+	channel, err := voicestore.GetEnabledMiniMaxChannelForGroup("vip")
+	if err != nil || channel == nil || channel.Name != enabledName {
+		t.Errorf("vip 分组下启用的 MiniMax 渠道 = %+v, err = %v, want %s", channel, err, enabledName)
+	}
+	channel, err = voicestore.GetEnabledMiniMaxChannelForGroup("nobody")
+	if !errors.Is(err, dbstore.ErrNotFound) || channel != nil {
+		t.Errorf("分组 nobody 下取启用的 MiniMax 渠道: channel = %+v, err = %v, want nil 与 %v", channel, err, dbstore.ErrNotFound)
+	}
 }

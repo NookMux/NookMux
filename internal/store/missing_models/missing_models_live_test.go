@@ -2,8 +2,10 @@ package missingmodelstore_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
@@ -118,6 +120,73 @@ func TestLiveGetMissingModelsListsEnabledModelsWithoutMetadata(t *testing.T) {
 	}
 	if !slices.Equal(missing, []string{unknownModel}) {
 		t.Errorf("缺失模型清单 = %q, want %q", missing, []string{unknownModel})
+	}
+}
+
+// TestLiveGetMissingModelsChecksMetadataInChunks 启用能力引用的模型数超过单条语句 IN 列表的上限时，模型
+// 元数据分段读取：各段里已有元数据记录的模型都不算缺失。
+func TestLiveGetMissingModelsChecksMetadataInChunks(t *testing.T) {
+	bootMissingModelsStore(t)
+
+	// 模型数比 IN 列表的上限多一个：清单恰好分成两段
+	total := dbstore.MaxInListItems + 1
+	rows := make([]channelstore.Ability, 0, total)
+	for i := 0; i < total; i++ {
+		rows = append(rows, channelstore.Ability{Group: "default", Model: fmt.Sprintf("missing-chunked-%03d", i), ChannelId: 1, Enabled: true})
+	}
+	if err := dbstore.DB.InsertBatches(&rows); err != nil {
+		t.Fatalf("写入 %d 条启用能力失败: %v", total, err)
+	}
+	// 两段里各有一个模型带着元数据记录
+	known := []string{"missing-chunked-000", fmt.Sprintf("missing-chunked-%03d", total-1)}
+	for _, name := range known {
+		now := common.GetTimestamp()
+		if err := dbstore.DB.Model(&vendormetastore.Model{}).Create(map[string]any{
+			"model_name":    name,
+			"status":        1,
+			"sync_official": 1,
+			"name_rule":     vendormetastore.NameRuleExact,
+			"created_time":  now,
+			"updated_time":  now,
+		}).Error; err != nil {
+			t.Fatalf("写入模型元数据 %s 失败: %v", name, err)
+		}
+	}
+
+	reads := &atomic.Int64{}
+	queries := dbstore.DB.Callback().Query()
+	const callback = "missingmodelstore_test:count_model_reads"
+	if err := queries.Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if !tx.DryRun && tx.Statement.Table == "models" {
+			reads.Add(1)
+		}
+	}); err != nil {
+		t.Fatalf("注册读取计数回调失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := queries.Remove(callback); err != nil {
+			t.Errorf("移除读取计数回调失败: %v", err)
+		}
+	})
+
+	missing, err := missingmodelstore.GetMissingModels()
+	if err != nil {
+		t.Fatalf("GetMissingModels 失败: %v", err)
+	}
+	if got := reads.Load(); got != 2 {
+		t.Errorf("读取 %d 个模型的元数据发出的语句数 = %d, want 2", total, got)
+	}
+	if got, want := len(missing), total-len(known); got != want {
+		t.Errorf("缺失模型的个数 = %d, want %d", got, want)
+	}
+	missingSet := make(map[string]struct{}, len(missing))
+	for _, name := range missing {
+		missingSet[name] = struct{}{}
+	}
+	for _, name := range known {
+		if _, listed := missingSet[name]; listed {
+			t.Errorf("有元数据记录的模型 %s 被列成缺失", name)
+		}
 	}
 }
 

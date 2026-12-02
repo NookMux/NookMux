@@ -9,7 +9,6 @@ import (
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
 	"github.com/NookMux/NookMux/internal/domain/shared"
 	"github.com/NookMux/NookMux/internal/i18n"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/samber/lo"
@@ -82,28 +81,21 @@ func NormalizeChannelGroupFilter(group string) string {
 	return group
 }
 
-func channelGroupFilterCondition() string {
-	if infradb.UsingMySQL {
-		return `CONCAT(',', ` + dbstore.CommonGroupCol + `, ',') LIKE ? ESCAPE '!'`
-	}
-	return `(',' || ` + dbstore.CommonGroupCol + ` || ',') LIKE ? ESCAPE '!'`
+// channelGroupFilter 返回「渠道的分组列表包含 group」的条件：给逗号分隔的分组列表两端补上逗号后，
+// 按字面匹配「,group,」。group 经 dbstore.EscapeLike 转义，语句带 ESCAPE '!'。
+func channelGroupFilter(group string) clause.Expression {
+	return dbstore.Expr("CONCAT(',', ?, ',') LIKE ? ESCAPE '!'",
+		clause.Column{Name: "group"}, "%,"+dbstore.EscapeLike(group)+",%")
 }
 
-func channelGroupFilterPattern(group string) string {
-	group = strings.NewReplacer(
-		"!", "!!",
-		"%", "!%",
-		"_", "!_",
-	).Replace(group)
-	return "%," + group + ",%"
-}
-
-func ApplyChannelGroupFilter(query *dbstore.Handle, group string) *dbstore.Handle {
+// applyChannelGroupFilter 给渠道查询加上分组过滤：只保留分组列表包含 group 的渠道。group 为空、all
+// 或 null 表示不限分组。
+func applyChannelGroupFilter(query *dbstore.Handle, group string) *dbstore.Handle {
 	group = NormalizeChannelGroupFilter(group)
 	if group == "" {
 		return query
 	}
-	return query.Where(channelGroupFilterCondition(), channelGroupFilterPattern(group))
+	return query.Where(channelGroupFilter(group))
 }
 
 // Value implements driver.Valuer interface.
@@ -347,14 +339,10 @@ func (channel *Channel) saveStatusState(tx *dbstore.Handle) error {
 func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool) ([]*Channel, error) {
 	var channels []*Channel
 	var err error
-	order := "LOWER(name) asc, id asc"
-	if idSort {
-		order = "id desc"
-	}
 	if selectAll {
-		err = dbstore.DB.Order(order).Find(&channels).Error
+		err = channelListOrder(dbstore.DB, idSort).Find(&channels).Error
 	} else {
-		err = dbstore.DB.Order(order).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
+		err = channelListOrder(dbstore.DB, idSort).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
 	}
 	return channels, err
 }
@@ -366,13 +354,27 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool) ([]*Channel, erro
 func GetChannelsByTagWithGroup(tag string, group string, idSort bool, selectAll bool) ([]*Channel, error) {
 	var channels []*Channel
 	// 标签聚合模式下固定按优先级、权重排序，忽略 idSort
-	order := "priority desc, weight desc"
-	query := ApplyChannelGroupFilter(dbstore.DB.Where("tag = ?", tag), group).Order(order)
+	query := applyChannelGroupFilter(dbstore.DB.Where("tag = ?", tag), group).Order("priority desc, weight desc")
 	if !selectAll {
 		query = query.Omit("key")
 	}
 	err := query.Find(&channels).Error
 	return channels, err
+}
+
+// GetEnabledChannelByTypeInGroup 返回分组 group 下处于启用状态、类型为 channelType 的渠道里优先级
+// 最高的一条，优先级相同时主键小的在前；没有这样的渠道时返回 dbstore.ErrNotFound。group 的口径见
+// applyChannelGroupFilter。
+func GetEnabledChannelByTypeInGroup(channelType int, group string) (*Channel, error) {
+	var channel Channel
+	err := applyChannelGroupFilter(
+		dbstore.DB.Model(&Channel{}).Where("type = ?", channelType).Where("status = ?", common.ChannelStatusEnabled),
+		group,
+	).Order("priority desc, id asc").First(&channel).Error
+	if err != nil {
+		return nil, err
+	}
+	return &channel, nil
 }
 
 // searchChannelsDefaultLimit / searchChannelsMaxLimit 限定渠道搜索的单页加载量：
@@ -399,42 +401,51 @@ func NormalizeChannelSearchLimit(pageSize int) int {
 	return normalizeSearchChannelsLimit(pageSize)
 }
 
-// buildSearchChannelsQuery 构造渠道搜索的基础查询（keyword/group/model/id/name/tag
-// 条件），供分页查询与 total/type_counts 聚合查询复用，避免三份 where 复制。
-func buildSearchChannelsQuery(keyword string, group string, model string, idFilter int, nameFilter string, tagFilter string) *dbstore.Handle {
-	baseQuery := dbstore.DB.Model(&Channel{}).Omit("key")
+// channelKeywordCondition 返回渠道搜索的关键字条件：主键、名称、密钥或基础地址命中 keyword，并且
+// 模型列表包含 model。名称、基础地址与模型列表按字面子串匹配。
+func channelKeywordCondition(keyword string, model string) clause.Expression {
+	return clause.And(
+		clause.Or(
+			clause.Eq{Column: "id", Value: common.String2Int(keyword)},
+			dbstore.Contains(clause.Column{Name: "name"}, keyword),
+			clause.Eq{Column: clause.Column{Name: "key"}, Value: keyword},
+			dbstore.Contains(clause.Column{Name: "base_url"}, keyword),
+		),
+		dbstore.Contains(clause.Column{Name: "models"}, model),
+	)
+}
 
-	whereClause := "(id = ? OR name LIKE ? OR " + dbstore.CommonKeyCol + " = ? OR base_url LIKE ?) AND models LIKE ?"
-	args := []interface{}{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
+// buildSearchChannelsQuery 构造渠道搜索的基础查询（keyword/group/model/id/name/tag
+// 条件），供分页查询、标签查询与 total/type_counts 聚合查询复用。
+func buildSearchChannelsQuery(keyword string, group string, model string, idFilter int, nameFilter string, tagFilter string) *dbstore.Handle {
+	baseQuery := applyChannelGroupFilter(dbstore.DB.Model(&Channel{}).Omit("key").Where(channelKeywordCondition(keyword, model)), group)
 
 	// 独立过滤条件（AND 叠加），支持字段级服务端过滤
 	if idFilter > 0 {
 		baseQuery = baseQuery.Where("id = ?", idFilter)
 	}
 	if nameFilter != "" {
-		baseQuery = baseQuery.Where("name LIKE ?", "%"+nameFilter+"%")
+		baseQuery = baseQuery.Where(dbstore.Contains(clause.Column{Name: "name"}, nameFilter))
 	}
 	if tagFilter != "" {
-		baseQuery = baseQuery.Where("tag LIKE ?", "%"+tagFilter+"%")
+		baseQuery = baseQuery.Where(dbstore.Contains(clause.Column{Name: "tag"}, tagFilter))
 	}
 	return baseQuery
 }
 
-// searchChannelsOrder 返回渠道搜索的排序子句。
-func searchChannelsOrder(idSort bool) string {
+// channelListOrder 给渠道查询加上排序：idSort 为真时按主键倒序，否则按名称（不分大小写）升序、主键升序。
+func channelListOrder(query *dbstore.Handle, idSort bool) *dbstore.Handle {
 	if idSort {
-		return "id desc"
+		return query.Order("id desc")
 	}
-	return "LOWER(name) asc, id asc"
+	return query.Order("LOWER(name) asc, id asc")
 }
 
 func SearchChannels(keyword string, group string, model string, idSort bool, idFilter int, nameFilter string, tagFilter string, offset int, limit int) ([]*Channel, error) {
 	var channels []*Channel
 
 	// 执行查询（SQL 层分页，避免全量加载）
-	err := buildSearchChannelsQuery(keyword, group, model, idFilter, nameFilter, tagFilter).
-		Order(searchChannelsOrder(idSort)).
+	err := channelListOrder(buildSearchChannelsQuery(keyword, group, model, idFilter, nameFilter, tagFilter), idSort).
 		Offset(offset).
 		Limit(normalizeSearchChannelsLimit(limit)).
 		Find(&channels).Error
@@ -466,21 +477,9 @@ func SearchChannelsWithMeta(keyword string, group string, model string, idSort b
 	}
 
 	// type_counts：where（keyword/group/id/name/tag + status）聚合，不带 type 条件
-	typeCounts := make(map[int64]int64)
-	type typeCountResult struct {
-		Type  int64 `gorm:"column:type"`
-		Count int64 `gorm:"column:count"`
-	}
-	var typeCountResults []typeCountResult
-	err := applyStatusFilter(buildSearchChannelsQuery(keyword, group, model, idFilter, nameFilter, tagFilter)).
-		Select("type, count(*) as count").
-		Group("type").
-		Find(&typeCountResults).Error
+	typeCounts, err := countChannelsByType(applyStatusFilter(buildSearchChannelsQuery(keyword, group, model, idFilter, nameFilter, tagFilter)))
 	if err != nil {
 		return nil, 0, nil, err
-	}
-	for _, r := range typeCountResults {
-		typeCounts[r.Type] = r.Count
 	}
 
 	// total：where + status + type
@@ -499,8 +498,7 @@ func SearchChannelsWithMeta(keyword string, group string, model string, idSort b
 		itemsQuery = itemsQuery.Where("type = ?", typeFilter)
 	}
 	var channels []*Channel
-	err = itemsQuery.
-		Order(searchChannelsOrder(idSort)).
+	err = channelListOrder(itemsQuery, idSort).
 		Offset(offset).
 		Limit(normalizeSearchChannelsLimit(limit)).
 		Find(&channels).Error
@@ -533,29 +531,17 @@ func BatchInsertChannels(channels []Channel) error {
 	if len(channels) == 0 {
 		return nil
 	}
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
-
-	for _, chunk := range lo.Chunk(channels, 50) {
-		if err := tx.Create(&chunk).Error; err != nil {
-			tx.Rollback()
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if err := tx.InsertBatches(&channels); err != nil {
 			return err
 		}
-		for _, channel_ := range chunk {
-			if err := channel_.AddAbilities(dbstore.DB.Bind(tx)); err != nil {
-				tx.Rollback()
+		for i := range channels {
+			if err := channels[i].addAbilitiesTx(tx); err != nil {
 				return err
 			}
 		}
-	}
-	return tx.Commit().Error
+		return nil
+	})
 }
 
 func BatchDeleteChannels(ids []int) error {
@@ -563,21 +549,17 @@ func BatchDeleteChannels(ids []int) error {
 		return nil
 	}
 	// 使用事务 分批删除channel表和abilities表
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
-	for _, chunk := range lo.Chunk(ids, 200) {
-		if err := tx.Where("id in (?)", chunk).Delete(&Channel{}).Error; err != nil {
-			tx.Rollback()
-			return err
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
+			if err := tx.Where("id in (?)", chunk).Delete(&Channel{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
+				return err
+			}
 		}
-		if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-	return tx.Commit().Error
+		return nil
+	})
 }
 
 func (channel *Channel) GetPriority() int64 {
@@ -626,7 +608,7 @@ func (channel *Channel) Insert() error {
 		if err := tx.Create(channel).Error; err != nil {
 			return err
 		}
-		return channel.AddAbilities(tx)
+		return channel.addAbilitiesTx(tx)
 	})
 }
 
@@ -679,7 +661,7 @@ func (channel *Channel) Update() error {
 		if err := tx.Model(channel).First(channel, "id = ?", channel.Id).Error; err != nil {
 			return fmt.Errorf("failed to reload channel %d: %w", channel.Id, err)
 		}
-		return channel.UpdateAbilities(tx)
+		return channel.updateAbilitiesTx(tx)
 	})
 }
 
@@ -810,26 +792,33 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 // persistChannelStatus 在一个事务里把渠道 channelId 切换到 status，并让渠道能力的启用状态跟上
 // 渠道状态。changed 为 false 表示渠道本来就处于目标状态，没有写入。
 func persistChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool, err error) {
-	tx := dbstore.DB.Begin()
-	if tx.Error != nil {
-		return false, tx.Error
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			tx.Rollback()
-		}
-	}()
-	// 事务里的读写经带方言的事务句柄，提交与回滚经 Begin 返回的事务本身
-	txHandle := dbstore.DB.Bind(tx)
-
 	// 多 Key 的键状态与轮询游标（channel_info）共享同一份 JSON，读取、变更、写入直到提交
 	// 全程持有与读侧相同的按渠道锁，两个写者不可能互相覆盖。
 	pollingLock := GetChannelPollingLock(channelId)
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
-	channel, err := getChannelById(txHandle, channelId, true)
+	// saved 为真表示事务里的语句全部成功、回调已经返回：此后出错的只能是提交。
+	saved := false
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		var err error
+		changed, err = switchChannelStatusTx(tx, channelId, usingKey, status, reason)
+		if err != nil {
+			return err
+		}
+		saved = true
+		return nil
+	})
+	if err != nil && saved {
+		return false, fmt.Errorf("failed to commit status of channel %d: %w", channelId, err)
+	}
+	return changed, err
+}
+
+// switchChannelStatusTx 在事务 tx 里把渠道 channelId 切换到 status，并让渠道能力的启用状态跟上渠道
+// 状态。changed 为 false 表示渠道本来就处于目标状态，没有写入。
+func switchChannelStatusTx(tx *dbstore.Handle, channelId int, usingKey string, status int, reason string) (changed bool, err error) {
+	channel, err := getChannelById(tx, channelId, true)
 	if err != nil {
 		return false, fmt.Errorf("failed to load channel %d: %w", channelId, err)
 	}
@@ -850,18 +839,14 @@ func persistChannelStatus(channelId int, usingKey string, status int, reason str
 		channel.Status = status
 		statusChanged = true
 	}
-	if err := channel.saveStatusState(txHandle); err != nil {
+	if err := channel.saveStatusState(tx); err != nil {
 		return false, fmt.Errorf("failed to save status of channel %d: %w", channelId, err)
 	}
 	if statusChanged {
-		if err := UpdateAbilityStatus(txHandle, channelId, channel.Status == common.ChannelStatusEnabled); err != nil {
+		if err := UpdateAbilityStatus(tx, channelId, channel.Status == common.ChannelStatusEnabled); err != nil {
 			return false, fmt.Errorf("failed to update abilities of channel %d: %w", channelId, err)
 		}
 	}
-	if err := tx.Commit().Error; err != nil {
-		return false, fmt.Errorf("failed to commit status of channel %d: %w", channelId, err)
-	}
-	committed = true
 	return true, nil
 }
 
@@ -954,7 +939,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 			if err != nil {
 				return fmt.Errorf("failed to reload channel %d of tag %s: %w", channelId, tag, err)
 			}
-			if err := channel.UpdateAbilities(tx); err != nil {
+			if err := channel.updateAbilitiesTx(tx); err != nil {
 				return fmt.Errorf("failed to rebuild abilities of channel %d: %w", channelId, err)
 			}
 		}
@@ -986,14 +971,14 @@ func updateChannelUsedQuota(id int, quota int) {
 // deleteChannelsWhere 删除满足 condition 的渠道及其全部能力行，返回删除的渠道数。待删除的渠道行
 // 在事务里先行锁定，删除期间它们的启用状态不会被并发改动；能力行与渠道行在同一事务里删除，任一步
 // 失败整体回滚，返回的渠道数为 0。
-func deleteChannelsWhere(condition string, args ...any) (int64, error) {
+func deleteChannelsWhere(condition clause.Expression) (int64, error) {
 	var deleted int64
 	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		var ids []int
-		if err := tx.Model(&Channel{}).Clauses(clause.Locking{Strength: "UPDATE"}).Where(condition, args...).Pluck("id", &ids).Error; err != nil {
+		if err := tx.Model(&Channel{}).Clauses(clause.Locking{Strength: "UPDATE"}).Where(condition).Pluck("id", &ids).Error; err != nil {
 			return fmt.Errorf("failed to load channels to delete: %w", err)
 		}
-		for _, chunk := range lo.Chunk(ids, 200) {
+		for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
 			if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
 				return fmt.Errorf("failed to delete abilities of channels %v: %w", chunk, err)
 			}
@@ -1013,61 +998,72 @@ func deleteChannelsWhere(condition string, args ...any) (int64, error) {
 
 // DeleteChannelByStatus 删除状态为 status 的渠道及其全部能力行，返回删除的渠道数。
 func DeleteChannelByStatus(status int64) (int64, error) {
-	return deleteChannelsWhere("status = ?", status)
+	return deleteChannelsWhere(clause.Eq{Column: "status", Value: status})
 }
 
 // DeleteDisabledChannel 删除全部已停用的渠道（自动禁用与手动停用）及其能力行，返回删除的渠道数。
 func DeleteDisabledChannel() (int64, error) {
-	return deleteChannelsWhere("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled)
+	return deleteChannelsWhere(clause.Or(
+		clause.Eq{Column: "status", Value: common.ChannelStatusAutoDisabled},
+		clause.Eq{Column: "status", Value: common.ChannelStatusManuallyDisabled},
+	))
 }
 
-func GetPaginatedTags(offset int, limit int) ([]*string, error) {
-	return GetPaginatedChannelTags(dbstore.DB.Model(&Channel{}), offset, limit)
-}
-
-func GetPaginatedChannelTags(query *dbstore.Handle, offset int, limit int) ([]*string, error) {
-	var tags []*string
-	query = query.Select("DISTINCT tag").Where("tag is not null AND tag != ''")
-	if infradb.UsingPostgreSQL {
-		query = query.Order("tag asc")
-	} else {
-		query = query.Order("LOWER(tag) asc")
+// channelListQuery 返回渠道列表的基础查询，只保留满足过滤条件的渠道：group 的口径见
+// applyChannelGroupFilter；statusFilter 为 common.ChannelStatusEnabled 时只要启用的渠道，为 0 时只要
+// 未启用的，其余取值不限；typeFilter 非负时只要该类型的渠道，负数不限。
+func channelListQuery(group string, statusFilter int, typeFilter int) *dbstore.Handle {
+	query := applyChannelGroupFilter(dbstore.DB.Model(&Channel{}), group)
+	if statusFilter == common.ChannelStatusEnabled {
+		query = query.Where("status = ?", common.ChannelStatusEnabled)
+	} else if statusFilter == 0 {
+		query = query.Where("status != ?", common.ChannelStatusEnabled)
 	}
-	err := query.Offset(offset).Limit(limit).Find(&tags).Error
+	if typeFilter >= 0 {
+		query = query.Where("type = ?", typeFilter)
+	}
+	return query
+}
+
+// ListChannelTags 返回渠道列表的一页标签：标签去重、空标签不计，按标签名（不分大小写）升序，跳过
+// offset 个、至多 limit 个。过滤条件的口径见 channelListQuery。
+func ListChannelTags(group string, statusFilter int, typeFilter int, offset int, limit int) ([]*string, error) {
+	var tags []*string
+	err := channelListQuery(group, statusFilter, typeFilter).
+		Select("tag").
+		Where("tag is not null AND tag != ''").
+		Group("tag").
+		Order("LOWER(tag) asc").
+		Offset(offset).
+		Limit(limit).
+		Find(&tags).Error
 	return tags, err
 }
 
+// GetPaginatedTags 返回全部渠道的标签页，不限分组、状态与类型，其余口径同 ListChannelTags。
+func GetPaginatedTags(offset int, limit int) ([]*string, error) {
+	return ListChannelTags("", -1, -1, offset, limit)
+}
+
+// ListChannelsByTag 返回标签 tag 下满足过滤条件的全部渠道，按优先级、权重降序，不读取密钥列。
+// 过滤条件的口径见 channelListQuery。
+func ListChannelsByTag(tag string, group string, statusFilter int, typeFilter int) ([]*Channel, error) {
+	var channels []*Channel
+	err := channelListQuery(group, statusFilter, typeFilter).
+		Where("tag = ?", tag).
+		Order("priority desc, weight desc").
+		Omit("key").
+		Find(&channels).Error
+	return channels, err
+}
+
 func SearchTags(keyword string, group string, model string, idSort bool, idFilter int, nameFilter string, tagFilter string) ([]*string, error) {
-	var tags []*string
-
-	order := "LOWER(name) asc, id asc"
-	if idSort {
-		order = "id desc"
-	}
-
-	// 构造基础查询
-	baseQuery := dbstore.DB.Model(&Channel{}).Omit("key")
-
-	whereClause := "(id = ? OR name LIKE ? OR " + dbstore.CommonKeyCol + " = ? OR base_url LIKE ?) AND models LIKE ?"
-	args := []interface{}{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	// 独立过滤条件（AND 叠加），与 SearchChannels 保持一致
-	if idFilter > 0 {
-		baseQuery = baseQuery.Where("id = ?", idFilter)
-	}
-	if nameFilter != "" {
-		baseQuery = baseQuery.Where("name LIKE ?", "%"+nameFilter+"%")
-	}
-	if tagFilter != "" {
-		baseQuery = baseQuery.Where("tag LIKE ?", "%"+tagFilter+"%")
-	}
-
-	subQuery := baseQuery.
+	// 与 SearchChannels 使用同一组条件，取有标签的渠道
+	subQuery := channelListOrder(buildSearchChannelsQuery(keyword, group, model, idFilter, nameFilter, tagFilter), idSort).
 		Select("tag").
-		Where("tag != ''").
-		Order(order)
+		Where("tag != ''")
 
+	var tags []*string
 	err := dbstore.DB.Table("(?) as sub", subQuery).
 		Select("DISTINCT tag").
 		Find(&tags).Error
@@ -1290,24 +1286,38 @@ func (channel *Channel) GetHeaderOverride() map[string]interface{} {
 
 func GetChannelsByIds(ids []int) ([]*Channel, error) {
 	var channels []*Channel
-	err := dbstore.DB.Where("id in (?)", ids).Find(&channels).Error
-	return channels, err
+	for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
+		// 每一段读进自己的切片：查询会把传入的切片重置成这一次的结果
+		var loaded []*Channel
+		if err := dbstore.DB.Where("id in (?)", chunk).Find(&loaded).Error; err != nil {
+			return nil, err
+		}
+		channels = append(channels, loaded...)
+	}
+	return channels, nil
 }
 
 // BatchSetChannelTag 把渠道 ids 的标签改为 tag（nil 表示清除标签），并让这些渠道的能力行跟随新
 // 标签。渠道行的更新、读回与能力的重建在同一事务里完成，任一步失败整体回滚。
 func BatchSetChannelTag(ids []int, tag *string) error {
 	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error; err != nil {
-			return err
+		for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
+			if err := tx.Model(&Channel{}).Where("id in (?)", chunk).Update("tag", tag).Error; err != nil {
+				return err
+			}
 		}
 		// 渠道在事务内读回：拿到的是本事务刚写入的标签，据此重建能力
 		var channels []*Channel
-		if err := tx.Omit("key").Where("id in (?)", ids).Find(&channels).Error; err != nil {
-			return fmt.Errorf("failed to load channels %v: %w", ids, err)
+		for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
+			// 每一段读进自己的切片：查询会把传入的切片重置成这一次的结果
+			var loaded []*Channel
+			if err := tx.Omit("key").Where("id in (?)", chunk).Find(&loaded).Error; err != nil {
+				return fmt.Errorf("failed to load channels %v: %w", ids, err)
+			}
+			channels = append(channels, loaded...)
 		}
 		for _, channel := range channels {
-			if err := channel.UpdateAbilities(tx); err != nil {
+			if err := channel.updateAbilitiesTx(tx); err != nil {
 				return fmt.Errorf("failed to rebuild abilities of channel %d: %w", channel.Id, err)
 			}
 		}
@@ -1324,23 +1334,68 @@ func CountAllChannels() (int64, error) {
 
 // CountAllTags returns number of non-empty distinct tags
 func CountAllTags() (int64, error) {
-	return CountChannelTags(dbstore.DB.Model(&Channel{}))
+	return CountChannelTags("", -1, -1)
 }
 
-func CountChannelTags(query *dbstore.Handle) (int64, error) {
+// CountChannelTags 返回渠道列表里不同标签的个数，空标签不计。过滤条件的口径见 channelListQuery。
+func CountChannelTags(group string, statusFilter int, typeFilter int) (int64, error) {
 	var total int64
-	err := query.Where("tag is not null AND tag != ''").Distinct("tag").Count(&total).Error
+	err := channelListQuery(group, statusFilter, typeFilter).
+		Where("tag is not null AND tag != ''").
+		Distinct("tag").
+		Count(&total).Error
 	return total, err
+}
+
+// CountChannels 返回渠道列表里满足过滤条件的渠道总数。过滤条件的口径见 channelListQuery。
+func CountChannels(group string, statusFilter int, typeFilter int) (int64, error) {
+	var total int64
+	err := channelListQuery(group, statusFilter, typeFilter).Count(&total).Error
+	return total, err
+}
+
+// ListChannels 返回渠道列表的一页渠道：idSort 为真时按主键倒序，否则按名称（不分大小写）升序、主键
+// 升序；跳过 offset 行、至多返回 limit 行，不读取密钥列。没有渠道时返回空切片。
+// 过滤条件的口径见 channelListQuery。
+func ListChannels(group string, statusFilter int, typeFilter int, offset int, limit int, idSort bool) ([]*Channel, error) {
+	channels := make([]*Channel, 0)
+	err := channelListOrder(channelListQuery(group, statusFilter, typeFilter), idSort).
+		Limit(limit).
+		Offset(offset).
+		Omit("key").
+		Find(&channels).Error
+	return channels, err
+}
+
+// ChannelTypeCounts 返回渠道列表里各类型的渠道数。统计范围是分组与状态过滤之后的全部渠道，
+// 不受类型过滤影响。
+func ChannelTypeCounts(group string, statusFilter int) (map[int64]int64, error) {
+	return countChannelsByType(channelListQuery(group, statusFilter, -1))
+}
+
+// typeCountResult 是按类型分组计数的一行。
+type typeCountResult struct {
+	Type  int64 `gorm:"column:type"`
+	Count int64 `gorm:"column:count"`
+}
+
+// countChannelsByType 按 query 命中的渠道统计各类型的数量。
+func countChannelsByType(query *dbstore.Handle) (map[int64]int64, error) {
+	var results []typeCountResult
+	if err := query.Select("type, count(*) as count").Group("type").Find(&results).Error; err != nil {
+		return nil, err
+	}
+	counts := make(map[int64]int64)
+	for _, r := range results {
+		counts[r.Type] = r.Count
+	}
+	return counts, nil
 }
 
 // Get channels of specified type with pagination
 func GetChannelsByType(startIdx int, num int, idSort bool, channelType int) ([]*Channel, error) {
 	var channels []*Channel
-	order := "LOWER(name) asc, id asc"
-	if idSort {
-		order = "id desc"
-	}
-	err := dbstore.DB.Where("type = ?", channelType).Order(order).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
+	err := channelListOrder(dbstore.DB.Where("type = ?", channelType), idSort).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
 	return channels, err
 }
 

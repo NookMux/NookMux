@@ -20,7 +20,6 @@ import (
 	"github.com/NookMux/NookMux/internal/relay/channel/vertex"
 	"github.com/NookMux/NookMux/internal/store/audit"
 	"github.com/NookMux/NookMux/internal/store/channel"
-	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
@@ -118,26 +117,6 @@ func refreshChannelCache() {
 	}
 }
 
-func applyChannelStatusFilter(query *dbstore.Handle, statusFilter int) *dbstore.Handle {
-	if statusFilter == common.ChannelStatusEnabled {
-		return query.Where("status = ?", common.ChannelStatusEnabled)
-	}
-	if statusFilter == 0 {
-		return query.Where("status != ?", common.ChannelStatusEnabled)
-	}
-	return query
-}
-
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *dbstore.Handle {
-	query := dbstore.DB.Model(&channelstore.Channel{})
-	query = channelstore.ApplyChannelGroupFilter(query, group)
-	query = applyChannelStatusFilter(query, statusFilter)
-	if typeFilter >= 0 {
-		query = query.Where("type = ?", typeFilter)
-	}
-	return query
-}
-
 func GetAllChannels(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	channelData := make([]*channelstore.Channel, 0)
@@ -159,13 +138,13 @@ func GetAllChannels(c *gin.Context) {
 	var total int64
 
 	if enableTagMode {
-		tags, err := channelstore.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		tags, err := channelstore.ListChannelTags(groupFilter, statusFilter, typeFilter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError("failed to get paginated tags: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgChannelGetTagsFailed)
 			return
 		}
-		total, err = channelstore.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		total, err = channelstore.CountChannelTags(groupFilter, statusFilter, typeFilter)
 		if err != nil {
 			common.SysError("failed to count tags: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgChannelCountTagsFailed)
@@ -175,12 +154,7 @@ func GetAllChannels(c *gin.Context) {
 			if tag == nil || *tag == "" {
 				continue
 			}
-			var tagChannels []*channelstore.Channel
-			err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).
-				Where("tag = ?", *tag).
-				Order("priority desc, weight desc").
-				Omit("key").
-				Find(&tagChannels).Error
+			tagChannels, err := channelstore.ListChannelsByTag(*tag, groupFilter, statusFilter, typeFilter)
 			if err != nil {
 				common.SysError("failed to get channels by tag: " + err.Error())
 				httpapi.ApiErrorI18n(c, i18n.MsgChannelGetTagChannelsFailed)
@@ -189,23 +163,15 @@ func GetAllChannels(c *gin.Context) {
 			channelData = append(channelData, tagChannels...)
 		}
 	} else {
-		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
+		var err error
+		total, err = channelstore.CountChannels(groupFilter, statusFilter, typeFilter)
+		if err != nil {
 			common.SysError("failed to count channels: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgChannelCountFailed)
 			return
 		}
 
-		order := "LOWER(name) asc, id asc"
-		if idSort {
-			order = "id desc"
-		}
-
-		err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).
-			Order(order).
-			Limit(pageInfo.GetPageSize()).
-			Offset(pageInfo.GetStartIdx()).
-			Omit("key").
-			Find(&channelData).Error
+		channelData, err = channelstore.ListChannels(groupFilter, statusFilter, typeFilter, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), idSort)
 		if err != nil {
 			common.SysError("failed to get channels: " + err.Error())
 			httpapi.ApiErrorI18n(c, i18n.MsgChannelListFailed)
@@ -217,19 +183,11 @@ func GetAllChannels(c *gin.Context) {
 		clearChannelInfo(datum)
 	}
 
-	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
-	var results []struct {
-		Type  int64
-		Count int64
-	}
-	if err := countQuery.Select("type, count(*) as count").Group("type").Find(&results).Error; err != nil {
+	typeCounts, err := channelstore.ChannelTypeCounts(groupFilter, statusFilter)
+	if err != nil {
 		common.SysError("failed to count channel types: " + err.Error())
 		httpapi.ApiErrorI18n(c, i18n.MsgChannelTypeStatsFailed)
 		return
-	}
-	typeCounts := make(map[int64]int64)
-	for _, r := range results {
-		typeCounts[r.Type] = r.Count
 	}
 	httpapi.ApiSuccess(c, gin.H{
 		"items":       channelData,

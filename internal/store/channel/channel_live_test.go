@@ -265,9 +265,9 @@ func TestLiveChannelSearch(t *testing.T) {
 	})
 
 	t.Run("GetPaginatedChannelTags", func(t *testing.T) {
-		tags, err := channelstore.GetPaginatedChannelTags(dbstore.DB.Model(&channelstore.Channel{}), 0, 10)
+		tags, err := channelstore.ListChannelTags("", -1, -1, 0, 10)
 		if err != nil {
-			t.Fatalf("GetPaginatedChannelTags 失败: %v", err)
+			t.Fatalf("ListChannelTags 失败: %v", err)
 		}
 		if got, want := sortedTagStrings(tags), []string{"cn", "prod"}; !slices.Equal(got, want) {
 			t.Errorf("标签 = %q, want %q", got, want)

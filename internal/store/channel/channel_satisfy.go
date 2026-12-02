@@ -8,12 +8,14 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// enabledAbilityOfChannelCondition 是「分组 group 下模型 model 由渠道 channelID 启用」的查询条件。
-// group、model 都是保留字列：group 取 dbstore.CommonGroupCol 的引用形式，model 经占位符交给
-// 方言引用。
-func enabledAbilityOfChannelCondition(group, model string, channelID int) (string, []any) {
-	return dbstore.CommonGroupCol + " = ? AND ? = ? AND channel_id = ? AND enabled = ?",
-		[]any{group, clause.Column{Name: abilityModelColumn}, model, channelID, true}
+// enabledAbilityOfChannelCondition 是「分组 group 下模型 model 由渠道 channelID 启用」的条件。
+// group、model 都是保留字列，经 clause.Column 交给方言引用。
+func enabledAbilityOfChannelCondition(group string, model string, channelID int) clause.Expression {
+	return dbstore.Expr("? = ? AND ? = ? AND channel_id = ? AND enabled = ?",
+		clause.Column{Name: "group"}, group,
+		clause.Column{Name: abilityModelColumn}, model,
+		channelID, true,
+	)
 }
 
 // IsChannelEnabledForGroupModel 判断渠道 channelID 是否在分组 group 下提供模型 modelName。
@@ -64,8 +66,7 @@ func IsChannelEnabledForAnyGroupModel(groups []string, modelName string, channel
 // modelName：先按模型名查，没有时再按归一化后的模型名查。统计失败时返回错误。
 func isChannelEnabledForGroupModelDB(group string, modelName string, channelID int) (bool, error) {
 	var count int64
-	condition, args := enabledAbilityOfChannelCondition(group, modelName, channelID)
-	if err := dbstore.DB.Model(&Ability{}).Where(condition, args...).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&Ability{}).Where(enabledAbilityOfChannelCondition(group, modelName, channelID)).Count(&count).Error; err != nil {
 		return false, err
 	}
 	if count > 0 {
@@ -75,8 +76,7 @@ func isChannelEnabledForGroupModelDB(group string, modelName string, channelID i
 	if normalized == "" || normalized == modelName {
 		return false, nil
 	}
-	condition, args = enabledAbilityOfChannelCondition(group, normalized, channelID)
-	if err := dbstore.DB.Model(&Ability{}).Where(condition, args...).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&Ability{}).Where(enabledAbilityOfChannelCondition(group, normalized, channelID)).Count(&count).Error; err != nil {
 		return false, err
 	}
 	return count > 0, nil

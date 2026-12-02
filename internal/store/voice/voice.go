@@ -8,6 +8,8 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"strings"
 	"time"
+
+	"gorm.io/gorm/clause"
 )
 
 // 音色记录的状态/类型常量。
@@ -185,7 +187,7 @@ func ListVoices(params VoiceListParams) (*VoiceListResult, error) {
 		tx = tx.Where("operator_id = ?", params.OperatorId)
 	}
 	if vid := strings.TrimSpace(params.VoiceId); vid != "" {
-		tx = tx.Where("voice_id LIKE ?", "%"+vid+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Name: "voice_id"}, vid))
 	}
 	if params.StartTime > 0 {
 		tx = tx.Where("created_at >= ?", params.StartTime)
@@ -248,11 +250,5 @@ func ResolveVoiceForTTS(voiceId string) (found bool, upstreamVoiceId string, all
 // 用于定制音色流程的上游调用（文件上传、voice_clone）。返回的渠道包含 key 等敏感字段。
 // group 为空时匹配默认分组。
 func GetEnabledMiniMaxChannelForGroup(group string) (*channelstore.Channel, error) {
-	query := dbstore.DB.Model(&channelstore.Channel{}).Where("type = ?", channelconstant.ChannelTypeMiniMax).Where("status = ?", 1)
-	query = channelstore.ApplyChannelGroupFilter(query, group)
-	var channel channelstore.Channel
-	if err := query.Order("priority desc, id asc").First(&channel).Error; err != nil {
-		return nil, err
-	}
-	return &channel, nil
+	return channelstore.GetEnabledChannelByTypeInGroup(channelconstant.ChannelTypeMiniMax, group)
 }

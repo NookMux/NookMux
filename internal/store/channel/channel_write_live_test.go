@@ -34,18 +34,34 @@ func statementOn(table string) statementMatcher {
 	}
 }
 
-// statementOnFrom 命中对 table 的第 from 次及之后的写入语句（从 1 计）。
-func statementOnFrom(table string, from int) statementMatcher {
+// statementsFrom 让 match 从第 from 次命中起生效（从 1 计）。
+func statementsFrom(match statementMatcher, from int) statementMatcher {
 	var seen atomic.Int64
 	return func(tx *gorm.DB) bool {
-		if tx.Statement.Table != table {
+		if !match(tx) {
 			return false
 		}
 		return seen.Add(1) >= int64(from)
 	}
 }
 
-// failBefore 在 kind 类语句（gorm:create、gorm:update、gorm:delete）执行前拦下 match 命中的语句，
+// statementOnFrom 命中对 table 的第 from 次及之后的写入语句（从 1 计）。
+func statementOnFrom(table string, from int) statementMatcher {
+	return statementsFrom(statementOn(table), from)
+}
+
+// rawInsertsInto 命中往 table 只插入行的语句。渠道能力经句柄的 InsertIgnore 写入，语句由方言直接发出、
+// 不经过模型的插入回调，语句上没有模型，所以按语句文本认表：以「INSERT INTO 表」起头，达梦的写法以
+// 「MERGE INTO 表」起头。
+func rawInsertsInto(table string) statementMatcher {
+	quoted := dbstore.DB.Dialect.Quote(table)
+	return func(tx *gorm.DB) bool {
+		text := tx.Statement.SQL.String()
+		return strings.HasPrefix(text, "INSERT INTO "+quoted) || strings.HasPrefix(text, "MERGE INTO "+quoted)
+	}
+}
+
+// failBefore 在 kind 类语句（gorm:create、gorm:update、gorm:delete、gorm:raw）执行前拦下 match 命中的语句，
 // 让它们带着 errWriteFailed 失败；register 与 remove 是这类语句回调的登记与移除方法。返回的函数
 // 撤销注入，测试结束时也会撤销。
 func failBefore(t *testing.T, kind string, register func(name string, fn func(*gorm.DB)) error, remove func(name string) error, match statementMatcher) (stop func()) {
@@ -71,12 +87,12 @@ func failBefore(t *testing.T, kind string, register func(name string, fn func(*g
 	return stop
 }
 
-// failCreates 让 match 命中的插入语句在执行前即以 errWriteFailed 失败。
-func failCreates(t *testing.T, match statementMatcher) (stop func()) {
+// failInsertsInto 让 match 命中的只插入语句在执行前即以 errWriteFailed 失败。
+func failInsertsInto(t *testing.T, match statementMatcher) (stop func()) {
 	t.Helper()
 
-	creates := dbstore.DB.Callback().Create()
-	return failBefore(t, "gorm:create", creates.Before("gorm:create").Register, creates.Remove, match)
+	raw := dbstore.DB.Callback().Raw()
+	return failBefore(t, "gorm:raw", raw.Before("gorm:raw").Register, raw.Remove, match)
 }
 
 // failUpdates 让 match 命中的更新语句在执行前即以 errWriteFailed 失败。
@@ -421,7 +437,7 @@ func TestLiveChannelInsertAndDeleteKeepAbilitiesInStep(t *testing.T) {
 	}
 
 	failed := newChannel()
-	stop := failCreates(t, statementOn("abilities"))
+	stop := failInsertsInto(t, rawInsertsInto("abilities"))
 	err := failed.Insert()
 	stop()
 	requireErrorMentioning(t, err, errWriteFailed, "能力写入失败时 Insert")
@@ -718,7 +734,7 @@ func TestLiveFixAbilityReturnsErrorWhenAbilitiesRebuildFails(t *testing.T) {
 	errorLogs := captureSysError(t)
 
 	// 重建时对 abilities 的写入依次是两个渠道的能力；只让第二个失败。
-	stop := failCreates(t, statementOnFrom("abilities", 2))
+	stop := failInsertsInto(t, statementsFrom(rawInsertsInto("abilities"), 2))
 	successCount, failCount, err := channelstore.FixAbility()
 	stop()
 	if !errors.Is(err, channelstore.ErrAbilitiesNotRebuilt) {

@@ -8,6 +8,7 @@ import (
 	relayconstant "github.com/NookMux/NookMux/internal/relay/constant"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"github.com/samber/lo"
 )
 
 func preferChannelsByRequestFormat(channels []*Channel, preferredAPIType int, relayFormat relayconstant.RelayFormat) []*Channel {
@@ -36,9 +37,14 @@ func preferAbilitiesByRequestFormat(abilities []Ability, preferredAPIType int, r
 	var channels []Channel
 	// 候选能力已经取到，线路偏好只影响在它们之间选哪一个：读取渠道的线路设置失败时保留全部
 	// 候选能力，不让选渠道失败，错误记入系统错误日志。
-	if err := dbstore.DB.Select("id, type, setting").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to load channels %v for request format preference: %v", channelIDs, err))
-		return abilities
+	for _, chunk := range lo.Chunk(channelIDs, dbstore.MaxInListItems) {
+		// 每一段读进自己的切片：查询会把传入的切片重置成这一次的结果
+		var loaded []Channel
+		if err := dbstore.DB.Select("id, type, setting").Where("id IN ?", chunk).Find(&loaded).Error; err != nil {
+			common.SysError(fmt.Sprintf("failed to load channels %v for request format preference: %v", channelIDs, err))
+			return abilities
+		}
+		channels = append(channels, loaded...)
 	}
 
 	channelsByID := make(map[int]Channel, len(channels))

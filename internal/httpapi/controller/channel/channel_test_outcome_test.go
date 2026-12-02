@@ -24,6 +24,7 @@ import (
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -212,20 +213,56 @@ func assertSettleChannelTestEnablesChannelOnSuccess(t *testing.T) {
 // channelTestFaults 返回的判定让两类对 users 表的读取失败：
 //   - 第一次只读取分组列的语句。渠道按名称排序测试，它是第二个渠道的分组，这个渠道的测试
 //     因此发不出请求；
-//   - 读取整个 root 用户的语句。渠道启停之后的通知因此找不到收件人：通知一旦进入发送环节，
-//     内存限流会往协程池提交一个常驻的清理任务，runtime.WaitRelayTasks 从此等不到头。
+//   - 第二次起按角色读取 root 用户的语句。第一次是解析测试发起人，之后的读取来自渠道启停之后
+//     的通知：通知因此找不到收件人。通知一旦进入发送环节，内存限流会往协程池提交一个常驻的
+//     清理任务，runtime.WaitRelayTasks 从此等不到头。
 func channelTestFaults() testsupport.StatementMatcher {
-	var groupLookups atomic.Int64
+	var groupLookups, rootLookups atomic.Int64
 	return func(tx *gorm.DB) bool {
 		if tx.Statement.Table != "users" {
 			return false
 		}
-		if _, loadsRoot := tx.Statement.Dest.(**userstore.User); loadsRoot {
+		if selectsOnly(tx, "group") {
+			return groupLookups.Add(1) == 1
+		}
+		if !hasCondition(tx, "role = ?") {
+			return false
+		}
+		return rootLookups.Add(1) > 1
+	}
+}
+
+// selectsOnly 报告即将执行的读取是否只选出名为 column 的一列。GORM 的选列有两种形态：写在语句的
+// Selects 里（字符串，按调用方给的原样，列名可以带方言的引用符），或者已经构成 SELECT 子句的列清单；
+// 两种形态都认。
+func selectsOnly(tx *gorm.DB, column string) bool {
+	if len(tx.Statement.Selects) > 0 {
+		if len(tx.Statement.Selects) != 1 {
+			return false
+		}
+		quoted := dbstore.DB.Dialect.Quote(column)
+		return tx.Statement.Selects[0] == column || tx.Statement.Selects[0] == quoted
+	}
+	selectClause, ok := tx.Statement.Clauses["SELECT"]
+	if !ok {
+		return false
+	}
+	columns, ok := selectClause.Expression.(clause.Select)
+	return ok && columns.Expression == nil && len(columns.Columns) == 1 && columns.Columns[0].Name == column
+}
+
+// hasCondition 报告即将执行的语句是否带有文本为 condition 的条件。
+func hasCondition(tx *gorm.DB, condition string) bool {
+	where, ok := tx.Statement.Clauses["WHERE"].Expression.(clause.Where)
+	if !ok {
+		return false
+	}
+	for _, expr := range where.Exprs {
+		if comparison, ok := expr.(clause.Expr); ok && comparison.SQL == condition {
 			return true
 		}
-		onlyGroup := len(tx.Statement.Selects) == 1 && tx.Statement.Selects[0] == dbstore.CommonGroupCol
-		return onlyGroup && groupLookups.Add(1) == 1
 	}
+	return false
 }
 
 // assertTestAllChannelsLeavesUntestedChannels 全量渠道测试遇到没能发出测试请求的渠道时，

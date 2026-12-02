@@ -264,7 +264,7 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 		AutoBan:  &autoBan,
 	}
 	require.NoError(t, testDB.Create(&ch1).Error)
-	require.NoError(t, ch1.AddAbilities(dbstore.DB))
+	require.NoError(t, ch1.AddAbilities())
 
 	ch2 := channelstore.Channel{
 		Id:       2,
@@ -280,7 +280,7 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 		AutoBan:  &autoBan,
 	}
 	require.NoError(t, testDB.Create(&ch2).Error)
-	require.NoError(t, ch2.AddAbilities(dbstore.DB))
+	require.NoError(t, ch2.AddAbilities())
 
 	require.NoError(t, channelstore.InitChannelCache())
 
@@ -442,14 +442,14 @@ func TestRelay_ClientAbortMidStreamDoesNotRetry(t *testing.T) {
 		AutoBan:  &autoBan,
 	}
 	require.NoError(t, testDB.Create(&ch1).Error)
-	require.NoError(t, ch1.AddAbilities(dbstore.DB))
+	require.NoError(t, ch1.AddAbilities())
 
 	ch2 := ch1
 	ch2.Id = 2
 	ch2.Name = "channel-2"
 	ch2.Key = "sk-test2"
 	require.NoError(t, testDB.Create(&ch2).Error)
-	require.NoError(t, ch2.AddAbilities(dbstore.DB))
+	require.NoError(t, ch2.AddAbilities())
 
 	require.NoError(t, channelstore.InitChannelCache())
 
