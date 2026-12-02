@@ -6,7 +6,7 @@
 
 | 子包 | 核心能力与关键职责 |
 |---|---|
-| `db/` | 数据库类型常量与连接状态变量（`UsingSQLite`/`LogSqlType`/`SQLitePath` 等；GORM 连接与模型映射位于 `internal/store/db`）。 |
+| `db/` | 数据库类型常量与连接状态变量（`UsingSQLite`/`LogSqlType`/`SQLitePath` 等；GORM 连接与模型映射位于 `internal/store/db`）、整数除法是否截断的判定（`IntegerDivisionTruncates` / `LogDBIntegerDivisionTruncates`，分别对应主库与日志库）与驱动连接串的归一（`NormalizeMySQLDsn` 固定 `parseTime` 与 `clientFoundRows`，`NormalizeSQLiteDsn` 补 `busy_timeout` 与 `_txlock=immediate` 并拒绝非空的 `_time_format`）。 |
 | `redis/` | Redis 客户端句柄（`RDB`）与操作助手（`InitRedisClient`/`Redis*` 读写族）。 |
 | `cache/` | 业务级缓存实现：磁盘缓存（`disk_cache*.go`）、请求体存储（`body_storage.go`，含 `ErrRequestBodyTooLarge`）与 Redis 限流器（`limiter/`：内嵌 Lua、按 Redis 服务端时钟的原子滑动窗口 `SlidingWindowTake` / `SlidingWindowReserve`）。注：底层无业务依赖缓存原语位于 `pkg/cachex`。 |
 | `email/` | SMTP 邮件发送引擎（含 Outlook LOGIN 兼容认证）。 |
@@ -18,7 +18,7 @@
 | `tokenizer/` | Token 计数与用量估算服务（`tokenizer.go`、`token_estimator.go`、`token_counter.go`）。 |
 | `notify/` | 用户通知发送（邮件、webhook、bark、gotify）与频率控制。 |
 | `payment/` | 支付网关集成：易支付（epay）回调、Stripe Checkout 会话生成与 webhook 事件处理、分布式订单锁（`LockOrder`/`UnlockOrder`）。 |
-| `passkey/` | WebAuthn / Passkey 凭据解析与会话转换。 |
+| `passkey/` | WebAuthn / Passkey 凭据解析与会话转换；`WebAuthnUser` 只做数据转换、不访问数据库，凭据列表由控制器查好后经 `NewWebAuthnUser(user, credentials)` 传入，仪式数据的保存失败如实返回（`SaveSessionData` / `PopSessionData`）。 |
 | `custom_voice/` | MiniMax 定制语音克隆、试听与计费确认。 |
 
 ## 依赖与设计规则

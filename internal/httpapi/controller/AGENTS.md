@@ -6,7 +6,7 @@
 
 - 按资源垂直拆分独立子包（`channel/`、`user/`、`token/`、`billing/`、`topup/`、`relay/`、`option/`、`misc/` 等），包名统一增加 `controller` 后缀（如 `channelcontroller`/`usercontroller`），规避调用方局部变量名（`channel`/`user`/`token` 等）与包名遮蔽冲突。
 - 新增资源接口必须置于对应的资源子包；跨资源交互通过显式包 import 完成（例如 passkey → secure_verification、billing → token/channel），禁止重新合流为单包。
-- `testsupport/` 承载跨子包测试共享 fixture，仅允许被 `_test.go` 文件导入，严禁在生产代码中引用，且不得塞入 mock 伪造数据。
+- `testsupport/` 承载跨子包测试共享 fixture，仅允许被 `_test.go` 文件导入，严禁在生产代码中引用，且不得塞入 mock 伪造数据。控制器的失败路径用它的故障注入复现：`OpenTestDB`（临时 SQLite 库）、`FailReads` / `FailUpdates` / `FailCreates` / `FailDeletes` 与 `AfterRead`（按表、按第几次读取让语句失败或改写数据）、`SessionPoison`（让会话保存失败）、`FailUserCacheInvalidation`、`FailAuthVersionBump`；`BootLive` 让同一套用例在真实库上运行（`TestLive*`）。改写全局量（库句柄、缓存开关、Redis 客户端、日志输出端）的辅助函数在切换与复原前都先排空后台任务（`runtime.WaitRelayTasks`），后台协程不会遇到切换中的全局量；新增这类辅助函数时照此办理。
 
 ## 规则
 
@@ -15,6 +15,7 @@
 - 响应结构保持现有 `{ success, message, data }` 风格，避免为单个前端新增不兼容格式。
 - 不要为了前端改后端业务 API。字段不匹配时优先改前端适配本项目接口。
 - 安全相关控制器要保留二次验证、角色校验、限速和审计日志。
+- 存储层返回的错误先按类别分流：`errors.Is(err, dbstore.ErrNotFound)` 才走「不存在 / 未绑定」分支（回应用户不存在、未找到凭证等提示），其余错误记带原因的 `common.SysError` 并回应 `i18n.MsgDatabaseError`；不得把数据库错误当成「没有记录」（会跳过安全验证），也不得把它当成凭证错误回应给用户。
 
 ## API 设计
 
@@ -60,6 +61,8 @@
 
 审计调用必须在 **业务操作成功之后、HTTP 响应之前** 插入。如果操作有多个成功
 分支（如 `ManageUser` 的 `enable/disable/delete/add_quota`），每个分支都要埋点。
+
+资料或登录凭证的变更需要多步写入时（改密并递增凭证版本号、停用 2FA 并递增版本号、删除 Passkey 并递增版本号），把它们放进同一个事务：任一步失败整体回滚并回应数据库错误，此时不留审计；事务提交之后先写操作日志与审计日志，再由控制器失效该用户的缓存（涉及令牌缓存的变更连同令牌缓存一起失效）。失效出错时变更已经生效且已经留痕，同样回应数据库错误。
 
 ### before / after 数据约定
 

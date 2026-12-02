@@ -23,6 +23,16 @@
 **规则**:`internal/store/AGENTS.md` — 必须同时兼容 SQLite / MySQL >= 5.7.8 / PostgreSQL >= 9.6 / openGauss 7.0 / 达梦 DM8 / 金仓 KingbaseES。用 `db.UsingPostgreSQL`/`UsingSQLite`/`UsingMySQL`/`UsingKingbase`(`internal/infra/db/database.go`)分支处理差异,优先 GORM,原始 SQL 必须参数化。
 **场景**:SQLite 不支持 `ALTER COLUMN`,迁移要走 add-column 兼容模式;自由形态 JSON 文本用 `type:text`,结构化 JSON 对象用 `type:json`,严禁 JSONB。
 
+### 把数据库错误当成「没有记录」或按凭证错误回应
+**后果**:读取凭据或用户出错时跳过安全验证(例如设置 2FA、注册 Passkey 前的验证门),把数据库故障提示成「验证码错误」「注册失败」「访问令牌无效」。
+**规则**:`internal/store/AGENTS.md` 的「错误与写入约定」与 `internal/httpapi/controller/AGENTS.md` 的规则 — 查不到才返回 `dbstore.ErrNotFound`,调用方用 `errors.Is` 判定;其余错误记 `SysError` 并回数据库错误。
+**场景**:设置 2FA 前的验证门读取 Passkey 凭据出错,被当成「没有绑定 Passkey」而跳过安全验证;认证中间件的同类约定见 `internal/httpapi/middleware/AGENTS.md`。
+
+### GORM 整行保存、带 LIMIT 的删除与 SQLite 上删列
+**后果**:整行 `Save` 在 UPDATE 影响 0 行时回退成 INSERT,复活软删除的行;主键与零值时间进 SET,被达梦(-2664 修改自增列)与 MySQL(1292 零值时间)拒绝;带 `LIMIT` 的 `DELETE` 并非六库通用;SQLite 上 `DropColumn` 重建表后该表索引全部丢失。
+**规则**:`internal/store/AGENTS.md` 的「错误与写入约定」与多库兼容规范 — 更新用带主键条件的按列更新,主键只作 WHERE 条件;按范围删除用 `dbstore.DeleteInBatches`;删旧列排在 `AutoMigrate` 之前。
+**场景**:Passkey 登录成功后整行保存凭据,零值的登记时间被写进 SET,MySQL 以 1292 拒绝,登录无法完成;达梦上保存个人资料时主键进了 SET(-2664),保存失败。
+
 ---
 
 ## 后端 — 审计日志
