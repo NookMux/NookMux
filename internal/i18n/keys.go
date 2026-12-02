@@ -376,6 +376,7 @@ const (
 const (
 	MsgModelSyncGetModelsFailed         = "model_sync.get_models_failed"
 	MsgModelSyncFetchUpstreamFailed     = "model_sync.fetch_upstream_failed"
+	MsgModelSyncPartialFailure          = "model_sync.partial_failure"
 	MsgAuditFetchFailed                 = "audit.fetch_failed"
 	MsgPlaygroundAccessTokenUnsupported = "playground.access_token_unsupported"
 	MsgTopupStripeInvalidAPIKey         = "topup.stripe_invalid_api_key"
@@ -475,8 +476,8 @@ const (
 	MsgPasskeyDeleteDenied       = "passkey.delete_denied"
 	MsgPasskeyUnbound            = "passkey.unbound"
 	MsgPasskeyStateInvalid       = "passkey.state_invalid"
-	MsgPasskeyUserDisabled       = "passkey.user_disabled"
 	MsgPasskeyUpdateFailed       = "passkey.update_failed"
+	MsgPasskeyUserDisabled       = "passkey.user_disabled"
 	MsgPasskeyInvalidUserID      = "passkey.invalid_user_id"
 	MsgPasskeyResetOK            = "passkey.reset_success"
 	MsgPasskeyVerifyOK           = "passkey.verify_success"
@@ -489,6 +490,8 @@ const (
 	MsgPasskeyUserInfoFailed     = "passkey.user_info_failed"
 	MsgPasskeyUserHandleMismatch = "passkey.user_handle_mismatch"
 	MsgPasskeySaveVerifyFailed   = "passkey.save_verify_failed"
+	MsgPasskeyVerifyFailed       = "passkey.verify_failed"
+	MsgPasskeyConfigInvalid      = "passkey.config_invalid"
 )
 
 // Secure verification related messages
@@ -518,6 +521,7 @@ const (
 	MsgTwoFASetupRequired        = "twofa.setup_required"
 	MsgTwoFAAlreadyEnabled       = "twofa.already_enabled"
 	MsgTwoFACodeInvalid          = "twofa.code_invalid"
+	MsgTwoFALocked               = "twofa.locked"
 	MsgTwoFAEnableSuccess        = "twofa.enable_success"
 	MsgTwoFANotEnabled           = "twofa.not_enabled"
 	MsgTwoFADisableSuccess       = "twofa.disable_success"
@@ -904,4 +908,5 @@ const (
 	MsgDBMigrateLogPGSeqLogDone        = "db_migrate.log_pg_seq_log_done"
 	MsgDBMigrateUnsupportedDBType      = "db_migrate.unsupported_db_type"
 	MsgDBMigrateGetMaxValueFail        = "db_migrate.get_max_value_failed"
+	MsgDBMigrateRowCountMismatch       = "db_migrate.row_count_mismatch"
 )
