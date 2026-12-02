@@ -12,7 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strings"
 	"time"
 )
@@ -399,28 +399,16 @@ func serializeLogOther(other map[string]interface{}) string {
 	return common.MapToJsonStr(other)
 }
 
-// sanitizeLikeLiteral escapes SQL LIKE wildcards (% and _) and the ESCAPE
-// character (!) in a user-provided search term, following the project-wide
-// ESCAPE '!' convention (see sanitizeLikePattern in token.go).
-// Use this when wrapping user input with surrounding % wildcards for
-// substring matching.
-func sanitizeLikeLiteral(input string) string {
-	input = strings.ReplaceAll(input, "!", "!!")
-	input = strings.ReplaceAll(input, "_", "!_")
-	input = strings.ReplaceAll(input, "%", "!%")
-	return input
-}
-
 func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string, ip string, ua string, xTitle string, httpReferer string) (logs []*Log, total int64, err error) {
-	var tx *gorm.DB
+	var tx *dbstore.Handle
 	if logType == LogTypeUnknown {
-		tx = dbstore.LOG_DB.DB
+		tx = dbstore.LOG_DB
 	} else {
-		tx = dbstore.LOG_DB.DB.Where("logs.type = ?", logType)
+		tx = dbstore.LOG_DB.Where("logs.type = ?", logType)
 	}
 
 	if modelName != "" {
-		tx = tx.Where("logs.model_name like ?", modelName)
+		tx = tx.Where("? LIKE ? ESCAPE '!'", clause.Column{Table: "logs", Name: "model_name"}, dbstore.EscapeLike(modelName))
 	}
 	if username != "" {
 		tx = tx.Where("logs.username = ?", username)
@@ -435,16 +423,16 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 		tx = tx.Where("logs.upstream_request_id = ?", upstreamRequestId)
 	}
 	if ip != "" {
-		tx = tx.Where("logs.ip LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(ip)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ip"}, ip))
 	}
 	if ua != "" {
-		tx = tx.Where("logs.ua LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(ua)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ua"}, ua))
 	}
 	if xTitle != "" {
-		tx = tx.Where("logs.x_title LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(xTitle)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "x_title"}, xTitle))
 	}
 	if httpReferer != "" {
-		tx = tx.Where("logs.http_referer LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(httpReferer)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "http_referer"}, httpReferer))
 	}
 	if startTimestamp != 0 {
 		tx = tx.Where("logs.created_at >= ?", startTimestamp)
@@ -456,7 +444,7 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 		tx = tx.Where("logs.channel_id = ?", channel)
 	}
 	if group != "" {
-		tx = tx.Where("logs."+dbstore.LogGroupCol+" = ?", group)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "group"}, Value: group})
 	}
 	err = tx.Model(&Log{}).Count(&total).Error
 	if err != nil {
@@ -475,11 +463,11 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 const logSearchCountLimit = 10000
 
 func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string, ip string, ua string, xTitle string, httpReferer string) (logs []*Log, total int64, err error) {
-	var tx *gorm.DB
+	var tx *dbstore.Handle
 	if logType == LogTypeUnknown {
-		tx = dbstore.LOG_DB.DB.Where("logs.user_id = ?", userId)
+		tx = dbstore.LOG_DB.Where("logs.user_id = ?", userId)
 	} else {
-		tx = dbstore.LOG_DB.DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
+		tx = dbstore.LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
 	}
 
 	if modelName != "" {
@@ -499,16 +487,16 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		tx = tx.Where("logs.upstream_request_id = ?", upstreamRequestId)
 	}
 	if ip != "" {
-		tx = tx.Where("logs.ip LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(ip)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ip"}, ip))
 	}
 	if ua != "" {
-		tx = tx.Where("logs.ua LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(ua)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ua"}, ua))
 	}
 	if xTitle != "" {
-		tx = tx.Where("logs.x_title LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(xTitle)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "x_title"}, xTitle))
 	}
 	if httpReferer != "" {
-		tx = tx.Where("logs.http_referer LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(httpReferer)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "http_referer"}, httpReferer))
 	}
 	if startTimestamp != 0 {
 		tx = tx.Where("logs.created_at >= ?", startTimestamp)
@@ -517,7 +505,7 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		tx = tx.Where("logs.created_at <= ?", endTimestamp)
 	}
 	if group != "" {
-		tx = tx.Where("logs."+dbstore.LogGroupCol+" = ?", group)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "group"}, Value: group})
 	}
 	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
 	if err != nil {
@@ -588,7 +576,7 @@ func buildStatConditions(tx *dbstore.Handle, filter LogStatFilter, startTimestam
 		tx = tx.Where("logs.channel_id = ?", filter.Channel)
 	}
 	if filter.Group != "" {
-		tx = tx.Where("logs."+dbstore.LogGroupCol+" = ?", filter.Group)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "group"}, Value: filter.Group})
 	}
 	if filter.RequestId != "" {
 		tx = tx.Where("logs.request_id = ?", filter.RequestId)
@@ -597,16 +585,16 @@ func buildStatConditions(tx *dbstore.Handle, filter LogStatFilter, startTimestam
 		tx = tx.Where("logs.upstream_request_id = ?", filter.UpstreamRequestId)
 	}
 	if filter.Ip != "" {
-		tx = tx.Where("logs.ip LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(filter.Ip)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ip"}, filter.Ip))
 	}
 	if filter.Ua != "" {
-		tx = tx.Where("logs.ua LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(filter.Ua)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ua"}, filter.Ua))
 	}
 	if filter.XTitle != "" {
-		tx = tx.Where("logs.x_title LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(filter.XTitle)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "x_title"}, filter.XTitle))
 	}
 	if filter.HttpReferer != "" {
-		tx = tx.Where("logs.http_referer LIKE ? ESCAPE '!'", "%"+sanitizeLikeLiteral(filter.HttpReferer)+"%")
+		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "http_referer"}, filter.HttpReferer))
 	}
 	return tx, nil
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 	"sync"
 	"time"
 )
@@ -426,30 +427,30 @@ const quotaDataAggregateSelect = "model_name, sum(count) as count, sum(quota) as
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
-	err = dbstore.DB.DB.Table("quota_data").
+	err = dbstore.DB.Table("quota_data").
 		Select(quotaDataAggregateSelect).
 		Where("username = ? and created_at >= ? and created_at <= ?", username, startTime, endTime).
-		Group("model_name, created_at").
+		Group("model_name", "created_at").
 		Find(&quotaDatas).Error
 	return quotaDatas, err
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
-	err = dbstore.DB.DB.Table("quota_data").
+	err = dbstore.DB.Table("quota_data").
 		Select(quotaDataAggregateSelect).
 		Where("user_id = ? and created_at >= ? and created_at <= ?", userId, startTime, endTime).
-		Group("model_name, created_at").
+		Group("model_name", "created_at").
 		Find(&quotaDatas).Error
 	return quotaDatas, err
 }
 
 func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
-	err = dbstore.DB.DB.Table("quota_data").
+	err = dbstore.DB.Table("quota_data").
 		Select("username, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(fail_count) as fail_count").
 		Where("created_at >= ? and created_at <= ?", startTime, endTime).
-		Group("username, created_at").
+		Group("username", "created_at").
 		Find(&quotaDatas).Error
 	return quotaDatas, err
 }
@@ -515,7 +516,7 @@ func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaDat
 	// 从quota_data表中查询数据
 	// only select model_name, sum(count) as count, sum(quota) as quota, model_name, created_at from quota_data group by model_name, created_at;
 	//err = DB.Table("quota_data").Where("created_at >= ? and created_at <= ?", startTime, endTime).Find(&quotaDatas).Error
-	err = dbstore.DB.DB.Table("quota_data").Select(quotaDataAggregateSelect).Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name, created_at").Find(&quotaDatas).Error
+	err = dbstore.DB.Table("quota_data").Select(quotaDataAggregateSelect).Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name", "created_at").Find(&quotaDatas).Error
 	return quotaDatas, err
 }
 
@@ -599,29 +600,26 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 
 	// 日志类型常量属 logstore 包，而 logstore 反向依赖本包，此处沿用既有
 	// 字面量：2 = 消费（成功），5 = 错误（失败）。
-	bucketExpr := logTimeBucketExpr(3600)
-
 	// 聚合结果行（小时桶对齐后的 created_at 已是桶起点）
 	type quotaAggRow struct {
 		UserId    int
 		Username  string
 		ModelName string
 		Platform  string
-		// CreatedAt 是分桶表达式的结果。整数除法不截断的日志库上该表达式带 FLOOR，
-		// 结果是浮点数，按浮点数读出，使用时转成整数。
-		CreatedAt float64
+		CreatedAt int64
 		Count     int
 		Quota     int
 		TokenUsed int
 	}
-	groupDims := fmt.Sprintf("user_id, username, model_name, platform, %s", bucketExpr)
+	// hourBucket 是日志库上的整点分桶表达式，列名按日志库自己的方言引用。
+	hourBucket := dbstore.LOG_DB.TimeBucket(clause.Column{Name: "created_at"}, 3600, 0)
 
 	// 成功请求（type = 2）：按维度与小时桶聚合次数、额度与 token。
 	var successRows []quotaAggRow
-	err := dbstore.LOG_DB.DB.Table("logs").
-		Select(fmt.Sprintf("user_id, username, model_name, platform, %s as created_at, count(*) as count, sum(quota) as quota, sum(prompt_tokens + completion_tokens) as token_used", bucketExpr)).
+	err := dbstore.LOG_DB.Table("logs").
+		Select("user_id, username, model_name, platform, ? AS created_at, count(*) AS count, sum(quota) AS quota, sum(prompt_tokens + completion_tokens) AS token_used", hourBucket).
 		Where("type = 2 and created_at >= ? and created_at <= ?", startTime, endTime).
-		Group(groupDims).
+		Group("user_id", "username", "model_name", "platform", hourBucket).
 		Find(&successRows).Error
 	if err != nil {
 		return fmt.Errorf("查询成功日志失败: %w", err)
@@ -629,10 +627,10 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 
 	// 失败请求（type = 5）：仅聚合次数。
 	var failRows []quotaAggRow
-	err = dbstore.LOG_DB.DB.Table("logs").
-		Select(fmt.Sprintf("user_id, username, model_name, platform, %s as created_at, count(*) as count", bucketExpr)).
+	err = dbstore.LOG_DB.Table("logs").
+		Select("user_id, username, model_name, platform, ? AS created_at, count(*) AS count", hourBucket).
 		Where("type = 5 and created_at >= ? and created_at <= ?", startTime, endTime).
-		Group(groupDims).
+		Group("user_id", "username", "model_name", "platform", hourBucket).
 		Find(&failRows).Error
 	if err != nil {
 		return fmt.Errorf("查询失败日志失败: %w", err)
@@ -665,7 +663,7 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 	for _, r := range successRows {
 		// 根据写入层聚合粒度配置调整 key 维度和 token 记录
 		userId, username, modelName, tokenUsed := applyTrackingConfig(r.UserId, r.Username, r.ModelName, r.TokenUsed)
-		v := ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: int64(r.CreatedAt)})
+		v := ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: r.CreatedAt})
 		v.Count += r.Count
 		v.Quota += r.Quota
 		v.TokenUsed += tokenUsed
@@ -673,13 +671,13 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 	for _, r := range failRows {
 		// 失败日志按同一配置聚合 key 维度（不记录 token）
 		userId, username, modelName, _ := applyTrackingConfig(r.UserId, r.Username, r.ModelName, 0)
-		ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: int64(r.CreatedAt)}).FailCount += r.Count
+		ensureVal(aggKey{UserId: userId, Username: username, ModelName: modelName, Platform: r.Platform, HourStart: r.CreatedAt}).FailCount += r.Count
 	}
 
 	// 构建批量插入数据
-	batch := make([]*QuotaData, 0, len(merged))
+	batch := make([]QuotaData, 0, len(merged))
 	for k, v := range merged {
-		batch = append(batch, &QuotaData{
+		batch = append(batch, QuotaData{
 			UserID:    k.UserId,
 			Username:  k.Username,
 			ModelName: k.ModelName,
@@ -692,14 +690,14 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 		})
 	}
 
-	// 事务保护：先删后插，删除与插入同一个事务；删除按主键分批，每条语句最多删
-	// DefaultDeleteBatchSize 行，各批都落在这个事务里，随它一起提交或回滚。
+	// 事务保护：先删后插，删除与插入同一个事务，随它一起提交或回滚；删除按主键
+	// 分批，每条语句最多删 DefaultDeleteBatchSize 行，插入按 InsertBatches 的批大小分批。
 	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if _, err := tx.Model(&QuotaData{}).Where("created_at >= ? and created_at <= ?", startTime, endTime).DeleteInBatches(dbstore.DefaultDeleteBatchSize); err != nil {
 			return fmt.Errorf("删除旧 quota_data 失败: %w", err)
 		}
 		if len(batch) > 0 {
-			if err := tx.Table("quota_data").CreateInBatches(batch, 100).Error; err != nil {
+			if err := tx.InsertBatches(&batch); err != nil {
 				return fmt.Errorf("插入 quota_data 失败: %w", err)
 			}
 		}

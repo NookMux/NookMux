@@ -272,23 +272,14 @@ func assertRankingDayBuckets(t *testing.T) {
 	assert.Equal(t, localPlatformDays, sortPlatformBuckets(platforms))
 }
 
-// TestLiveRankingBucketsOnMainDB 排行榜的时间分桶与总量查询在当前库上执行并把桶与 token
-// 用量读成整数：整数除法不截断的库走 FLOOR 分桶，截断的库直接整除，结果一致。
+// TestLiveRankingBucketsOnMainDB 排行榜的时间分桶与总量查询在当前库上执行，桶与 token
+// 用量都读成整数。
 func TestLiveRankingBucketsOnMainDB(t *testing.T) {
 	bootRankingStore(t)
-	t.Logf("库：%s，整数除法%s", storetest.Current(t).Kind, truncationLabel(storetest.Current(t).Kind))
+	t.Logf("库：%s", storetest.Current(t).Kind)
 
 	assertRankingHourlyBuckets(t)
 	assertRankingDayBuckets(t)
-}
-
-// truncationLabel 给出一种数据库的整数除法是否向零截断的文字说明。
-func truncationLabel(kind storetest.Kind) string {
-	switch kind {
-	case storetest.KindMySQL, storetest.KindOpenGauss, storetest.KindKingbase:
-		return "不截断（FLOOR 分桶）"
-	}
-	return "向零截断（直接整除）"
 }
 
 // TestLiveRankingBucketsOnMixedLogDB 主库与日志库是不同家族的数据库时，排行榜分桶读取
@@ -310,7 +301,7 @@ func TestLiveRankingBucketsOnMixedLogDB(t *testing.T) {
 	if err := dbmigrate.InitLogDB(); err != nil {
 		t.Fatalf("InitLogDB 失败: %v", err)
 	}
-	t.Logf("主库 %s（%s），日志库 %s（%s）", main.Kind, truncationLabel(main.Kind), logTarget.Kind, truncationLabel(logTarget.Kind))
+	t.Logf("主库 %s，日志库 %s", main.Kind, logTarget.Kind)
 
 	seedRankingLogs(t, []map[string]any{
 		consumeLog("model-m", "web", rankingHour+59, 3, 5),

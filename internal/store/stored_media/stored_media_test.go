@@ -127,6 +127,62 @@ func TestDeleteStoredMediaInRangeFiltersByType(t *testing.T) {
 	}
 }
 
+// TestDeleteStoredMediaByIDsChunksInList 按 id 批量删除时，id 列表按 dbstore.MaxInListItems
+// 分块，每块一条 DELETE 语句：跨过分块边界的列表分两条语句删除，删除的行数是各块之和；userId
+// 限定了归属时，别的用户的行不在删除范围内。
+func TestDeleteStoredMediaByIDsChunksInList(t *testing.T) {
+	db := setupStoredMediaTestDB(t)
+
+	rows := make([]*StoredMedia, 0, 3)
+	for i := 0; i < 3; i++ {
+		row := &StoredMedia{UserId: 1, MediaType: MediaTypeImage, CreatedAt: int64(100 + i), Sha256: fmt.Sprintf("sha-%d", i), Data: LargeBlob("x")}
+		mustInsertMedia(t, row)
+		rows = append(rows, row)
+	}
+	foreign := &StoredMedia{UserId: 2, MediaType: MediaTypeImage, CreatedAt: 300, Sha256: "sha-foreign", Data: LargeBlob("x")}
+	mustInsertMedia(t, foreign)
+
+	// 第一块装满 MaxInListItems 个 id，其中只有前两行在库里；其余是不存在的 id。第三行落在第二块。
+	ids := make([]string, 0, dbstore.MaxInListItems+1)
+	ids = append(ids, rows[0].Id, rows[1].Id)
+	for len(ids) < dbstore.MaxInListItems {
+		ids = append(ids, fmt.Sprintf("missing-%04d", len(ids)))
+	}
+	ids = append(ids, rows[2].Id, foreign.Id)
+
+	// 按执行顺序记录 stored_media 上每条 DELETE 语句影响的行数。
+	var affected []int64
+	const callback = "test:record_delete_rows"
+	if err := db.Callback().Delete().After("gorm:delete").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "stored_media" {
+			affected = append(affected, tx.RowsAffected)
+		}
+	}); err != nil {
+		t.Fatalf("注册 DELETE 语句记录回调失败: %v", err)
+	}
+
+	// 用户 2 的那一行不在删除范围内。
+	deleted, err := DeleteStoredMediaByIDs(context.Background(), ids, 1)
+	if err != nil {
+		t.Fatalf("delete by ids: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("deleted = %d, want 3", deleted)
+	}
+	// 第一块命中用户 1 的两行，第二块命中一行。
+	if len(affected) != 2 || affected[0] != 2 || affected[1] != 1 {
+		t.Fatalf("每条 DELETE 语句影响的行数 = %v, want [2 1]", affected)
+	}
+	var remaining int64
+	db.Model(&StoredMedia{}).Count(&remaining)
+	if remaining != 1 {
+		t.Fatalf("remaining rows = %d, want 1（用户 2 的行不被删除）", remaining)
+	}
+	if _, err := GetStoredMediaByID(context.Background(), foreign.Id); err != nil {
+		t.Fatalf("user 2 的媒体应保留: %v", err)
+	}
+}
+
 func TestEnsureStoredMediaPoolLimitEvictsOldestPerType(t *testing.T) {
 	setupStoredMediaTestDB(t)
 

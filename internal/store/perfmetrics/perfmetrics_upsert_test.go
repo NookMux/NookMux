@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // openPerfMetricsTestDB 用临时文件上的 SQLite 库替换主库句柄，只建 perf_metrics 表；测试结束时
@@ -119,7 +120,7 @@ func loadPerfBucket(t *testing.T, k bucketKey) BucketAgg {
 
 	var rows []BucketAgg
 	if err := dbstore.DB.Table(perfMetricsTable).
-		Where("model_name = ? AND "+dbstore.CommonGroupCol+" = ? AND bucket_start = ?", k.model, k.group, k.bucketStart).
+		Where(dbstore.Expr("model_name = ? AND ? = ? AND bucket_start = ?", k.model, clause.Column{Name: "group"}, k.group, k.bucketStart)).
 		Find(&rows).Error; err != nil {
 		t.Fatalf("读回指标桶失败: %v", err)
 	}
@@ -184,8 +185,8 @@ func TestUpsertPerfMetricStartsNewRoundOutsideTransactionAfterInsertConflict(t *
 		armed = false
 		row := map[string]any{"model_name": k.model, "group": k.group, "bucket_start": k.bucketStart, "request_count": 1}
 		if err := tx.Session(&gorm.Session{NewDB: true}).Exec(
-			"INSERT INTO perf_metrics (model_name, "+dbstore.CommonGroupCol+", bucket_start, request_count) VALUES (?, ?, ?, ?)",
-			row["model_name"], row["group"], row["bucket_start"], row["request_count"],
+			"INSERT INTO perf_metrics (model_name, ?, bucket_start, request_count) VALUES (?, ?, ?, ?)",
+			clause.Column{Name: "group"}, row["model_name"], row["group"], row["bucket_start"], row["request_count"],
 		).Error; err != nil {
 			_ = tx.AddError(err)
 		}

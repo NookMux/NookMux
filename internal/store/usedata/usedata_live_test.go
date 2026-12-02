@@ -265,12 +265,13 @@ func TestLiveSaveQuotaDataCacheReportsWriteFailures(t *testing.T) {
 	})
 }
 
-// TestLiveRecalculateQuotaDataReplacesRangeAcrossInsertBatches 重算的聚合结果超过一批（100 行）
-// 时分多批写入：130 个用户各聚合成一行，逐行计数准确，区间内原有的聚合行全部被替换。
+// TestLiveRecalculateQuotaDataReplacesRangeAcrossInsertBatches 重算的聚合结果超过单条 INSERT 的
+// 行数上限（dbstore.MaxInsertRows，达梦上的上限更小）时分多批写入：用户数比上限多 30 个，每个
+// 用户各聚合成一行，逐行计数准确，区间内原有的聚合行全部被替换。
 func TestLiveRecalculateQuotaDataReplacesRangeAcrossInsertBatches(t *testing.T) {
 	bootQuotaDataStore(t)
 
-	const users = 130
+	users := dbstore.MaxInsertRows + 30
 	rows := make([]map[string]any, 0, users*3)
 	log := func(userId int, createdOffset int64, logType int) map[string]any {
 		return map[string]any{

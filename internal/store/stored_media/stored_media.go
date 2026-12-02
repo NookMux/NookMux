@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/samber/lo"
 	"strings"
 )
 
@@ -82,24 +83,26 @@ type MediaConvertStats struct {
 // GetMediaConvertStatsByUserId 按用户和时间范围统计转URL数量
 func GetMediaConvertStatsByUserId(userId int, startTime, endTime int64) (MediaConvertStats, error) {
 	var stats MediaConvertStats
-	err := countMediaConvert(&stats, "user_id = ? AND created_at >= ? AND created_at <= ?", userId, startTime, endTime)
+	query := dbstore.DB.Model(&StoredMedia{}).Where("user_id = ? AND created_at >= ? AND created_at <= ?", userId, startTime, endTime)
+	err := countMediaConvert(&stats, query)
 	return stats, err
 }
 
 // GetAllMediaConvertStats 按时间范围统计所有用户的转URL数量
 func GetAllMediaConvertStats(startTime, endTime int64) (MediaConvertStats, error) {
 	var stats MediaConvertStats
-	err := countMediaConvert(&stats, "created_at >= ? AND created_at <= ?", startTime, endTime)
+	query := dbstore.DB.Model(&StoredMedia{}).Where("created_at >= ? AND created_at <= ?", startTime, endTime)
+	err := countMediaConvert(&stats, query)
 	return stats, err
 }
 
-func countMediaConvert(stats *MediaConvertStats, cond string, args ...any) error {
+// countMediaConvert 按 query 限定的范围统计各类媒体的转URL数量，结果写入 stats。
+func countMediaConvert(stats *MediaConvertStats, query *dbstore.Handle) error {
 	var rows []struct {
 		MediaType string
 		Cnt       int64
 	}
-	if err := dbstore.DB.Model(&StoredMedia{}).
-		Where(cond, args...).
+	if err := query.
 		Select("media_type, count(1) as cnt").
 		Group("media_type").
 		Scan(&rows).Error; err != nil {
@@ -224,6 +227,9 @@ func GetStoredMediaByUserAndSha(ctx context.Context, userId int, mediaType strin
 	return &m, nil
 }
 
+// DeleteStoredMediaByIDs 删除 ids 所指的媒体，userId 大于 0 时只删除属于该用户的媒体，返回删除的
+// 行数。ids 按 dbstore.MaxInListItems 分块，每块一条 DELETE 语句、各自提交；中途出错时返回
+// 已删除的行数与错误。
 func DeleteStoredMediaByIDs(ctx context.Context, ids []string, userId int) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -231,12 +237,19 @@ func DeleteStoredMediaByIDs(ctx context.Context, ids []string, userId int) (int6
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	db := dbstore.DB.WithContext(ctx).Where("id IN ?", ids)
-	if userId > 0 {
-		db = db.Where("user_id = ?", userId)
+	var deleted int64
+	for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
+		query := dbstore.DB.WithContext(ctx).Where("id IN ?", chunk)
+		if userId > 0 {
+			query = query.Where("user_id = ?", userId)
+		}
+		result := query.Delete(&StoredMedia{})
+		if result.Error != nil {
+			return deleted, result.Error
+		}
+		deleted += result.RowsAffected
 	}
-	result := db.Delete(&StoredMedia{})
-	return result.RowsAffected, result.Error
+	return deleted, nil
 }
 
 // DeleteStoredMediaInRange 删除指定类型、created_at 在 [startTimestamp, endTimestamp]

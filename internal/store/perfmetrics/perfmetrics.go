@@ -267,12 +267,10 @@ var errPerfMetricInsertConflict = errors.New("perf metrics bucket was inserted b
 // 后到的事务在此排队等候。插入撞上唯一键说明并发落库刚插入了这个桶，重试在事务之外另起
 // 一轮。
 func upsertPerfMetric(k bucketKey, c bucketCounters) error {
-	// keyCondition 按唯一键 uk_perf_model_group_bucket 唯一定位一个指标桶。
-	keyCondition := "model_name = ? AND " + dbstore.CommonGroupCol + " = ? AND bucket_start = ?"
 	updates := perfMetricIncrement(c)
 	var lastConflict error
 	for round := 0; round < perfUpsertMaxRounds; round++ {
-		conflict, err := accumulatePerfMetric(k, c, keyCondition, updates)
+		conflict, err := accumulatePerfMetric(k, c, updates)
 		if !conflict {
 			return err
 		}
@@ -281,22 +279,29 @@ func upsertPerfMetric(k bucketKey, c bucketCounters) error {
 	return fmt.Errorf("累加与插入交替 %d 轮后仍撞唯一键: %w", perfUpsertMaxRounds, lastConflict)
 }
 
-// accumulatePerfMetric 在一个事务里把一桶计数累加到 keyCondition 所指的指标桶上，返回是否
-// 撞上了并发落库插入的桶行（conflict 为真时 err 带着撞键的原因）与出错原因。
+// accumulatePerfMetric 在一个事务里把一桶计数累加到 k 所指的指标桶上（按唯一键
+// model_name、group、bucket_start 定位），返回是否撞上了并发落库插入的桶行（conflict 为真时
+// err 带着撞键的原因）与出错原因。
 //
 // 先按唯一键查桶行在不在，再发语句：桶行存在就累加，不存在就插入。累加只发给已经存在的
 // 桶行：对不存在的唯一键做 UPDATE 时，MySQL 默认的可重复读会在索引间隙上加间隙锁，并发的
 // 几方各持着间隙锁再往同一处插入，会互相等待而死锁。累加没有命中任何行说明桶行刚被保留期
 // 清理删掉，与不存在同样处理，接着插入。
-func accumulatePerfMetric(k bucketKey, c bucketCounters, keyCondition string, updates map[string]any) (conflict bool, err error) {
+func accumulatePerfMetric(k bucketKey, c bucketCounters, updates map[string]any) (conflict bool, err error) {
+	// keyCondition 按唯一键 uk_perf_model_group_bucket 唯一定位一个指标桶。
+	keyCondition := clause.And(
+		clause.Eq{Column: clause.Column{Name: "model_name"}, Value: k.model},
+		clause.Eq{Column: clause.Column{Name: "group"}, Value: k.group},
+		clause.Eq{Column: clause.Column{Name: "bucket_start"}, Value: k.bucketStart},
+	)
 	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		var existing int64
-		if err := tx.Model(&PerfMetric{}).Where(keyCondition, k.model, k.group, k.bucketStart).Count(&existing).Error; err != nil {
+		if err := tx.Model(&PerfMetric{}).Where(keyCondition).Count(&existing).Error; err != nil {
 			return err
 		}
 		if existing > 0 {
 			result := tx.Model(&PerfMetric{}).
-				Where(keyCondition, k.model, k.group, k.bucketStart).
+				Where(keyCondition).
 				Updates(updates)
 			if result.Error != nil {
 				return result.Error
@@ -385,7 +390,9 @@ type BucketAgg struct {
 	GenerationMs   int64
 }
 
-const bucketSumSelect = "model_name, %s, bucket_start, sum(request_count) as request_count, sum(success_count) as success_count, sum(total_latency_ms) as total_latency_ms, sum(total_frt_ms) as total_frt_ms, sum(frt_count) as frt_count, sum(output_tokens) as output_tokens, sum(generation_ms) as generation_ms"
+// bucketSumSelect 是逐桶聚合的选列，占位符处是 group 列：group 是保留字，经 clause.Column
+// 由方言引用。
+const bucketSumSelect = "model_name, ?, bucket_start, sum(request_count) as request_count, sum(success_count) as success_count, sum(total_latency_ms) as total_latency_ms, sum(total_frt_ms) as total_frt_ms, sum(frt_count) as frt_count, sum(output_tokens) as output_tokens, sum(generation_ms) as generation_ms"
 
 // GetPerfMetricBuckets 查询单模型在窗口内、指定分组集合的逐桶聚合
 // （数据库行 + 内存热桶合并），按桶起点与分组名排序返回。
@@ -394,10 +401,11 @@ func GetPerfMetricBuckets(modelName string, groups []string, startTs, endTs int6
 		return nil, nil
 	}
 	var rows []BucketAgg
-	err := dbstore.DB.DB.Table("perf_metrics").
-		Select(fmt.Sprintf(bucketSumSelect, dbstore.CommonGroupCol)).
-		Where("model_name = ? AND bucket_start >= ? AND bucket_start <= ? AND "+dbstore.CommonGroupCol+" IN ?", modelName, startTs, endTs, groups).
-		Group(fmt.Sprintf("model_name, %s, bucket_start", dbstore.CommonGroupCol)).
+	err := dbstore.DB.Table("perf_metrics").
+		Clauses(clause.Select{Expression: clause.Expr{SQL: bucketSumSelect, Vars: []any{clause.Column{Name: "group"}}}}).
+		Where("model_name = ? AND bucket_start >= ? AND bucket_start <= ?", modelName, startTs, endTs).
+		Where(dbstore.Expr("? IN ?", clause.Column{Name: "group"}, groups)).
+		Group("model_name", clause.Column{Name: "group"}, "bucket_start").
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
@@ -430,7 +438,8 @@ func GetAllPerfModelAggs(groups []string, startTs, endTs int64) ([]ModelAgg, err
 	var rows []ModelAgg
 	err := dbstore.DB.Table("perf_metrics").
 		Select("model_name, sum(request_count) as request_count, sum(success_count) as success_count, sum(total_latency_ms) as total_latency_ms, sum(total_frt_ms) as total_frt_ms, sum(frt_count) as frt_count, sum(output_tokens) as output_tokens, sum(generation_ms) as generation_ms").
-		Where("bucket_start >= ? AND bucket_start <= ? AND "+dbstore.CommonGroupCol+" IN ?", startTs, endTs, groups).
+		Where("bucket_start >= ? AND bucket_start <= ?", startTs, endTs).
+		Where(dbstore.Expr("? IN ?", clause.Column{Name: "group"}, groups)).
 		Group("model_name").
 		Scan(&rows).Error
 	if err != nil {
