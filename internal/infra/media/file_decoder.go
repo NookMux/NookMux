@@ -22,13 +22,15 @@ import (
 func GetFileTypeFromUrl(c *gin.Context, url string, reason ...string) (string, error) {
 	response, err := DoDownloadRequest(url, []string{"get_mime_type", strings.Join(reason, ", ")}...)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("fail to get file type from url: %s, error: %s", url, err.Error()))
+		// 地址由用户提供；标准库的请求错误里也会带上完整地址。两处都按系统日志的脱敏规则处理后再输出，
+		// 查询参数只留参数名。
+		common.SysError(fmt.Sprintf("fail to get file type from url: %s, error: %s", common.MaskSensitiveInfo(url), common.MaskSensitiveInfo(err.Error())))
 		return "", err
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode != 200 {
-		log.LogError(c, fmt.Sprintf("failed to download file from %s, status code: %d", url, response.StatusCode))
+		log.LogError(c, fmt.Sprintf("failed to download file from %s, status code: %d", common.MaskSensitiveInfo(url), response.StatusCode))
 		return "", fmt.Errorf("failed to download file, status code: %d", response.StatusCode)
 	}
 
