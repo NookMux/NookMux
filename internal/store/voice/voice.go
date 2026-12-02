@@ -6,7 +6,6 @@ import (
 	channelconstant "github.com/NookMux/NookMux/internal/domain/channel/constant"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"gorm.io/gorm"
 	"strings"
 	"time"
 )
@@ -144,7 +143,7 @@ func DeleteExpiredVoicePreviews(cutoff int64) (int64, error) {
 		return 0, nil
 	}
 	expired := dbstore.DB.Model(&Voice{}).Where("type = ? AND created_at < ?", VoiceTypePreview, cutoff)
-	return dbstore.DeleteInBatches(expired, dbstore.DefaultDeleteBatchSize)
+	return expired.DeleteInBatches(dbstore.DefaultDeleteBatchSize)
 }
 
 // VoiceListParams 音色管理列表查询参数。
@@ -232,7 +231,7 @@ func ResolveVoiceForTTS(voiceId string) (found bool, upstreamVoiceId string, all
 	}
 	var voice Voice
 	if err := dbstore.DB.Select("voice_id, redirect_id, type, allowed").Where("voice_id = ?", voiceId).First(&voice).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+		if err == dbstore.ErrNotFound {
 			return false, "", false, nil
 		}
 		return false, "", false, err

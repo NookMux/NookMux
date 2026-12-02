@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"testing"
@@ -25,7 +26,7 @@ func setupTokenUsedQuotaTestDB(t *testing.T) func() {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
 
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	redis.RedisEnabled = false
 	common.BatchUpdateEnabled = false
 

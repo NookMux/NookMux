@@ -118,14 +118,14 @@ func TestLiveBootRemovesLegacyUniqueIndexes(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	require.NoError(t, insertLegacyPasskeyCredential(t, dbstore.DB, "Y3JlZGVudGlhbC1zZWNvbmQ="),
+	require.NoError(t, insertLegacyPasskeyCredential(t, dbstore.DB.DB, "Y3JlZGVudGlhbC1zZWNvbmQ="),
 		"InitDB 之后同一用户登记第二把 Passkey")
-	assertLegacyUniqueIndexesRemovedOnBootDB(t, dbstore.DB, 2)
+	assertLegacyUniqueIndexesRemovedOnBootDB(t, dbstore.DB.DB, 2)
 
 	if err := InitDB(); err != nil {
 		t.Fatalf("再次 InitDB 失败: %v", err)
 	}
-	require.NoError(t, insertLegacyPasskeyCredential(t, dbstore.DB, "Y3JlZGVudGlhbC10aGlyZA=="),
+	require.NoError(t, insertLegacyPasskeyCredential(t, dbstore.DB.DB, "Y3JlZGVudGlhbC10aGlyZA=="),
 		"再次 InitDB 之后同一用户登记第三把 Passkey")
-	assertLegacyUniqueIndexesRemovedOnBootDB(t, dbstore.DB, 3)
+	assertLegacyUniqueIndexesRemovedOnBootDB(t, dbstore.DB.DB, 3)
 }

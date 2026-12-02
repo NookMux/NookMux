@@ -15,16 +15,17 @@ import (
 // allowedImportPrefixes 是允许导入的第三方前缀（以路径段为界）：GORM 核心及其子包。
 var allowedImportPrefixes = []string{"gorm.io/gorm"}
 
-// allowedImportPaths 是允许导入的仓库内包，只放行这三个包本身：internal/store/db
+// allowedImportPaths 是允许导入的仓库内包，只放行这四个包本身：internal/store/db
 // 的子包（db/migrate、db/cleanup 等）不在依赖边界内。
 var allowedImportPaths = []string{
 	"github.com/NookMux/NookMux/internal/common",
 	"github.com/NookMux/NookMux/internal/infra/db",
 	"github.com/NookMux/NookMux/internal/store/db",
+	"github.com/NookMux/NookMux/internal/store/dialect",
 }
 
 // importAllowed 判断一条 import 路径是否在依赖边界内：标准库、GORM 核心、
-// internal/common、dbstore 与 internal/infra/db。
+// internal/common、dbstore、方言包与 internal/infra/db。
 func importAllowed(path string) bool {
 	first, _, _ := strings.Cut(path, "/")
 	if !strings.Contains(first, ".") {
@@ -52,6 +53,7 @@ func TestImportAllowed(t *testing.T) {
 		{"github.com/NookMux/NookMux/internal/common", true},
 		{"github.com/NookMux/NookMux/internal/infra/db", true},
 		{"github.com/NookMux/NookMux/internal/store/db", true},
+		{"github.com/NookMux/NookMux/internal/store/dialect", true},
 
 		{"gorm.io/driver/mysql", false},
 		{"gorm.io/gormx", false},

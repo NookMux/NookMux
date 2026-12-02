@@ -6,6 +6,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,7 +21,7 @@ func setupUserValidateTestDB(t *testing.T) {
 	gdb, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	require.NoError(t, err, "open sqlite test db")
 	require.NoError(t, gdb.AutoMigrate(&User{}), "migrate sqlite test db")
-	dbstore.DB = gdb
+	dbstore.DB = dbstore.NewHandle(gdb, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := gdb.DB(); err == nil {

@@ -66,7 +66,7 @@ func assertCredentialChangeKeptOriginal(t *testing.T, userID int, password strin
 type txCredentialChange struct {
 	name string
 	// change 在 tx 内以用户名 username、新口令 newPassword 写入新的登录凭证并递增凭证版本号。
-	change func(tx *gorm.DB, userID int, username, newPassword string) error
+	change func(tx *dbstore.Handle, userID int, username, newPassword string) error
 	// deletesUser 表示这次变更软删除用户。
 	deletesUser bool
 }
@@ -76,7 +76,7 @@ type txCredentialChange struct {
 var txCredentialChanges = []txCredentialChange{
 	{
 		name: "管理员重置口令",
-		change: func(tx *gorm.DB, userID int, username, newPassword string) error {
+		change: func(tx *dbstore.Handle, userID int, username, newPassword string) error {
 			user := &userstore.User{Id: userID, Username: username, Password: newPassword, DisplayName: "重置后的显示名", Group: "default"}
 			if err := user.EditTx(tx, true); err != nil {
 				return err
@@ -86,7 +86,7 @@ var txCredentialChanges = []txCredentialChange{
 	},
 	{
 		name: "用户修改自己的口令",
-		change: func(tx *gorm.DB, userID int, username, newPassword string) error {
+		change: func(tx *dbstore.Handle, userID int, username, newPassword string) error {
 			user := &userstore.User{Id: userID, Username: username, Password: newPassword, DisplayName: "修改后的显示名"}
 			if err := user.UpdateTx(tx, true); err != nil {
 				return err
@@ -97,7 +97,7 @@ var txCredentialChanges = []txCredentialChange{
 	{
 		name:        "管理员删除用户",
 		deletesUser: true,
-		change: func(tx *gorm.DB, userID int, _, _ string) error {
+		change: func(tx *dbstore.Handle, userID int, _, _ string) error {
 			if err := userstore.BumpAuthVersionTx(tx, userID); err != nil {
 				return err
 			}
@@ -125,7 +125,7 @@ func assertCredentialChangeAndAuthVersionShareTheTransaction(t *testing.T) {
 			username := fmt.Sprintf("auth-version-tx-%d", i)
 			userID := testsupport.SeedUser(t, username, map[string]any{"password": hash})
 			run := func() error {
-				return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+				return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 					return change.change(tx, userID, username, newPassword)
 				})
 			}
@@ -139,7 +139,7 @@ func assertCredentialChangeAndAuthVersionShareTheTransaction(t *testing.T) {
 			}
 
 			// 外层事务回滚：两步都不生效
-			rollbackErr := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+			rollbackErr := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 				if err := change.change(tx, userID, username, newPassword); err != nil {
 					return err
 				}
@@ -188,7 +188,7 @@ func assertBumpAuthVersionTxFollowsTheEnclosingTransaction(t *testing.T) {
 	abort := errors.New("test: 外层事务中止")
 	userID := testsupport.SeedUser(t, "auth-version-bump", nil)
 
-	rollbackErr := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	rollbackErr := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := userstore.BumpAuthVersionTx(tx, userID); err != nil {
 			return err
 		}
@@ -197,7 +197,7 @@ func assertBumpAuthVersionTxFollowsTheEnclosingTransaction(t *testing.T) {
 	require.ErrorIs(t, rollbackErr, abort, "外层事务中止")
 	assert.Equal(t, 1, loadAuthVersionIncludingDeleted(t, userID), "外层事务回滚后凭证版本号不变")
 
-	require.NoError(t, dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	require.NoError(t, dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		return userstore.BumpAuthVersionTx(tx, userID)
 	}), "提交递增凭证版本号的事务")
 	assert.Equal(t, 2, loadAuthVersionIncludingDeleted(t, userID), "外层事务提交后凭证版本号加一")

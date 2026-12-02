@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
@@ -55,7 +56,7 @@ func setupHeaderNavTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&userstore.User{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false
 

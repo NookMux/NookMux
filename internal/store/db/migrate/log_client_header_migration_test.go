@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/user"
@@ -28,8 +29,8 @@ func setupBackfillTestDB(t *testing.T) {
 	if err := dbHandle.AutoMigrate(&userstore.User{}, &logstore.Log{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = dbHandle
-	dbstore.LOG_DB = dbHandle
+	dbstore.DB = dbstore.NewHandle(dbHandle, dialect.SQLite)
+	dbstore.LOG_DB = dbstore.DB
 
 	t.Cleanup(func() {
 		if sqlDB, err := dbHandle.DB(); err == nil {

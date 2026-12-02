@@ -28,12 +28,12 @@ func TestLiveEmailNormalizationBackfill(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB（空库）失败: %v", err)
 	}
-	if !optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Fatal("空库上执行完启动迁移后应留下邮箱归一化标记")
 	}
 	// 当前版本的标记与上一版不是同一个键：只跑过上一版回填的存量实例才会对新逻辑
 	// 完整再跑一次。
-	if optionRowExists(t, dbstore.DB, legacyEmailNormalizeMarker) {
+	if optionRowExists(t, dbstore.DB.DB, legacyEmailNormalizeMarker) {
 		t.Fatal("空库上执行完启动迁移后留下的不应是上一版的标记")
 	}
 
@@ -77,7 +77,7 @@ func TestLiveEmailNormalizationBackfill(t *testing.T) {
 		want[username] = lo.ToPtr(fmt.Sprintf("user%04d@example.com", i))
 	}
 	// 逐行以 map 写入，整批放在一个事务里。
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err := dbstore.DB.DB.Transaction(func(tx *gorm.DB) error {
 		for i, row := range rows {
 			if err := tx.Model(&userstore.User{}).Create(row).Error; err != nil {
 				return fmt.Errorf("写入第 %d 个用户: %w", i+1, err)
@@ -102,12 +102,12 @@ func TestLiveEmailNormalizationBackfill(t *testing.T) {
 		t.Fatalf("InitDB（升级存量实例）失败: %v", err)
 	}
 	assertUserEmails(t, want)
-	if !optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Error("升级后的回填执行完之后应留下当前版本的标记")
 	}
 
 	// 重跑：已是规范形式的邮箱不再写回。
-	updated, err := normalizeUserEmails(dbstore.DB)
+	updated, err := normalizeUserEmails(dbstore.DB.DB)
 	if err != nil {
 		t.Fatalf("重跑回填失败: %v", err)
 	}
@@ -139,7 +139,7 @@ func setEmailNormalizeMarker(t *testing.T, marker string, present bool) {
 // closeMainPool 关闭 InitDB 当前留在 dbstore.DB 里的连接池，再次 InitDB 会打开新的。
 func closeMainPool(t *testing.T) {
 	t.Helper()
-	sqlDB, err := dbstore.DB.DB()
+	sqlDB, err := dbstore.DB.SQLDB()
 	if err != nil {
 		t.Fatalf("取主库连接池失败: %v", err)
 	}

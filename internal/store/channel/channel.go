@@ -13,7 +13,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/samber/lo"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"math/rand"
 	"strings"
@@ -99,7 +98,7 @@ func channelGroupFilterPattern(group string) string {
 	return "%," + group + ",%"
 }
 
-func ApplyChannelGroupFilter(query *gorm.DB, group string) *gorm.DB {
+func ApplyChannelGroupFilter(query *dbstore.Handle, group string) *dbstore.Handle {
 	group = NormalizeChannelGroupFilter(group)
 	if group == "" {
 		return query
@@ -331,7 +330,7 @@ func (channel *Channel) Save() error {
 
 // saveStatusState 仅持久化状态流转拥有的列（status/other_info，多 Key 渠道
 // 另含 channel_info），避免整行写回覆盖并发编辑的凭据、配置或轮询游标。
-func (channel *Channel) saveStatusState(tx *gorm.DB) error {
+func (channel *Channel) saveStatusState(tx *dbstore.Handle) error {
 	if channel.Id == 0 {
 		return errors.New("channel ID is 0")
 	}
@@ -402,7 +401,7 @@ func NormalizeChannelSearchLimit(pageSize int) int {
 
 // buildSearchChannelsQuery 构造渠道搜索的基础查询（keyword/group/model/id/name/tag
 // 条件），供分页查询与 total/type_counts 聚合查询复用，避免三份 where 复制。
-func buildSearchChannelsQuery(keyword string, group string, model string, idFilter int, nameFilter string, tagFilter string) *gorm.DB {
+func buildSearchChannelsQuery(keyword string, group string, model string, idFilter int, nameFilter string, tagFilter string) *dbstore.Handle {
 	baseQuery := dbstore.DB.Model(&Channel{}).Omit("key")
 
 	whereClause := "(id = ? OR name LIKE ? OR " + dbstore.CommonKeyCol + " = ? OR base_url LIKE ?) AND models LIKE ?"
@@ -456,7 +455,7 @@ func SearchChannels(keyword string, group string, model string, idSort bool, idF
 // typeFilter 只作用于 items 与 total，不参与 typeCounts 聚合（与原实现
 // "status 过滤后、type 过滤前统计 type_counts" 的语义一致）。
 func SearchChannelsWithMeta(keyword string, group string, model string, idSort bool, idFilter int, nameFilter, tagFilter string, statusFilter int, typeFilter int, offset int, limit int) ([]*Channel, int64, map[int64]int64, error) {
-	applyStatusFilter := func(query *gorm.DB) *gorm.DB {
+	applyStatusFilter := func(query *dbstore.Handle) *dbstore.Handle {
 		if statusFilter == common.ChannelStatusEnabled {
 			return query.Where("status = ?", common.ChannelStatusEnabled)
 		}
@@ -516,7 +515,7 @@ func GetChannelById(id int, selectAll bool) (*Channel, error) {
 }
 
 // getChannelById 在 handle 上读取渠道 id，selectAll 为 false 时不读取密钥列。
-func getChannelById(handle *gorm.DB, id int, selectAll bool) (*Channel, error) {
+func getChannelById(handle *dbstore.Handle, id int, selectAll bool) (*Channel, error) {
 	channel := &Channel{Id: id}
 	var err error
 	if selectAll {
@@ -550,7 +549,7 @@ func BatchInsertChannels(channels []Channel) error {
 			return err
 		}
 		for _, channel_ := range chunk {
-			if err := channel_.AddAbilities(tx); err != nil {
+			if err := channel_.AddAbilities(dbstore.DB.Bind(tx)); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -623,7 +622,7 @@ func (channel *Channel) GetStatusCodeMapping() string {
 // Insert 新建渠道并按它的模型与分组写入渠道能力。渠道行与能力行在同一事务里写入，任一步
 // 失败都不落库。
 func (channel *Channel) Insert() error {
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tx.Create(channel).Error; err != nil {
 			return err
 		}
@@ -672,7 +671,7 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tx.Model(channel).Updates(channel).Error; err != nil {
 			return err
 		}
@@ -706,7 +705,7 @@ func (channel *Channel) UpdateBalance(balance float64) {
 
 // Delete 删除渠道及其全部能力行。两步在同一事务里完成，任一步失败都保持原样。
 func (channel *Channel) Delete() error {
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tx.Delete(channel).Error; err != nil {
 			return err
 		}
@@ -821,6 +820,8 @@ func persistChannelStatus(channelId int, usingKey string, status int, reason str
 			tx.Rollback()
 		}
 	}()
+	// 事务里的读写经带方言的事务句柄，提交与回滚经 Begin 返回的事务本身
+	txHandle := dbstore.DB.Bind(tx)
 
 	// 多 Key 的键状态与轮询游标（channel_info）共享同一份 JSON，读取、变更、写入直到提交
 	// 全程持有与读侧相同的按渠道锁，两个写者不可能互相覆盖。
@@ -828,7 +829,7 @@ func persistChannelStatus(channelId int, usingKey string, status int, reason str
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
-	channel, err := getChannelById(tx, channelId, true)
+	channel, err := getChannelById(txHandle, channelId, true)
 	if err != nil {
 		return false, fmt.Errorf("failed to load channel %d: %w", channelId, err)
 	}
@@ -849,11 +850,11 @@ func persistChannelStatus(channelId int, usingKey string, status int, reason str
 		channel.Status = status
 		statusChanged = true
 	}
-	if err := channel.saveStatusState(tx); err != nil {
+	if err := channel.saveStatusState(txHandle); err != nil {
 		return false, fmt.Errorf("failed to save status of channel %d: %w", channelId, err)
 	}
 	if statusChanged {
-		if err := UpdateAbilityStatus(tx, channelId, channel.Status == common.ChannelStatusEnabled); err != nil {
+		if err := UpdateAbilityStatus(txHandle, channelId, channel.Status == common.ChannelStatusEnabled); err != nil {
 			return false, fmt.Errorf("failed to update abilities of channel %d: %w", channelId, err)
 		}
 	}
@@ -890,7 +891,7 @@ func syncChannelStatusCache(channelId int, usingKey string, status int, reason s
 // setChannelsStatusByTag 把标签 tag 下的全部渠道切换到 status，渠道行与能力行的启用状态在同一
 // 事务里写入，任一步失败整体回滚。
 func setChannelsStatusByTag(tag string, status int) error {
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Update("status", status).Error; err != nil {
 			return err
 		}
@@ -935,7 +936,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 		updateData.HeaderOverride = headerOverride
 	}
 
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		// 先取标签下的渠道主键：之后的更新与能力重建都只作用于这一批渠道
 		var channelIds []int
 		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Pluck("id", &channelIds).Error; err != nil {
@@ -976,7 +977,7 @@ func UpdateChannelUsedQuota(id int, quota int) {
 }
 
 func updateChannelUsedQuota(id int, quota int) {
-	err := dbstore.DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
+	err := dbstore.DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", dbstore.Expr("used_quota + ?", quota)).Error
 	if err != nil {
 		common.SysError(fmt.Sprintf("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
 	}
@@ -987,7 +988,7 @@ func updateChannelUsedQuota(id int, quota int) {
 // 失败整体回滚，返回的渠道数为 0。
 func deleteChannelsWhere(condition string, args ...any) (int64, error) {
 	var deleted int64
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		var ids []int
 		if err := tx.Model(&Channel{}).Clauses(clause.Locking{Strength: "UPDATE"}).Where(condition, args...).Pluck("id", &ids).Error; err != nil {
 			return fmt.Errorf("failed to load channels to delete: %w", err)
@@ -1024,7 +1025,7 @@ func GetPaginatedTags(offset int, limit int) ([]*string, error) {
 	return GetPaginatedChannelTags(dbstore.DB.Model(&Channel{}), offset, limit)
 }
 
-func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, error) {
+func GetPaginatedChannelTags(query *dbstore.Handle, offset int, limit int) ([]*string, error) {
 	var tags []*string
 	query = query.Select("DISTINCT tag").Where("tag is not null AND tag != ''")
 	if infradb.UsingPostgreSQL {
@@ -1296,7 +1297,7 @@ func GetChannelsByIds(ids []int) ([]*Channel, error) {
 // BatchSetChannelTag 把渠道 ids 的标签改为 tag（nil 表示清除标签），并让这些渠道的能力行跟随新
 // 标签。渠道行的更新、读回与能力的重建在同一事务里完成，任一步失败整体回滚。
 func BatchSetChannelTag(ids []int, tag *string) error {
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error; err != nil {
 			return err
 		}
@@ -1326,7 +1327,7 @@ func CountAllTags() (int64, error) {
 	return CountChannelTags(dbstore.DB.Model(&Channel{}))
 }
 
-func CountChannelTags(query *gorm.DB) (int64, error) {
+func CountChannelTags(query *dbstore.Handle) (int64, error) {
 	var total int64
 	err := query.Where("tag is not null AND tag != ''").Distinct("tag").Count(&total).Error
 	return total, err

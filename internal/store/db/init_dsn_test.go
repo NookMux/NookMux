@@ -31,6 +31,29 @@ func TestChooseDBRejectsUnknownDSNPrefix(t *testing.T) {
 	}
 }
 
+// TestChooseDBKeepsFlagsWhenMySQLDSNIsInvalid MySQL 的 DSN 形态不合法时 ChooseDB 返回错误，数据库类型
+// 标记保持调用前的取值：DSN 的转换在设置类型标记之前完成。主库与日志库各核对一遍。
+func TestChooseDBKeepsFlagsWhenMySQLDSNIsInvalid(t *testing.T) {
+	// mysql:// 串没有数据库名。
+	const invalid = "mysql://user:password@127.0.0.1:3306"
+	setDBTypeState(t, flagsPostgres, infradb.DatabaseTypePostgreSQL)
+	t.Setenv("SQL_DSN", invalid)
+	t.Setenv("LOG_SQL_DSN", invalid)
+
+	if _, err := ChooseDB("SQL_DSN", false); err == nil {
+		t.Fatal("主库的 DSN 形态不合法时 ChooseDB 没有报错")
+	}
+	if infradb.UsingMySQL || !infradb.UsingPostgreSQL {
+		t.Errorf("主库 DSN 转换失败之后 UsingMySQL = %v、UsingPostgreSQL = %v, want false、true", infradb.UsingMySQL, infradb.UsingPostgreSQL)
+	}
+	if _, err := ChooseDB("LOG_SQL_DSN", true); err == nil {
+		t.Fatal("日志库的 DSN 形态不合法时 ChooseDB 没有报错")
+	}
+	if infradb.LogSqlType != infradb.DatabaseTypePostgreSQL {
+		t.Errorf("日志库 DSN 转换失败之后 LogSqlType = %q, want 保持 %q", infradb.LogSqlType, infradb.DatabaseTypePostgreSQL)
+	}
+}
+
 // TestChooseDBRejectsMySQLURLParseFailure 验证 mysql:// 前缀但结构非法的
 // DSN 报错信息可定位问题。
 func TestChooseDBRejectsMySQLURLParseFailure(t *testing.T) {
@@ -74,7 +97,7 @@ func TestChooseDBSQLiteAppliesConnectionParams(t *testing.T) {
 			if !infradb.UsingSQLite {
 				t.Error("ChooseDB 打开 SQLite 主库后没有置位 UsingSQLite")
 			}
-			sqlDB, err := handle.DB()
+			sqlDB, err := handle.SQLDB()
 			if err != nil {
 				t.Fatalf("取连接池失败: %v", err)
 			}
@@ -114,7 +137,7 @@ func TestChooseDBSQLiteRejectsTimeFormat(t *testing.T) {
 
 	handle, err := ChooseDB("SQL_DSN", false)
 	if err == nil {
-		if sqlDB, dbErr := handle.DB(); dbErr == nil {
+		if sqlDB, dbErr := handle.SQLDB(); dbErr == nil {
 			_ = sqlDB.Close()
 		}
 		t.Fatal("ChooseDB 打开带 _time_format 的 SQLite 主库没有报错")

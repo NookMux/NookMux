@@ -12,7 +12,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/redemption"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"net/http"
 	"strconv"
 	"unicode/utf8"
@@ -127,7 +126,7 @@ func AddRedemption(c *gin.Context) {
 	}
 	var keys []string
 	// 使用事务保证原子性：整批成功或整批回滚，避免部分写入导致数据不一致
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		for i := 0; i < redemption.Count; i++ {
 			key := common.GetUUID()
 			cleanRedemption := redemptionstore.Redemption{

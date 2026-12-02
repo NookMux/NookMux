@@ -65,7 +65,7 @@ func dropTableForAutoMigrate(t *testing.T, model any) {
 func columnTypeOf(t *testing.T, tableName, columnName string) string {
 	t.Helper()
 
-	dataType, err := columnDataType(dbstore.DB, tableName, columnName)
+	dataType, err := columnDataType(dbstore.DB.DB, tableName, columnName)
 	if err != nil {
 		t.Fatalf("读取 %s.%s 的类型失败: %v", tableName, columnName, err)
 	}
@@ -272,7 +272,7 @@ func TestLiveMigrateDBStopsWhenEmailBackfillFails(t *testing.T) {
 
 	errorLog := captureMigrateSysError(t)
 	injected := errors.New("live test: 邮箱写回被拒绝")
-	stop := failUpdatesOfTable(t, dbstore.DB, "users", injected)
+	stop := failUpdatesOfTable(t, dbstore.DB.DB, "users", injected)
 
 	err := migrateDB()
 
@@ -283,13 +283,13 @@ func TestLiveMigrateDBStopsWhenEmailBackfillFails(t *testing.T) {
 	if got := userEmailOf(t, username); got == nil || *got != "Foo@Example.com" {
 		t.Errorf("写回失败后邮箱 = %s, want 保持 Foo@Example.com", describeOptionalString(got))
 	}
-	if optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Error("邮箱回填没有跑完却留下了标记")
 	}
-	if !optionRowExists(t, dbstore.DB, chatOptionKey) {
+	if !optionRowExists(t, dbstore.DB.DB, chatOptionKey) {
 		t.Error("迁移在邮箱回填这一步终止，排在它后面的聊天广场清理不应删除配置行")
 	}
-	if optionRowExists(t, dbstore.DB, markerRemovedChatPlaygroundKey) {
+	if optionRowExists(t, dbstore.DB.DB, markerRemovedChatPlaygroundKey) {
 		t.Error("迁移在邮箱回填这一步终止，聊天广场清理不应留下标记")
 	}
 	assertNoSysError(t, errorLog)
@@ -301,10 +301,10 @@ func TestLiveMigrateDBStopsWhenEmailBackfillFails(t *testing.T) {
 	if got := userEmailOf(t, username); got == nil || *got != "foo@example.com" {
 		t.Errorf("排除故障后邮箱 = %s, want foo@example.com", describeOptionalString(got))
 	}
-	if !optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Error("排除故障后重跑没有留下邮箱回填的标记")
 	}
-	if optionRowExists(t, dbstore.DB, chatOptionKey) {
+	if optionRowExists(t, dbstore.DB.DB, chatOptionKey) {
 		t.Error("排除故障后重跑，聊天广场的配置行应当被删除")
 	}
 }
@@ -319,7 +319,7 @@ func TestLiveMigrateDBStopsAtFailingStep(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	seedStartupStepsPending(t, dbstore.DB)
+	seedStartupStepsPending(t, dbstore.DB.DB)
 
-	assertStartupStepsStopAtFailure(t, dbstore.DB)
+	assertStartupStepsStopAtFailure(t, dbstore.DB.DB)
 }

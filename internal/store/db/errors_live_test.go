@@ -11,7 +11,6 @@ import (
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestLiveIsUniqueViolation 在当前库上真实制造唯一键冲突、主键冲突与其它错误，验证
@@ -20,7 +19,7 @@ import (
 func TestLiveIsUniqueViolation(t *testing.T) {
 	bootBatchDeleteStore(t)
 
-	metrics := func() *gorm.DB { return dbstore.DB.Model(&perfmetricsstore.PerfMetric{}) }
+	metrics := func() *dbstore.Handle { return dbstore.DB.Model(&perfmetricsstore.PerfMetric{}) }
 	insertBucket := func(row map[string]any) error { return metrics().Create(row).Error }
 
 	// 唯一键 uk_perf_model_group_bucket：同一 (model_name, group, bucket_start) 写第二次。

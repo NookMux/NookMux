@@ -58,7 +58,7 @@ func passkeyWrites(seeded *passkeystore.PasskeyCredential) []passkeyWrite {
 		{"按主键删除", func() error { return passkeystore.DeletePasskeyByID(seeded.ID) }},
 		{"按用户删除", func() error { return passkeystore.DeletePasskeyByUserID(seededUserID) }},
 		{"事务内按用户删除", func() error {
-			return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+			return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 				return passkeystore.DeletePasskeyByUserIDTx(tx, seededUserID)
 			})
 		}},

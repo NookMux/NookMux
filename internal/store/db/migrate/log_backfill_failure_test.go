@@ -158,7 +158,7 @@ func openSplitLogBackfillDB(t *testing.T) (main, logs *gorm.DB) {
 	if err := logs.AutoMigrate(&logstore.Log{}); err != nil {
 		t.Fatalf("建 logs 表失败: %v", err)
 	}
-	dbstore.LOG_DB = logs
+	dbstore.LOG_DB = copyTestHandle(logs)
 	t.Cleanup(func() {
 		if sqlDB, err := logs.DB(); err == nil {
 			if err := sqlDB.Close(); err != nil {

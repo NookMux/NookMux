@@ -10,6 +10,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
@@ -32,7 +33,7 @@ func OpenTestDB(t testing.TB, models ...any) {
 	if err := handle.AutoMigrate(models...); err != nil {
 		t.Fatalf("迁移 SQLite 测试库失败: %v", err)
 	}
-	dbstore.DB, dbstore.LOG_DB = handle, handle
+	dbstore.DB, dbstore.LOG_DB = dbstore.NewHandle(handle, dialect.SQLite), dbstore.NewHandle(handle, dialect.SQLite)
 	disableCache(t)
 
 	t.Cleanup(func() {

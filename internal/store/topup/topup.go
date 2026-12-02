@@ -9,7 +9,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -70,7 +69,7 @@ func GetTopUpById(id int) (*TopUp, error) {
 func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
 	var topUp *TopUp
 	err := dbstore.DB.Where("trade_no = ?", tradeNo).First(&topUp).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, dbstore.ErrNotFound) {
 		return nil, nil
 	}
 	if err != nil {
@@ -81,7 +80,7 @@ func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
 
 // loadTopUpForUpdate 在事务内加行锁按订单号读出订单。订单不存在时返回 ErrTopUpNotFound，
 // 其余数据库错误原样返回。
-func loadTopUpForUpdate(tx *gorm.DB, tradeNo string) (*TopUp, error) {
+func loadTopUpForUpdate(tx *dbstore.Handle, tradeNo string) (*TopUp, error) {
 	topUp := &TopUp{}
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("trade_no = ?", tradeNo).First(topUp).Error
 	if errors.Is(err, dbstore.ErrNotFound) {
@@ -121,7 +120,7 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 		return errors.New("未提供支付单号")
 	}
 
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		topUp, err := loadTopUpForUpdate(tx, tradeNo)
 		if err != nil {
 			return err
@@ -153,7 +152,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 	var quotaToAdd int
 	topUp := &TopUp{}
 
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		var err error
 		topUp, err = loadTopUpForUpdate(tx, referenceId)
 		if err != nil {
@@ -193,7 +192,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return ErrTopUpStatusInvalid
 		}
 
-		err = tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Updates(map[string]interface{}{"stripe_customer": customerId, "quota": gorm.Expr("quota + ?", quotaToAdd)}).Error
+		err = tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Updates(map[string]interface{}{"stripe_customer": customerId, "quota": dbstore.Expr("quota + ?", quotaToAdd)}).Error
 		if err != nil {
 			return err
 		}
@@ -227,7 +226,7 @@ func CompleteEpayTopUp(tradeNo string, paymentMethod string, paidMoney string, c
 	var payMoney float64
 	var orderPaymentMethod string
 
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		topUp, err := loadTopUpForUpdate(tx, tradeNo)
 		if err != nil {
 			return err
@@ -263,7 +262,7 @@ func CompleteEpayTopUp(tradeNo string, paymentMethod string, paidMoney string, c
 			return ErrTopUpStatusInvalid
 		}
 
-		if err := tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Update("quota", gorm.Expr("quota + ?", quotaToAdd)).Error; err != nil {
+		if err := tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Update("quota", dbstore.Expr("quota + ?", quotaToAdd)).Error; err != nil {
 			return err
 		}
 
@@ -398,7 +397,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var paymentMethod string
 	var credited bool
 
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		// 行级锁，避免并发补单
 		topUp, err := loadTopUpForUpdate(tx, tradeNo)
 		if err != nil {
@@ -450,7 +449,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		}
 
 		// 增加用户额度（立即写库，保持一致性）
-		if err := tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Update("quota", gorm.Expr("quota + ?", quotaToAdd)).Error; err != nil {
+		if err := tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Update("quota", dbstore.Expr("quota + ?", quotaToAdd)).Error; err != nil {
 			return err
 		}
 

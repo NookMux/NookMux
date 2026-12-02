@@ -25,7 +25,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"net/http"
 	"strconv"
 	"strings"
@@ -119,7 +118,7 @@ func refreshChannelCache() {
 	}
 }
 
-func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
+func applyChannelStatusFilter(query *dbstore.Handle, statusFilter int) *dbstore.Handle {
 	if statusFilter == common.ChannelStatusEnabled {
 		return query.Where("status = ?", common.ChannelStatusEnabled)
 	}
@@ -129,7 +128,7 @@ func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	return query
 }
 
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm.DB {
+func buildChannelListQuery(group string, statusFilter int, typeFilter int) *dbstore.Handle {
 	query := dbstore.DB.Model(&channelstore.Channel{})
 	query = channelstore.ApplyChannelGroupFilter(query, group)
 	query = applyChannelStatusFilter(query, statusFilter)

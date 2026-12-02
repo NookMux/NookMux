@@ -7,7 +7,6 @@ import (
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // openBoundsRange 是开区间用例的时间区间：区间之内 10 条日志，区间之前、之后各有 10 条。
@@ -19,7 +18,7 @@ const (
 
 // TestLiveDeleteLogsInRangeHonorsOpenBounds 验证日志的区间清理按开区间理解取值为 0 的端点：
 // 只给出下界时不限上界，只给出上界时不限下界，两端都给出时只删区间内的日志；两端都不给出
-// 时没有删除范围，返回 gorm.ErrMissingWhereClause，并且不发出任何删除语句。
+// 时没有删除范围，返回 dbstore.ErrMissingWhereClause，并且不发出任何删除语句。
 func TestLiveDeleteLogsInRangeHonorsOpenBounds(t *testing.T) {
 	before := timeRange(openBoundsStart-openBoundsSize, openBoundsStart-1)
 	inside := timeRange(openBoundsStart, openBoundsEnd)
@@ -48,7 +47,7 @@ func TestLiveDeleteLogsInRangeHonorsOpenBounds(t *testing.T) {
 
 			deleted, err := logstore.DeleteLogsInRange(t.Context(), tc.start, tc.end, logBatchSize)
 			if tc.wantMissingKey {
-				require.ErrorIs(t, err, gorm.ErrMissingWhereClause, "两端都不给出时必须拒绝没有范围的删除")
+				require.ErrorIs(t, err, dbstore.ErrMissingWhereClause, "两端都不给出时必须拒绝没有范围的删除")
 			} else {
 				require.NoError(t, err)
 			}

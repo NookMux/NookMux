@@ -11,7 +11,7 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-// OpenDMGorm 统一封装达梦 DM8 的 GORM 连接建立，使用 gorm-dameng 方言
+// openDameng 按 dm:// 形态的 DSN 打开达梦 DM8 连接，使用 gorm-dameng 方言
 // （内置达梦官方 Go 驱动，Create 回调把 GORM 的 OnConflict 翻译为
 // MERGE INTO，Migrator 基于 SYS 系统视图实现）。
 //
@@ -43,14 +43,14 @@ import (
 // 达梦默认 VARCHAR(n) 计字节长度，UTF-8 下每个中文字符占 3 字节，name、
 // remark 等带 size 上限的中文列会在字节口径下意外截断/超长报错，字符口径
 // 与其他数据库的长度语义保持一致。
-func OpenDMGorm(dsn string, cfg *gorm.Config) (*gorm.DB, error) {
+func openDameng(dsn string) (*gorm.DB, error) {
 	if err := validateDMDsnPassword(dsn); err != nil {
 		return nil, err
 	}
 	gormDB, err := gorm.Open(dameng.New(dameng.Config{
 		DSN:                     dsn,
 		VarcharSizeIsCharLength: true,
-	}), cfg)
+	}), newGormConfig())
 	if err != nil {
 		return nil, err
 	}

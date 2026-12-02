@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -51,7 +52,7 @@ func (batchDeleteNoKeyRow) TableName() string { return "batch_delete_no_key_rows
 var batchDeleteDBSeq atomic.Uint32
 
 // openBatchDeleteTestDB 打开一个内存 SQLite 库并建出分批删除用例的表。
-func openBatchDeleteTestDB(t *testing.T) *gorm.DB {
+func openBatchDeleteTestDB(t *testing.T) *Handle {
 	t.Helper()
 	dsn := fmt.Sprintf("file:batch_delete_%d?mode=memory&cache=shared", batchDeleteDBSeq.Add(1))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
@@ -60,19 +61,20 @@ func openBatchDeleteTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("打开 SQLite 失败: %v", err)
 	}
+	handle := NewHandle(db, dialect.SQLite)
 	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
+		if err := handle.Close(); err != nil {
+			t.Errorf("关闭 SQLite 连接失败: %v", err)
 		}
 	})
 	if err := db.AutoMigrate(&batchDeleteRow{}, &batchDeleteCompositeRow{}, &batchDeleteNoKeyRow{}, &batchDeleteSoftRow{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-	return db
+	return handle
 }
 
 // seedBatchDeleteRows 以 map 行写入 seq 从 first 起依次递增的 count 行。
-func seedBatchDeleteRows(t *testing.T, db *gorm.DB, first, count int) {
+func seedBatchDeleteRows(t *testing.T, db *Handle, first, count int) {
 	t.Helper()
 	for seq := first; seq < first+count; seq++ {
 		if err := db.Model(&batchDeleteRow{}).Create(map[string]any{"seq": seq}).Error; err != nil {
@@ -82,7 +84,7 @@ func seedBatchDeleteRows(t *testing.T, db *gorm.DB, first, count int) {
 }
 
 // requireSeqs 断言表里全部行的 seq 恰为 want（升序）。
-func requireSeqs(t *testing.T, db *gorm.DB, want []int, when string) {
+func requireSeqs(t *testing.T, db *Handle, want []int, when string) {
 	t.Helper()
 	var seqs []int
 	if err := db.Model(&batchDeleteRow{}).Order("seq").Pluck("seq", &seqs).Error; err != nil {
@@ -98,7 +100,7 @@ func TestDeleteBatchRemovesOnlyOneBatch(t *testing.T) {
 	db := openBatchDeleteTestDB(t)
 	seedBatchDeleteRows(t, db, 1, 5)
 
-	deleted, err := DeleteBatch(db.Model(&batchDeleteRow{}).Where("seq >= ?", 1), 2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteBatch(2)
 	if err != nil {
 		t.Fatalf("DeleteBatch: %v", err)
 	}
@@ -113,12 +115,12 @@ func TestDeleteBatchRemovesOnlyOneBatch(t *testing.T) {
 func TestDeleteBatchGroupsCallerCondition(t *testing.T) {
 	cases := []struct {
 		name  string
-		query func(db *gorm.DB) *gorm.DB
+		query func(db *Handle) *Handle
 	}{
-		{"或关系写在同一个表达式里", func(db *gorm.DB) *gorm.DB {
+		{"或关系写在同一个表达式里", func(db *Handle) *Handle {
 			return db.Model(&batchDeleteRow{}).Where("seq IN (2,3) OR(seq = 1)")
 		}},
-		{"顶层用 Or 连接", func(db *gorm.DB) *gorm.DB {
+		{"顶层用 Or 连接", func(db *Handle) *Handle {
 			return db.Model(&batchDeleteRow{}).Where("seq IN (2, 3)").Or("seq = 1")
 		}},
 	}
@@ -128,7 +130,7 @@ func TestDeleteBatchGroupsCallerCondition(t *testing.T) {
 			seedBatchDeleteRows(t, db, 1, 5)
 
 			// 条件命中 seq 1、2、3；按 seq 降序只取一批一行，即 seq 3。
-			deleted, err := DeleteBatch(c.query(db).Order("seq desc"), 1)
+			deleted, err := c.query(db).Order("seq desc").DeleteBatch(1)
 			if err != nil {
 				t.Fatalf("DeleteBatch: %v", err)
 			}
@@ -146,7 +148,7 @@ func TestDeleteInBatchesClearsRangeAndKeepsOthers(t *testing.T) {
 	db := openBatchDeleteTestDB(t)
 	seedBatchDeleteRows(t, db, 1, 5)
 
-	deleted, err := DeleteInBatches(db.Model(&batchDeleteRow{}).Where("seq <= ?", 3), 2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("seq <= ?", 3).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("DeleteInBatches: %v", err)
 	}
@@ -166,7 +168,7 @@ func TestDeleteInBatchesUsesCallerTransaction(t *testing.T) {
 	if tx.Error != nil {
 		t.Fatalf("开启事务失败: %v", tx.Error)
 	}
-	deleted, err := DeleteInBatches(tx.Model(&batchDeleteRow{}).Where("seq >= ?", 1), 2)
+	deleted, err := db.Bind(tx).Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("事务内 DeleteInBatches: %v", err)
 	}
@@ -195,7 +197,7 @@ func TestDeleteInBatchesReportsStalledRows(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	deleted, err := DeleteInBatches(db.Model(&batchDeleteRow{}).Where("seq >= ?", 1), 2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
 	if !errors.Is(err, ErrDeleteStalled) {
 		t.Errorf("主键删不掉又反复被选中时错误 = (%T) %v, want ErrDeleteStalled", err, err)
 	}
@@ -225,7 +227,7 @@ func TestDeleteInBatchesStopsAtFirstFailedBatch(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	deleted, err := DeleteInBatches(db.Model(&batchDeleteRow{}).Where("seq >= ?", 1), 2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
 	if err == nil || err.Error() != "按主键分批删除表 batch_delete_rows 失败: 第二条删除语句失败" {
 		t.Errorf("第二批出错时的错误 = %v", err)
 	}
@@ -243,7 +245,7 @@ func TestBatchDeleteRejectsInvalidQuery(t *testing.T) {
 
 	invalid := []struct {
 		name  string
-		query *gorm.DB
+		query *Handle
 		want  string
 	}{
 		{name: "空查询", query: nil, want: "按主键分批删除需要一个查询"},
@@ -255,7 +257,7 @@ func TestBatchDeleteRejectsInvalidQuery(t *testing.T) {
 		{name: "带 Distinct", query: db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Distinct(), want: "查询里不能带 Select、Omit、Distinct、Preload 或 ColumnMapping"},
 		{
 			name:  "带 Scope",
-			query: db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Scopes(func(tx *gorm.DB) *gorm.DB { return tx.Where("seq <= ?", 3) }),
+			query: db.Bind(db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Scopes(func(tx *gorm.DB) *gorm.DB { return tx.Where("seq <= ?", 3) })),
 			want:  "查询里不能带 Scope",
 		},
 		{name: "模型不是结构体", query: db.Model(&[]batchDeleteRow{}).Where("seq >= ?", 1), want: "要求 Model 是结构体或结构体指针"},
@@ -264,7 +266,7 @@ func TestBatchDeleteRejectsInvalidQuery(t *testing.T) {
 		{name: "模型带着主键值", query: db.Model(&batchDeleteRow{Id: 3}).Where("seq = ?", 3), want: "Model 不能携带主键值（得到 3）"},
 	}
 
-	run := func(t *testing.T, delete func(query *gorm.DB, batchSize int) (int64, error)) {
+	run := func(t *testing.T, delete func(query *Handle, batchSize int) (int64, error)) {
 		t.Helper()
 		for _, c := range invalid {
 			deleted, err := delete(c.query, 2)
@@ -277,12 +279,16 @@ func TestBatchDeleteRejectsInvalidQuery(t *testing.T) {
 		}
 		requireSeqs(t, db, []int{1, 2, 3, 4, 5}, "被拒绝的查询不得触库，此时表里的")
 	}
-	t.Run("DeleteBatch", func(t *testing.T) { run(t, DeleteBatch) })
-	t.Run("DeleteInBatches", func(t *testing.T) { run(t, DeleteInBatches) })
+	t.Run("DeleteBatch", func(t *testing.T) {
+		run(t, func(query *Handle, batchSize int) (int64, error) { return query.DeleteBatch(batchSize) })
+	})
+	t.Run("DeleteInBatches", func(t *testing.T) {
+		run(t, func(query *Handle, batchSize int) (int64, error) { return query.DeleteInBatches(batchSize) })
+	})
 
 	t.Run("批大小不是正数", func(t *testing.T) {
 		for _, size := range []int{0, -1} {
-			deleted, err := DeleteBatch(db.Model(&batchDeleteRow{}).Where("seq >= ?", 1), size)
+			deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteBatch(size)
 			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("批大小必须大于 0，得到 %d", size)) {
 				t.Errorf("批大小为 %d 时的错误 = %v", size, err)
 			}
@@ -302,7 +308,7 @@ func TestDeleteBatchAcceptsReusedQuery(t *testing.T) {
 
 	query := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1)
 	for i, want := range []int64{2, 2, 1} {
-		deleted, err := DeleteBatch(query, 2)
+		deleted, err := query.DeleteBatch(2)
 		if err != nil {
 			t.Fatalf("第 %d 次传入同一个查询时 DeleteBatch: %v", i+1, err)
 		}
@@ -319,7 +325,7 @@ func TestDeleteBatchHonorsOrder(t *testing.T) {
 	db := openBatchDeleteTestDB(t)
 	seedBatchDeleteRows(t, db, 1, 5)
 
-	deleted, err := DeleteBatch(db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Order("seq desc"), 2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Order("seq desc").DeleteBatch(2)
 	if err != nil {
 		t.Fatalf("DeleteBatch: %v", err)
 	}
@@ -346,7 +352,7 @@ func TestDeleteInBatchesStopsWhenContextCanceled(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	deleted, err := DeleteInBatches(db.WithContext(ctx).Model(&batchDeleteRow{}).Where("seq >= ?", 1), 2)
+	deleted, err := db.WithContext(ctx).Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("上下文取消后的错误 = (%T) %v, want context.Canceled", err, err)
 	}
@@ -365,7 +371,7 @@ func TestDeleteInBatchesRespectsSoftDelete(t *testing.T) {
 			t.Fatalf("写入 seq=%d 失败: %v", seq, err)
 		}
 	}
-	countRows := func(scoped *gorm.DB) int64 {
+	countRows := func(scoped *Handle) int64 {
 		t.Helper()
 		var n int64
 		if err := scoped.Model(&batchDeleteSoftRow{}).Count(&n).Error; err != nil {
@@ -378,7 +384,7 @@ func TestDeleteInBatchesRespectsSoftDelete(t *testing.T) {
 		t.Fatalf("预先软删除失败: %v", err)
 	}
 
-	deleted, err := DeleteInBatches(db.Model(&batchDeleteSoftRow{}).Where("seq >= ?", 1), 2)
+	deleted, err := db.Model(&batchDeleteSoftRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("软删除模型的 DeleteInBatches: %v", err)
 	}
@@ -392,7 +398,7 @@ func TestDeleteInBatchesRespectsSoftDelete(t *testing.T) {
 		t.Errorf("软删除之后表里的总行数 = %d, want 5（软删除不物理删除）", got)
 	}
 
-	deleted, err = DeleteInBatches(db.Unscoped().Model(&batchDeleteSoftRow{}).Where("seq >= ?", 1), 2)
+	deleted, err = db.Unscoped().Model(&batchDeleteSoftRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("Unscoped 的 DeleteInBatches: %v", err)
 	}

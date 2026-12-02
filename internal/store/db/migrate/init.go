@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/checkin"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/db/cleanup"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/loginkey"
 	"github.com/NookMux/NookMux/internal/store/option"
@@ -46,12 +47,12 @@ func InitDB() (err error) {
 		}
 		dbstore.DB = dbHandle
 		// MySQL charset/collation startup check: ensure Chinese-capable charset
-		if infradb.UsingMySQL {
-			if err := dbstore.CheckMySQLChineseSupport(dbstore.DB); err != nil {
+		if dbstore.DB.Kind() == dialect.MySQL {
+			if err := dbstore.CheckMySQLChineseSupport(dbstore.DB.DB); err != nil {
 				panic(err)
 			}
 		}
-		sqlDB, err := dbstore.DB.DB()
+		sqlDB, err := dbstore.DB.SQLDB()
 		if err != nil {
 			return err
 		}
@@ -74,11 +75,12 @@ func InitDB() (err error) {
 	return err
 }
 
-// InitLogDB 打开日志库连接并执行日志库的迁移：日志与主库同库时 Log 表已随主库建出，只在主
-// 节点上回填历史日志；独立日志库先 AutoMigrate 再回填。回填出错即返回错误，由启动流程终止
-// 启动，与主库 InitDB 的做法一致。
+// InitLogDB 打开日志库连接并执行日志库的迁移。LOG_SQL_DSN 去掉首尾空白后为空时日志库与主库
+// 同库：不打开独立的日志库，日志库句柄就是主库句柄（判空口径与 ChooseDB 相同），Log 表已随
+// 主库建出，只在主节点上回填历史日志；独立日志库先 AutoMigrate 再回填。回填出错即返回错误，
+// 由启动流程终止启动，与主库 InitDB 的做法一致。
 func InitLogDB() (err error) {
-	if os.Getenv("LOG_SQL_DSN") == "" {
+	if strings.TrimSpace(os.Getenv("LOG_SQL_DSN")) == "" {
 		dbstore.LOG_DB = dbstore.DB
 		// 日志与主库同库：Log 表已由 migrateDB 的 AutoMigrate 处理，这里仅做数据回填。
 		if common.IsMasterNode {
@@ -95,19 +97,19 @@ func InitLogDB() (err error) {
 		}
 		dbstore.LOG_DB = dbHandle
 		// If log DB is MySQL, also ensure Chinese-capable charset
-		if infradb.LogSqlType == infradb.DatabaseTypeMySQL {
-			if err := dbstore.CheckMySQLChineseSupport(dbstore.LOG_DB); err != nil {
+		if dbstore.LOG_DB.Kind() == dialect.MySQL {
+			if err := dbstore.CheckMySQLChineseSupport(dbstore.LOG_DB.DB); err != nil {
 				panic(err)
 			}
 		}
-		sqlDB, err := dbstore.LOG_DB.DB()
+		sqlDB, err := dbstore.LOG_DB.SQLDB()
 		if err != nil {
 			return err
 		}
 		sqlDB.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", dbstore.DefaultSQLMaxIdleConns))
 		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
-		warnPoolVersusInstanceSessions(sqlDB, infradb.LogSqlType, "日志库")
+		warnPoolVersusInstanceSessions(sqlDB, dbstore.KindToDBType(dbstore.LOG_DB.Kind()), "日志库")
 
 		if !common.IsMasterNode {
 			return nil
@@ -128,14 +130,9 @@ func InitLogDB() (err error) {
 	return err
 }
 
-// mainDBTypeForPoolWarn 返回主库类型供连接池告警使用；无法识别时返回空串
-// （该情形下启动路径会因同样的原因显式失败，无需在此告警）。
+// mainDBTypeForPoolWarn 返回主库的类型名，供连接池告警按数据库类型读取实例的会话上限。
 func mainDBTypeForPoolWarn() string {
-	t, err := currentMainDBType()
-	if err != nil {
-		return ""
-	}
-	return t
+	return dbstore.KindToDBType(dbstore.MainKind())
 }
 
 // warnPoolVersusInstanceSessions 对会话上限偏低的实例做一次性启动告警：
@@ -205,14 +202,14 @@ func migrateDB() error {
 	if err := dbcleanup.CleanupRemovedOAuth(); err != nil {
 		return err
 	}
-	if err := dbcleanup.CleanupRemovedQuotaDataCacheStats(dbstore.DB); err != nil {
+	if err := dbcleanup.CleanupRemovedQuotaDataCacheStats(dbstore.DB.DB); err != nil {
 		return err
 	}
 
 	// 达梦：把布尔字段默认值字面量 true/false 归一为 1/0，避免驱动列迁移
 	// 比较误判漂移后生成达梦不支持的 DEFAULT true/false 表达式。
-	if infradb.UsingDM {
-		if err := dbstore.NormalizeDMBoolDefaultLiterals(dbstore.DB, mainDBModels()); err != nil {
+	if dbstore.DB.Kind() == dialect.Dameng {
+		if err := dbstore.NormalizeDMBoolDefaultLiterals(dbstore.DB.DB, mainDBModels()); err != nil {
 			return err
 		}
 	}
@@ -264,8 +261,8 @@ func migrateDB() error {
 
 func migrateLOGDB() error {
 	var err error
-	if infradb.LogSqlType == infradb.DatabaseTypeDM {
-		if err := dbstore.NormalizeDMBoolDefaultLiterals(dbstore.LOG_DB, []any{&logstore.Log{}}); err != nil {
+	if dbstore.LOG_DB.Kind() == dialect.Dameng {
+		if err := dbstore.NormalizeDMBoolDefaultLiterals(dbstore.LOG_DB.DB, []any{&logstore.Log{}}); err != nil {
 			return err
 		}
 	}
@@ -317,7 +314,12 @@ func mainDBModels() []any {
 // 此函数在 AutoMigrate 之前执行，动态查询并删除所有相关的旧 UNIQUE 约束和索引。
 // 任何一张表清理出错都原样返回，由调用方终止迁移。
 func cleanupLegacyUniqueIndexes() error {
-	return dropLegacyUniqueConstraints(dbstore.DB, legacyUniqueConstraintsFor(dbstore.DB.Dialector.Name()))
+	return dropLegacyUniqueConstraints(dbstore.DB.DB, legacyUniqueConstraintsFor(dbstore.DB.Dialector.Name()))
+}
+
+// isPostgreSQLFamily 判断主库句柄是否连着 PostgreSQL 家族的数据库（PostgreSQL、openGauss、金仓）。
+func isPostgreSQLFamily(h *dbstore.Handle) bool {
+	return h.Dialect.Family() == dialect.FamilyPostgreSQL
 }
 
 // cleanupLegacyChannelJSONColumns 把 PostgreSQL 旧库中可能漂移成 json/jsonb 的渠道
@@ -330,12 +332,12 @@ func cleanupLegacyUniqueIndexes() error {
 // 幂等：只对实际类型为 json/jsonb 的列执行 ALTER，列已是 text 时跳过。查询列类型或 ALTER
 // 失败都返回错误，由调用方终止迁移。
 func cleanupLegacyChannelJSONColumns() error {
-	if !infradb.UsingPostgreSQL {
+	if !isPostgreSQLFamily(dbstore.DB) {
 		return nil
 	}
 	// 当前模型中这些字段都是 TEXT 存储意图（gorm:"type:text" 或无 JSON 类型）
 	for _, column := range []string{"other", "setting", "param_override", "header_override", "settings"} {
-		if err := alterChannelColumnToTextIfJSON(dbstore.DB, "channels", column); err != nil {
+		if err := alterChannelColumnToTextIfJSON(dbstore.DB.DB, "channels", column); err != nil {
 			return err
 		}
 	}
@@ -401,10 +403,10 @@ func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnN
 // 幂等：列类型已经是 text 时跳过。表或列尚不存在（首次初始化）时由 AutoMigrate 建出；
 // 此外的查询失败与 ALTER 失败都返回错误，由调用方终止迁移。
 func migrateTokenModelLimitsToText() error {
-	if !infradb.UsingPostgreSQL {
+	if !isPostgreSQLFamily(dbstore.DB) {
 		return nil
 	}
-	dataType, err := columnDataType(dbstore.DB, "tokens", "model_limits")
+	dataType, err := columnDataType(dbstore.DB.DB, "tokens", "model_limits")
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

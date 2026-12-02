@@ -14,7 +14,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"net/http"
 	"strings"
 	"time"
@@ -371,7 +370,7 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 
 	// 用户行、第三方绑定、邀请码赠送与邀请奖励在同一个事务里写入，任一步失败整体回滚。
 	var rewards userstore.RegistrationRewards
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := user.InsertWithTx(tx, inviterId); err != nil {
 			return err
 		}

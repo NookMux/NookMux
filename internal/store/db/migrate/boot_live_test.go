@@ -58,6 +58,27 @@ func TestLiveBoot(t *testing.T) {
 	}
 }
 
+// TestLiveBootBlankLogDSN LOG_SQL_DSN 只含空白时按未设置处理：日志库与主库同库，保留字列在日志库上的
+// 引用形式与主库的相同。
+func TestLiveBootBlankLogDSN(t *testing.T) {
+	storetest.Boot(t)
+	t.Setenv("LOG_SQL_DSN", "   ")
+	storetest.RunAsMaster(t)
+
+	if err := InitDB(); err != nil {
+		t.Fatalf("InitDB 失败: %v", err)
+	}
+	if err := InitLogDB(); err != nil {
+		t.Fatalf("InitLogDB 失败: %v", err)
+	}
+	if dbstore.LOG_DB != dbstore.DB {
+		t.Fatal("LOG_SQL_DSN 只含空白时日志库应与主库同库")
+	}
+	if dbstore.LogGroupCol != dbstore.CommonGroupCol {
+		t.Errorf("日志库与主库同库时 LogGroupCol = %q, want 等于 CommonGroupCol %q", dbstore.LogGroupCol, dbstore.CommonGroupCol)
+	}
+}
+
 // TestLiveBootSplitLog 主库与日志库是不同种类的数据库时，InitDB 迁移主库，
 // InitLogDB 在独立的日志库上建出 logs 表。
 func TestLiveBootSplitLog(t *testing.T) {
@@ -97,7 +118,7 @@ func clearLogDB(t *testing.T) {
 		t.Fatalf("按生产方式打开日志库失败: %v", err)
 	}
 	t.Cleanup(func() {
-		sqlDB, err := handle.DB()
+		sqlDB, err := handle.SQLDB()
 		if err != nil {
 			t.Errorf("取日志库连接池失败: %v", err)
 			return
@@ -106,5 +127,5 @@ func clearLogDB(t *testing.T) {
 			t.Errorf("关闭日志库连接失败: %v", err)
 		}
 	})
-	storetest.DropAllTables(t, handle)
+	storetest.DropAllTables(t, handle.DB)
 }

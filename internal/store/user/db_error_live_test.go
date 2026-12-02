@@ -130,7 +130,7 @@ func TestLiveListReadsDoNotTakeWriteLock(t *testing.T) {
 		t.Fatalf("写入兑换码失败: %v", err)
 	}
 
-	sqlDB, err := dbstore.DB.DB()
+	sqlDB, err := dbstore.DB.SQLDB()
 	if err != nil {
 		t.Fatalf("取主库连接池失败: %v", err)
 	}

@@ -40,7 +40,7 @@ func copyInsertChunk(batchSize int, columns int) int {
 
 type dbPreMigrateStep interface {
 	Name() string
-	Run(ctx context.Context, job *DBPreMigrateJob, src *gorm.DB, dst *gorm.DB, params DBPreMigrateStartParams) error
+	Run(ctx context.Context, job *DBPreMigrateJob, src, dst *dbstore.Handle, params DBPreMigrateStartParams) error
 }
 
 type gormTableCopyStep[T any] struct {
@@ -53,7 +53,7 @@ func (s gormTableCopyStep[T]) Name() string { return s.name }
 // model 返回这一步拷贝的模型。
 func (s gormTableCopyStep[T]) model() any { return new(T) }
 
-func (s gormTableCopyStep[T]) Run(ctx context.Context, job *DBPreMigrateJob, src *gorm.DB, dst *gorm.DB, params DBPreMigrateStartParams) error {
+func (s gormTableCopyStep[T]) Run(ctx context.Context, job *DBPreMigrateJob, src, dst *dbstore.Handle, params DBPreMigrateStartParams) error {
 	setMigrateStep(job, i18n.MsgDBMigrateStepMigratingTable, map[string]any{"Table": s.name})
 	appendMigrateLog(job, i18n.MsgDBMigrateLogTableStart, map[string]any{"Table": s.name})
 
@@ -86,32 +86,34 @@ type copyTableOptions struct {
 	BatchSize int
 }
 
-// copyTable 把 src 里 T 这张表的数据按原值拷贝到 dst，返回拷贝的行数与开始拷贝时
-// 源表的行数（都含软删行）。
+// copyTable 把源库句柄 src 里 T 这张表的数据按原值拷贝到目标库句柄 dst，返回拷贝的行数与
+// 开始拷贝时源表的行数（都含软删行）。
 //
 // 按主键排序分批读出源表，每批在 dst 的一个事务里写入；读入结构体后认不出 NULL 的
 // 列，按源库里是不是 NULL 写回。拷贝完成后比对两边的行数，不一致即报错。
-func copyTable[T any](ctx context.Context, src *gorm.DB, dst *gorm.DB, opts copyTableOptions, onProgress func(done int64, total int64)) (int64, int64, error) {
+func copyTable[T any](ctx context.Context, src, dst *dbstore.Handle, opts copyTableOptions, onProgress func(done int64, total int64)) (int64, int64, error) {
 	if src == nil || dst == nil {
-		return 0, 0, fmt.Errorf("src/dst 数据库连接不能为空")
+		return 0, 0, fmt.Errorf("src/dst 数据库句柄不能为空")
 	}
+	// 读源表只用连接；写目标表要经句柄开事务，句柄留给 copyBatch。
+	source := src.DB
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = dbPreMigrateBatchDefault
 	}
 
 	modelPtr := new(T)
 	var total int64
-	if err := src.WithContext(ctx).Unscoped().Model(modelPtr).Count(&total).Error; err != nil {
+	if err := source.WithContext(ctx).Unscoped().Model(modelPtr).Count(&total).Error; err != nil {
 		return 0, 0, err
 	}
 
 	if opts.ClearDst {
-		if err := clearTable(dst.WithContext(ctx), modelPtr); err != nil {
+		if err := clearTable(dst.WithContext(ctx).DB, modelPtr); err != nil {
 			return 0, total, err
 		}
 	}
 
-	stmt := &gorm.Statement{DB: src}
+	stmt := &gorm.Statement{DB: source}
 	if err := stmt.Parse(modelPtr); err != nil {
 		return 0, total, fmt.Errorf("解析拷贝模型失败: %w", err)
 	}
@@ -128,7 +130,7 @@ func copyTable[T any](ctx context.Context, src *gorm.DB, dst *gorm.DB, opts copy
 		orderBy = append(orderBy, clause.OrderByColumn{Column: clause.Column{Name: field.DBName}})
 	}
 	// 每批查询都从 base 起步：带上 SELECT 列表与排序，再叠加翻页条件。
-	base := src.WithContext(ctx).Unscoped().Model(modelPtr).
+	base := source.WithContext(ctx).Unscoped().Model(modelPtr).
 		Clauses(clause.Select{Expression: probe.selectExpr(sch)}).
 		Clauses(clause.OrderBy{Columns: orderBy}).
 		Session(&gorm.Session{})
@@ -165,7 +167,7 @@ func copyTable[T any](ctx context.Context, src *gorm.DB, dst *gorm.DB, opts copy
 	if onProgress != nil {
 		onProgress(copied, total)
 	}
-	if err := verifyCopiedRows(ctx, src, dst, sch); err != nil {
+	if err := verifyCopiedRows(ctx, src.DB, dst.DB, sch); err != nil {
 		return copied, total, err
 	}
 	return copied, total, nil
@@ -350,9 +352,10 @@ func copyRowCursor[T any](ctx context.Context, sch *schema.Schema, row *T) []any
 	return last
 }
 
-// copyBatch 把一批源行写进目标库，源行里认不出 NULL 的列按 NULL 掩码写回源值：
-// 掩码位表明源列是 NULL 的写 NULL，字节串列源列不是 NULL 而读出零值的写空字节串。
-func copyBatch[T any](ctx context.Context, dst *gorm.DB, sch *schema.Schema, probe *copyProbe, rows []copyRow[T], batchSize int) error {
+// copyBatch 把一批源行经目标库句柄 dst 写进目标库，源行里认不出 NULL 的列按 NULL 掩码
+// 写回源值：掩码位表明源列是 NULL 的写 NULL，字节串列源列不是 NULL 而读出零值的写
+// 空字节串。
+func copyBatch[T any](ctx context.Context, dst *dbstore.Handle, sch *schema.Schema, probe *copyProbe, rows []copyRow[T], batchSize int) error {
 	batch := make([]T, len(rows))
 	var nulls []dbstore.NullColumns
 	for i := range rows {
@@ -370,8 +373,8 @@ func copyBatch[T any](ctx context.Context, dst *gorm.DB, sch *schema.Schema, pro
 	chunk := copyInsertChunk(batchSize, len(sch.DBNames))
 	// 每批写入包在独立事务中：将整批语句钉定在同一连接上执行（达梦 IDENTITY_INSERT
 	// 的 SET/INSERT/SET OFF 依赖会话粘性），并保证批级原子性、减少 commit 次数。
-	return dst.WithContext(ctx).Transaction(func(dtx *gorm.DB) error {
-		return dbstore.CreateExactWithNulls(dtx.Session(&gorm.Session{CreateBatchSize: chunk}), &batch, nulls)
+	return dst.WithContext(ctx).Transaction(func(dtx *dbstore.Handle) error {
+		return dtx.Session(&gorm.Session{CreateBatchSize: chunk}).CreateExactWithNulls(&batch, nulls)
 	})
 }
 

@@ -118,7 +118,7 @@ func DeleteOldAuditLogs(targetTimestamp int64) (int64, error) {
 
 // DeleteAuditLogsInRange 删除 created_at 在 [startTimestamp, endTimestamp] 区间内的审计日志，
 // 返回被删除的行数。startTimestamp 为 0 表示不限下界，endTimestamp 为 0 表示不限上界；
-// 两者都为 0 时没有删除范围，返回 gorm.ErrMissingWhereClause。
+// 两者都为 0 时没有删除范围，返回 dbstore.ErrMissingWhereClause。
 // 按主键分批（每批 DefaultDeleteBatchSize 行）循环到区间内的审计日志清空为止，各批
 // 自行提交；中途出错时返回已删除的行数与错误。
 func DeleteAuditLogsInRange(startTimestamp, endTimestamp int64) (int64, error) {
@@ -129,5 +129,5 @@ func DeleteAuditLogsInRange(startTimestamp, endTimestamp int64) (int64, error) {
 	if endTimestamp > 0 {
 		tx = tx.Where("created_at <= ?", endTimestamp)
 	}
-	return dbstore.DeleteInBatches(tx, dbstore.DefaultDeleteBatchSize)
+	return tx.DeleteInBatches(dbstore.DefaultDeleteBatchSize)
 }

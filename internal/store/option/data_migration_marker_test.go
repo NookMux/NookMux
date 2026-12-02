@@ -30,7 +30,7 @@ func captureMarkerSysError(t *testing.T) *bytes.Buffer {
 }
 
 // failOptionQueries 让 handle 上对 options 表的每一条读取语句在执行前以 injected 失败。
-func failOptionQueries(t *testing.T, handle *gorm.DB, injected error) {
+func failOptionQueries(t *testing.T, handle *dbstore.Handle, injected error) {
 	t.Helper()
 
 	const callback = "test:fail_option_queries"
@@ -44,7 +44,7 @@ func failOptionQueries(t *testing.T, handle *gorm.DB, injected error) {
 }
 
 // failOptionWrites 让 handle 上对 options 表的每一条插入与更新语句在执行前以 injected 失败。
-func failOptionWrites(t *testing.T, handle *gorm.DB, injected error) {
+func failOptionWrites(t *testing.T, handle *dbstore.Handle, injected error) {
 	t.Helper()
 
 	fail := func(register func(name string, fn func(*gorm.DB)) error, stage string) {

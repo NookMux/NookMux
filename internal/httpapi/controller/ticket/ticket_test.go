@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/ticket"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -33,7 +34,7 @@ func setupTicketTestEnv(t *testing.T) {
 	if err := db.AutoMigrate(&ticketstore.Ticket{}, &ticketstore.TicketEntry{}); err != nil {
 		t.Fatalf("migrate ticket tables: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 
 	t.Cleanup(func() {
 		httpapi.TranslateMessage = prevTranslate

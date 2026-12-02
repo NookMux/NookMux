@@ -12,6 +12,7 @@ import (
 	relaycommon "github.com/NookMux/NookMux/internal/relay/common"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
@@ -54,8 +55,9 @@ func setupApplyQuotaTestDB(t *testing.T) {
 	if err := testDB.AutoMigrate(&userstore.User{}, &channelstore.Channel{}, &tokenstore.Token{}, &logstore.Log{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = testDB
-	dbstore.LOG_DB = testDB
+	handle := dbstore.NewHandle(testDB, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false
 	// 批量更新模式下计数器只进内存暂存，测试统一走同步直写路径。

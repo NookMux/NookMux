@@ -7,6 +7,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
@@ -39,7 +40,7 @@ func setupAuthAccessTokenTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&userstore.User{}, &tokenstore.Token{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false
 
@@ -171,7 +172,7 @@ func TestUserAuthHidesAccessTokenDatabaseErrors(t *testing.T) {
 	if err := dbstore.DB.Create(&user).Error; err != nil {
 		t.Fatalf("create root user: %v", err)
 	}
-	sqlDB, err := dbstore.DB.DB()
+	sqlDB, err := dbstore.DB.SQLDB()
 	if err != nil {
 		t.Fatalf("get sql db: %v", err)
 	}

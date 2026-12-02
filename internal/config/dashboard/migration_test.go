@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config/console"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -27,7 +28,7 @@ func setupMigrationTestDB(t *testing.T) func() {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
 
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	common.OptionMap = make(map[string]string)
 
 	return func() {

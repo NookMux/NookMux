@@ -18,7 +18,7 @@ func TestLoginHidesDatabaseErrors(t *testing.T) {
 		t.Fatalf("init i18n: %v", err)
 	}
 
-	sqlDB, err := dbstore.DB.DB()
+	sqlDB, err := dbstore.DB.SQLDB()
 	if err != nil {
 		t.Fatalf("get sql db: %v", err)
 	}

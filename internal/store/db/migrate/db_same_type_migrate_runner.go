@@ -41,11 +41,11 @@ func runDBSameTypeMigrateJobWithContext(ctx context.Context, job *DBSameTypeMigr
 	if err != nil {
 		return err
 	}
-	defer func() { _ = closeGormDB(targetMainDB) }()
+	defer func() { _ = closeTarget(targetMainDB) }()
 
 	// 校验目标主库 != 源主库（P1: 连接级标识，不依赖 DSN 字符串）
 	// 在建表之前校验，避免对源库误执行 AutoMigrate
-	if err := checkNotSameDB(job, dbstore.DB, targetType, targetMainDB, targetType, i18n.MsgDBMigrateMainLabel); err != nil {
+	if err := checkNotSameDB(job, dbstore.DB.DB, targetType, targetMainDB.DB, targetType, i18n.MsgDBMigrateMainLabel); err != nil {
 		return err
 	}
 
@@ -60,7 +60,7 @@ func runDBSameTypeMigrateJobWithContext(ctx context.Context, job *DBSameTypeMigr
 		return err
 	}
 	if needCloseLogDB {
-		defer func() { _ = closeGormDB(targetLogDB) }()
+		defer func() { _ = closeTarget(targetLogDB) }()
 	}
 
 	// ============ 第二阶段：所有校验通过，开始复制数据 ============
@@ -76,7 +76,7 @@ func runDBSameTypeMigrateJobWithContext(ctx context.Context, job *DBSameTypeMigr
 	}
 
 	// PostgreSQL 序列修复
-	if err := resetPGFamilyTargetSequences(job, targetType, targetMainDB, targetLogDB, needCloseLogDB, params.IncludeLogs); err != nil {
+	if err := resetPGFamilyTargetSequences(job, targetType, targetMainDB.DB, targetLogDB.DB, needCloseLogDB, params.IncludeLogs); err != nil {
 		return err
 	}
 
@@ -151,7 +151,8 @@ func sameDBIdentityTypes(srcType, dstType string) (srcIdentityType string, dstId
 	return srcType, dstType
 }
 
-func openTargetMainDB(job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartParams, targetType string) (*gorm.DB, error) {
+// openTargetMainDB 连接目标主库（仅连接，不建表），返回它的句柄。
+func openTargetMainDB(job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartParams, targetType string) (*dbstore.Handle, error) {
 	appendMigrateLog(job, i18n.MsgDBMigrateLogConnMain)
 	targetMainDB, err := openDBByType(params.TargetDSN, targetType)
 	if err != nil {
@@ -162,7 +163,7 @@ func openTargetMainDB(job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartPa
 
 // prepareSameTypeTargetMainDBAfterCheck 让已确认不是源库的目标主库就绪：先确认它是空库（或已带
 // Force），通过之后才建图。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。
-func prepareSameTypeTargetMainDBAfterCheck(ctx context.Context, job *DBSameTypeMigrateJob, targetMainDB *gorm.DB, params DBSameTypeMigrateStartParams) error {
+func prepareSameTypeTargetMainDBAfterCheck(ctx context.Context, job *DBSameTypeMigrateJob, targetMainDB *dbstore.Handle, params DBSameTypeMigrateStartParams) error {
 	appendMigrateLog(job, i18n.MsgDBMigrateLogSchemaMain)
 	if err := readyTargetMainDB(ctx, targetMainDB, params.Force); err != nil {
 		return err
@@ -171,7 +172,10 @@ func prepareSameTypeTargetMainDBAfterCheck(ctx context.Context, job *DBSameTypeM
 	return nil
 }
 
-func openAndCheckTargetLogDB(ctx context.Context, job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartParams, targetMainDB *gorm.DB, targetType string) (*gorm.DB, bool, error) {
+// openAndCheckTargetLogDB 给出日志数据的写入目标：不迁移日志、或日志目标库与目标主库是
+// 同一个库时，就是目标主库的句柄（needClose 为 false）；否则连接独立的日志目标库，
+// 先校验它不是源日志库，再确认它是空库并建表，返回它的句柄，由调用方关闭。
+func openAndCheckTargetLogDB(ctx context.Context, job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartParams, targetMainDB *dbstore.Handle, targetType string) (*dbstore.Handle, bool, error) {
 	if !params.IncludeLogs {
 		return targetMainDB, false, nil
 	}
@@ -199,20 +203,20 @@ func openAndCheckTargetLogDB(ctx context.Context, job *DBSameTypeMigrateJob, par
 	}
 
 	// 先校验是否同一个库，再确认空库、建表
-	if err := checkNotSameDB(job, dbstore.LOG_DB, targetType, targetLogDB, targetType, i18n.MsgDBMigrateLogLabel); err != nil {
-		_ = closeGormDB(targetLogDB)
+	if err := checkNotSameDB(job, dbstore.LOG_DB.DB, targetType, targetLogDB.DB, targetType, i18n.MsgDBMigrateLogLabel); err != nil {
+		_ = closeTarget(targetLogDB)
 		return nil, false, err
 	}
 
 	if err := readyTargetLogDB(ctx, targetLogDB, params.Force); err != nil {
-		_ = closeGormDB(targetLogDB)
+		_ = closeTarget(targetLogDB)
 		return nil, false, err
 	}
 	appendMigrateLog(job, i18n.MsgDBMigrateLogLogReady)
 	return targetLogDB, true, nil
 }
 
-func migrateSameTypeMainDBTables(ctx context.Context, job *DBSameTypeMigrateJob, src *gorm.DB, dst *gorm.DB, params DBSameTypeMigrateStartParams) error {
+func migrateSameTypeMainDBTables(ctx context.Context, job *DBSameTypeMigrateJob, src, dst *dbstore.Handle, params DBSameTypeMigrateStartParams) error {
 	for _, step := range dbPreMigrateMainSteps {
 		if err := runSameTypeCopyStep(ctx, job, step, src, dst, params); err != nil {
 			return err
@@ -221,7 +225,7 @@ func migrateSameTypeMainDBTables(ctx context.Context, job *DBSameTypeMigrateJob,
 	return nil
 }
 
-func migrateSameTypeLogTable(ctx context.Context, job *DBSameTypeMigrateJob, src *gorm.DB, dst *gorm.DB, params DBSameTypeMigrateStartParams) error {
+func migrateSameTypeLogTable(ctx context.Context, job *DBSameTypeMigrateJob, src, dst *dbstore.Handle, params DBSameTypeMigrateStartParams) error {
 	if src == nil {
 		return i18n.NewError(i18n.MsgDBMigrateSourceLogDBEmpty)
 	}
@@ -232,7 +236,7 @@ func migrateSameTypeLogTable(ctx context.Context, job *DBSameTypeMigrateJob, src
 }
 
 // runSameTypeCopyStep 通过 dbPreMigrateStep 接口执行表复制，并将进度回调到同类型迁移的 job
-func runSameTypeCopyStep(ctx context.Context, job *DBSameTypeMigrateJob, step dbPreMigrateStep, src *gorm.DB, dst *gorm.DB, params DBSameTypeMigrateStartParams) error {
+func runSameTypeCopyStep(ctx context.Context, job *DBSameTypeMigrateJob, step dbPreMigrateStep, src, dst *dbstore.Handle, params DBSameTypeMigrateStartParams) error {
 	setMigrateStep(job, i18n.MsgDBMigrateStepMigratingTable, map[string]any{"Table": step.Name()})
 	appendMigrateLog(job, i18n.MsgDBMigrateLogTableStart, map[string]any{"Table": step.Name()})
 

@@ -13,6 +13,7 @@ import (
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
@@ -30,18 +31,19 @@ func openAppTestDB(t *testing.T, models ...any) {
 
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
 	previousUsingSQLite := infradb.UsingSQLite
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "app.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "app.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开 SQLite 测试库失败: %v", err)
 	}
-	if err := handle.AutoMigrate(models...); err != nil {
+	if err := db.AutoMigrate(models...); err != nil {
 		t.Fatalf("迁移 SQLite 测试库失败: %v", err)
 	}
+	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB, dbstore.LOG_DB = handle, handle
 	infradb.UsingSQLite = true
 
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB, dbstore.LOG_DB = previousDB, previousLogDB

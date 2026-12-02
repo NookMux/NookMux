@@ -15,6 +15,7 @@ import (
 	"github.com/NookMux/NookMux/internal/config/operation"
 	"github.com/NookMux/NookMux/internal/config/ratio"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -32,28 +33,29 @@ var loadFaultSequence atomic.Int64
 
 // openLoadTestDB 打开一个临时文件上的 SQLite 库，migrateOptions 为真时建出 options 表并写入
 // given 列出的配置项（键 → 取值），让 dbstore.DB 指向它；测试结束后关闭并复原 dbstore.DB。
-func openLoadTestDB(t *testing.T, migrateOptions bool, given map[string]string) *gorm.DB {
+func openLoadTestDB(t *testing.T, migrateOptions bool, given map[string]string) *dbstore.Handle {
 	t.Helper()
 
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "options-load.db")), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "options-load.db")), &gorm.Config{
 		Logger: gormlogger.Discard,
 	})
 	if err != nil {
 		t.Fatalf("打开 SQLite 失败: %v", err)
 	}
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 	})
 	previous := dbstore.DB
+	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB = handle
 	t.Cleanup(func() { dbstore.DB = previous })
 
 	if !migrateOptions {
 		return handle
 	}
-	if err := handle.AutoMigrate(&Option{}); err != nil {
+	if err := db.AutoMigrate(&Option{}); err != nil {
 		t.Fatalf("建 options 表失败: %v", err)
 	}
 	for key, value := range given {
@@ -139,7 +141,7 @@ type loadFaultSlot struct {
 
 // injectLoadFault 让 handle 上 options 表里的 slot 类语句在执行前以 errLoadFault 失败，返回
 // 撤销注入的函数，测试结束时也会撤销。
-func injectLoadFault(t *testing.T, handle *gorm.DB, slot loadFaultSlot) (stop func()) {
+func injectLoadFault(t *testing.T, handle *dbstore.Handle, slot loadFaultSlot) (stop func()) {
 	t.Helper()
 
 	name := fmt.Sprintf("test:load_fault_%d", loadFaultSequence.Add(1))
@@ -164,23 +166,23 @@ func injectLoadFault(t *testing.T, handle *gorm.DB, slot loadFaultSlot) (stop fu
 
 // optionCreateSlot、optionUpdateSlot、optionDeleteSlot 给出 options 表上三类写语句的故障
 // 注入挂载点。
-func optionCreateSlot(handle *gorm.DB) loadFaultSlot {
+func optionCreateSlot(handle *dbstore.Handle) loadFaultSlot {
 	creates := handle.Callback().Create()
 	return loadFaultSlot{before: creates.Before("gorm:create").Register, remove: creates.Remove}
 }
 
-func optionUpdateSlot(handle *gorm.DB) loadFaultSlot {
+func optionUpdateSlot(handle *dbstore.Handle) loadFaultSlot {
 	updates := handle.Callback().Update()
 	return loadFaultSlot{before: updates.Before("gorm:update").Register, remove: updates.Remove}
 }
 
-func optionDeleteSlot(handle *gorm.DB) loadFaultSlot {
+func optionDeleteSlot(handle *dbstore.Handle) loadFaultSlot {
 	deletes := handle.Callback().Delete()
 	return loadFaultSlot{before: deletes.Before("gorm:delete").Register, remove: deletes.Remove}
 }
 
 // storedOptionValues 读回 options 表的全部行，按键索引。
-func storedOptionValues(t *testing.T, handle *gorm.DB) map[string]string {
+func storedOptionValues(t *testing.T, handle *dbstore.Handle) map[string]string {
 	t.Helper()
 
 	var rows []*Option
@@ -195,7 +197,7 @@ func storedOptionValues(t *testing.T, handle *gorm.DB) map[string]string {
 }
 
 // assertStoredOptions 断言 options 表里恰好是 want 列出的配置行（键 → 取值）。
-func assertStoredOptions(t *testing.T, handle *gorm.DB, want map[string]string) {
+func assertStoredOptions(t *testing.T, handle *dbstore.Handle, want map[string]string) {
 	t.Helper()
 
 	got := storedOptionValues(t, handle)
@@ -370,7 +372,7 @@ func TestInitOptionMapReturnsWriteErrors(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		name    string
-		slot    func(*gorm.DB) loadFaultSlot
+		slot    func(*dbstore.Handle) loadFaultSlot
 		mention string
 		// after 是加载失败之后 options 表里应有的行。
 		after map[string]string
@@ -427,7 +429,7 @@ func joinedMaps(base map[string]string, overlays ...map[string]string) map[strin
 
 // assertMigratedAfterQuotaToggle 免费模型预扣开关迁移完成之后 options 表里应有的行：开关的行
 // 已删除，额度是 0；库里没有自动重试开关的行，加载时一并补上。
-func assertMigratedAfterQuotaToggle(t *testing.T, handle *gorm.DB) {
+func assertMigratedAfterQuotaToggle(t *testing.T, handle *dbstore.Handle) {
 	t.Helper()
 
 	assertStoredOptions(t, handle, map[string]string{

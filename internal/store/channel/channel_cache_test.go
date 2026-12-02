@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	relayconstant "github.com/NookMux/NookMux/internal/relay/constant"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -46,7 +47,7 @@ func setupChannelCacheTestDB(t *testing.T) {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
 
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	group2model2channels = nil
 	channelsIDM = nil
 

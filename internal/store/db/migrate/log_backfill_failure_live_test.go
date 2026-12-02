@@ -22,10 +22,10 @@ func TestLiveInitLogDBReturnsLogBackfillWriteError(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	logID := seedLegacyHeaderLog(t, dbstore.DB)
+	logID := seedLegacyHeaderLog(t, dbstore.DB.DB)
 	errorLog := captureMigrateSysError(t)
 	injected := errors.New("live test: 日志回填写入被拒绝")
-	stop := failUpdatesOfTable(t, dbstore.DB, "logs", injected)
+	stop := failUpdatesOfTable(t, dbstore.DB.DB, "logs", injected)
 
 	err := InitLogDB()
 
@@ -33,17 +33,17 @@ func TestLiveInitLogDBReturnsLogBackfillWriteError(t *testing.T) {
 		t.Fatalf("回填写入失败时 InitLogDB 返回 %v, want 包装 %v 的错误", err, injected)
 	}
 	requireErrorContains(t, err, "backfillLogClientHeaderColumns", "update id=")
-	assertHeaderLogUntouched(t, dbstore.DB, logID)
-	assertNoLogBackfillMarker(t, dbstore.DB)
+	assertHeaderLogUntouched(t, dbstore.DB.DB, logID)
+	assertNoLogBackfillMarker(t, dbstore.DB.DB)
 	assertNoSysError(t, errorLog)
 
 	stop()
 	if err := InitLogDB(); err != nil {
 		t.Fatalf("排除故障后 InitLogDB 失败: %v", err)
 	}
-	assertHeaderLogBackfilled(t, dbstore.DB, logID)
+	assertHeaderLogBackfilled(t, dbstore.DB.DB, logID)
 	for _, marker := range []string{logClientHeaderBackfillMarker, logPlatformBackfillMarker, logChannelNameBackfillMarker} {
-		if !optionRowExists(t, dbstore.DB, marker) {
+		if !optionRowExists(t, dbstore.DB.DB, marker) {
 			t.Errorf("排除故障后重跑没有留下标记 %s", marker)
 		}
 	}
@@ -73,9 +73,9 @@ func TestLiveBackfillLogColumnsStopsAtFirstErrorOnSplitLogDB(t *testing.T) {
 	for _, marker := range []string{logClientHeaderBackfillMarker, logPlatformBackfillMarker, logChannelNameBackfillMarker} {
 		removeMigrationMarker(t, marker)
 	}
-	channelID := seedBackfillChannel(t, dbstore.DB, "主渠道")
+	channelID := seedBackfillChannel(t, dbstore.DB.DB, "主渠道")
 	logHandle := dbstore.LOG_DB
-	legacyID := seedLegacyHeaderLog(t, logHandle)
+	legacyID := seedLegacyHeaderLog(t, logHandle.DB)
 	for _, createdAt := range []int64{1793160001, 1793160002} {
 		if err := logHandle.Model(&logstore.Log{}).Create(map[string]any{
 			"user_id": 1, "created_at": createdAt, "type": logstore.LogTypeConsume,
@@ -88,7 +88,7 @@ func TestLiveBackfillLogColumnsStopsAtFirstErrorOnSplitLogDB(t *testing.T) {
 
 	errorLog := captureMigrateSysError(t)
 	injected := errors.New("live test: 客户端平台的写入被拒绝")
-	stop := failPlatformUpdates(t, logHandle, injected)
+	stop := failPlatformUpdates(t, logHandle.DB, injected)
 
 	err := backfillLogColumns()
 
@@ -104,7 +104,7 @@ func TestLiveBackfillLogColumnsStopsAtFirstErrorOnSplitLogDB(t *testing.T) {
 		t.Errorf("渠道名快照为空的日志 = %d 条, want 2（渠道名回填尚未执行）", blankNames)
 	}
 	for _, marker := range []string{logPlatformBackfillMarker, logChannelNameBackfillMarker} {
-		if optionRowExists(t, dbstore.DB, marker) {
+		if optionRowExists(t, dbstore.DB.DB, marker) {
 			t.Errorf("出错的步骤与排在它后面的步骤不应留下标记 %s", marker)
 		}
 	}
@@ -114,7 +114,7 @@ func TestLiveBackfillLogColumnsStopsAtFirstErrorOnSplitLogDB(t *testing.T) {
 	if err := backfillLogColumns(); err != nil {
 		t.Fatalf("排除故障后 backfillLogColumns 失败: %v", err)
 	}
-	assertHeaderLogBackfilled(t, logHandle, legacyID)
+	assertHeaderLogBackfilled(t, logHandle.DB, legacyID)
 	var named int64
 	if err := logHandle.Model(&logstore.Log{}).Where("channel_id = ?", channelID).Where("channel_name = ?", "主渠道").Count(&named).Error; err != nil {
 		t.Fatalf("统计渠道名快照已回填的日志失败: %v", err)
@@ -123,7 +123,7 @@ func TestLiveBackfillLogColumnsStopsAtFirstErrorOnSplitLogDB(t *testing.T) {
 		t.Errorf("渠道名快照为「主渠道」的日志 = %d 条, want 2", named)
 	}
 	for _, marker := range []string{logClientHeaderBackfillMarker, logPlatformBackfillMarker, logChannelNameBackfillMarker} {
-		if !optionRowExists(t, dbstore.DB, marker) {
+		if !optionRowExists(t, dbstore.DB.DB, marker) {
 			t.Errorf("排除故障后重跑没有留下标记 %s", marker)
 		}
 	}

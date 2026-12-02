@@ -16,11 +16,11 @@ import (
 	relaycommon "github.com/NookMux/NookMux/internal/relay/common"
 	"github.com/NookMux/NookMux/internal/relay/core"
 	"github.com/NookMux/NookMux/internal/relay/helper"
+	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/stored_media"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"io"
 	"net/http"
 	"strings"
@@ -133,7 +133,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *share
 				}
 				storedURLBySHA[cacheKey] = u
 				return u, nil
-			} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			} else if err != nil && !errors.Is(err, dbstore.ErrNotFound) {
 				return "", shared.NewError(fmt.Errorf("query stored media failed: %w", err), shared.ErrorCodeQueryDataError, shared.ErrOptionWithSkipRetry())
 			}
 

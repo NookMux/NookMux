@@ -66,17 +66,17 @@ func guardDBType(t *testing.T, target storetest.Target) string {
 }
 
 // guardOpenTarget 按迁移目标库的方式打开 target，并清空其中全部数据表；测试结束时再清空一次并关闭。
-func guardOpenTarget(t *testing.T, target storetest.Target) *gorm.DB {
+func guardOpenTarget(t *testing.T, target storetest.Target) *dbstore.Handle {
 	t.Helper()
 
 	handle, err := openDBByType(target.DSN, guardDBType(t, target))
 	if err != nil {
 		t.Fatalf("打开 %s 库失败: %v", target.Kind, err)
 	}
-	storetest.DropAllTables(t, handle)
+	storetest.DropAllTables(t, handle.DB)
 	t.Cleanup(func() {
-		storetest.DropAllTables(t, handle)
-		if err := closeGormDB(handle); err != nil {
+		storetest.DropAllTables(t, handle.DB)
+		if err := closeTarget(handle); err != nil {
 			t.Errorf("关闭 %s 库失败: %v", target.Kind, err)
 		}
 	})
@@ -90,7 +90,7 @@ func guardRelabel(dsn, prefix string) string {
 
 // guardOpenRelabeled 打开 target 经 prefix 标签连接的同一个库，返回连接与这种标签的类型。测试结束时
 // 只关闭连接：库里的表由打开 target 的用例负责清理。
-func guardOpenRelabeled(t *testing.T, target storetest.Target, prefix string) (*gorm.DB, string) {
+func guardOpenRelabeled(t *testing.T, target storetest.Target, prefix string) (*dbstore.Handle, string) {
 	t.Helper()
 
 	dsn := guardRelabel(target.DSN, prefix)
@@ -103,7 +103,7 @@ func guardOpenRelabeled(t *testing.T, target storetest.Target, prefix string) (*
 		t.Skipf("%s 库无法经 %s 标签连接，构造不出经两种类型标签访问的同一个库: %v", target.Kind, prefix, err)
 	}
 	t.Cleanup(func() {
-		if err := closeGormDB(handle); err != nil {
+		if err := closeTarget(handle); err != nil {
 			t.Errorf("关闭 %s 库经 %s 标签的连接失败: %v", target.Kind, prefix, err)
 		}
 	})
@@ -138,23 +138,23 @@ func TestLivePremigrateRejectsTargetSameAsSource(t *testing.T) {
 	source := guardOpenTarget(t, server)
 	sourceType := guardDBType(t, server)
 	target, targetType := guardOpenRelabeled(t, server, "postgres://")
-	requireSameDatabase(t, source, sourceType, target, targetType)
+	requireSameDatabase(t, source.DB, sourceType, target.DB, targetType)
 
 	t.Run("日志库", func(t *testing.T) {
 		if err := autoMigrateTargetLogSchema(source); err != nil {
 			t.Fatalf("源日志库建表失败: %v", err)
 		}
-		seedGuardRows(t, source, &logstore.Log{}, 3)
-		armIndexTrigger(t, source, &logstore.Log{}, "idx_created_at_type")
+		seedGuardRows(t, source.DB, &logstore.Log{}, 3)
+		armIndexTrigger(t, source.DB, &logstore.Log{}, "idx_created_at_type")
 		models := []any{&logstore.Log{}}
-		before := snapshotTarget(t, source, models)
+		before := snapshotTarget(t, source.DB, models)
 
 		for _, force := range []bool{false, true} {
 			job := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{IncludeLogs: true, Force: force})
-			err := prepareOpenedTargetLogDB(context.Background(), job, source, sourceType, target, targetType, force)
+			err := prepareOpenedTargetLogDB(context.Background(), job, source.DB, sourceType, target, targetType, force)
 
 			requireSameDBError(t, err, i18n.MsgDBMigrateLogLabel)
-			requireSameSnapshot(t, fmt.Sprintf("Force=%t 时被拒绝之后的源日志库", force), before, snapshotTarget(t, source, models))
+			requireSameSnapshot(t, fmt.Sprintf("Force=%t 时被拒绝之后的源日志库", force), before, snapshotTarget(t, source.DB, models))
 		}
 	})
 
@@ -162,16 +162,16 @@ func TestLivePremigrateRejectsTargetSameAsSource(t *testing.T) {
 		if err := autoMigrateTargetMainSchema(source); err != nil {
 			t.Fatalf("源主库建表失败: %v", err)
 		}
-		seedGuardRows(t, source, &userstore.User{}, 3)
-		armIndexTrigger(t, source, &userstore.User{}, "idx_users_created_at")
-		before := snapshotTarget(t, source, mainDBModels())
+		seedGuardRows(t, source.DB, &userstore.User{}, 3)
+		armIndexTrigger(t, source.DB, &userstore.User{}, "idx_users_created_at")
+		before := snapshotTarget(t, source.DB, mainDBModels())
 
 		for _, force := range []bool{false, true} {
 			job := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{Force: force})
-			err := prepareOpenedTargetMainDB(context.Background(), job, source, sourceType, target, targetType, force)
+			err := prepareOpenedTargetMainDB(context.Background(), job, source.DB, sourceType, target, targetType, force)
 
 			requireSameDBError(t, err, i18n.MsgDBMigrateMainLabel)
-			requireSameSnapshot(t, fmt.Sprintf("Force=%t 时被拒绝之后的源主库", force), before, snapshotTarget(t, source, mainDBModels()))
+			requireSameSnapshot(t, fmt.Sprintf("Force=%t 时被拒绝之后的源主库", force), before, snapshotTarget(t, source.DB, mainDBModels()))
 		}
 	})
 }
@@ -195,7 +195,7 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 
 	t.Run("主库", func(t *testing.T) {
 		job := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{})
-		storetest.DropAllTables(t, target)
+		storetest.DropAllTables(t, target.DB)
 		if err := prepareOpenedTargetMainDB(context.Background(), job, source, sourceType, target, targetType, false); err != nil {
 			t.Fatalf("空的目标主库应通过检查并建图，得到 %v", err)
 		}
@@ -205,18 +205,18 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 			}
 		}
 
-		storetest.DropAllTables(t, target)
+		storetest.DropAllTables(t, target.DB)
 		if err := target.AutoMigrate(&userstore.User{}, &logstore.Log{}); err != nil {
 			t.Fatalf("准备非空的目标主库失败: %v", err)
 		}
-		seedGuardRows(t, target, &userstore.User{}, 3)
-		armIndexTrigger(t, target, &userstore.User{}, "idx_users_created_at")
-		before := snapshotTarget(t, target, mainDBModels())
+		seedGuardRows(t, target.DB, &userstore.User{}, 3)
+		armIndexTrigger(t, target.DB, &userstore.User{}, "idx_users_created_at")
+		before := snapshotTarget(t, target.DB, mainDBModels())
 
 		err := prepareOpenedTargetMainDB(context.Background(), job, source, sourceType, target, targetType, false)
 
 		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users")
-		requireSameSnapshot(t, "未带 Force 的目标主库", before, snapshotTarget(t, target, mainDBModels()))
+		requireSameSnapshot(t, "未带 Force 的目标主库", before, snapshotTarget(t, target.DB, mainDBModels()))
 
 		forceJob := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{Force: true})
 		if err := prepareOpenedTargetMainDB(context.Background(), forceJob, source, sourceType, target, targetType, true); err != nil {
@@ -227,8 +227,8 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 				t.Errorf("带 Force 时建图之后缺少表 %T", model)
 			}
 		}
-		assertIndexesComplete(t, target, &userstore.User{})
-		if rows := targetRows(t, target, &userstore.User{}); rows != 3 {
+		assertIndexesComplete(t, target.DB, &userstore.User{})
+		if rows := targetRows(t, target.DB, &userstore.User{}); rows != 3 {
 			t.Errorf("带 Force 时建图之后 users 的行数 = %d，want 3", rows)
 		}
 	})
@@ -236,7 +236,7 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	t.Run("日志库", func(t *testing.T) {
 		job := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{IncludeLogs: true})
 		models := []any{&logstore.Log{}}
-		storetest.DropAllTables(t, target)
+		storetest.DropAllTables(t, target.DB)
 		if err := prepareOpenedTargetLogDB(context.Background(), job, source, sourceType, target, targetType, false); err != nil {
 			t.Fatalf("空的目标日志库应通过检查并建图，得到 %v", err)
 		}
@@ -244,21 +244,21 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 			t.Errorf("空的目标日志库建图之后缺少 logs 表")
 		}
 
-		seedGuardRows(t, target, &logstore.Log{}, 3)
-		armIndexTrigger(t, target, &logstore.Log{}, "idx_created_at_type")
-		before := snapshotTarget(t, target, models)
+		seedGuardRows(t, target.DB, &logstore.Log{}, 3)
+		armIndexTrigger(t, target.DB, &logstore.Log{}, "idx_created_at_type")
+		before := snapshotTarget(t, target.DB, models)
 
 		err := prepareOpenedTargetLogDB(context.Background(), job, source, sourceType, target, targetType, false)
 
 		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetLogNotEmpty, "logs")
-		requireSameSnapshot(t, "未带 Force 的目标日志库", before, snapshotTarget(t, target, models))
+		requireSameSnapshot(t, "未带 Force 的目标日志库", before, snapshotTarget(t, target.DB, models))
 
 		forceJob := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{IncludeLogs: true, Force: true})
 		if err := prepareOpenedTargetLogDB(context.Background(), forceJob, source, sourceType, target, targetType, true); err != nil {
 			t.Fatalf("带 Force 时目标日志库应通过检查并建图，得到 %v", err)
 		}
-		assertIndexesComplete(t, target, &logstore.Log{})
-		if rows := targetRows(t, target, &logstore.Log{}); rows != 3 {
+		assertIndexesComplete(t, target.DB, &logstore.Log{})
+		if rows := targetRows(t, target.DB, &logstore.Log{}); rows != 3 {
 			t.Errorf("带 Force 时建图之后 logs 的行数 = %d，want 3", rows)
 		}
 	})
@@ -286,11 +286,11 @@ func TestLiveSameDBCheckAcrossPGFamilyLabels(t *testing.T) {
 			t.Fatalf("打开 %s 库失败: %v", kind, err)
 		}
 		t.Cleanup(func() {
-			if err := closeGormDB(handle); err != nil {
+			if err := closeTarget(handle); err != nil {
 				t.Errorf("关闭 %s 库失败: %v", kind, err)
 			}
 		})
-		family = append(family, labeled{kind: kind, handle: handle, dbType: guardDBType(t, target)})
+		family = append(family, labeled{kind: kind, handle: handle.DB, dbType: guardDBType(t, target)})
 	}
 	if len(family) < 2 {
 		t.Skip("PostgreSQL 系可用的数据库不足两种")
@@ -313,7 +313,8 @@ func TestLiveSameDBCheckAcrossPGFamilyLabels(t *testing.T) {
 // 后建图：目标库里有数据而未带 Force 时被拒绝，结构与数据不变；带 Force 时才建图，原有数据保留。
 func TestLiveSameTypeTargetRejectsNonEmptyBeforeDDL(t *testing.T) {
 	current := storetest.Boot(t)
-	target := openMainDBForSeeding(t)
+	targetHandle := openMainHandleForSeeding(t)
+	target := targetHandle.DB
 	if err := target.AutoMigrate(&userstore.User{}, &logstore.Log{}); err != nil {
 		t.Fatalf("准备非空的目标主库失败: %v", err)
 	}
@@ -323,14 +324,14 @@ func TestLiveSameTypeTargetRejectsNonEmptyBeforeDDL(t *testing.T) {
 
 	params := DBSameTypeMigrateStartParams{}
 	job := newDBSameTypeMigrateJob("", guardDBType(t, current), params)
-	err := prepareSameTypeTargetMainDBAfterCheck(context.Background(), job, target, params)
+	err := prepareSameTypeTargetMainDBAfterCheck(context.Background(), job, targetHandle, params)
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users")
 	requireSameSnapshot(t, "未带 Force 的目标主库", before, snapshotTarget(t, target, mainDBModels()))
 
 	forceParams := DBSameTypeMigrateStartParams{Force: true}
 	forceJob := newDBSameTypeMigrateJob("", guardDBType(t, current), forceParams)
-	if err := prepareSameTypeTargetMainDBAfterCheck(context.Background(), forceJob, target, forceParams); err != nil {
+	if err := prepareSameTypeTargetMainDBAfterCheck(context.Background(), forceJob, targetHandle, forceParams); err != nil {
 		t.Fatalf("带 Force 时目标主库应通过检查并建图，得到 %v", err)
 	}
 	for _, model := range mainDBModels() {

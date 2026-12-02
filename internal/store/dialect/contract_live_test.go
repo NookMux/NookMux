@@ -211,7 +211,7 @@ func mainDB(t *testing.T) *gorm.DB {
 		t.Fatalf("按生产方式打开主库失败: %v", err)
 	}
 	t.Cleanup(func() {
-		pool, err := db.DB()
+		pool, err := db.SQLDB()
 		if err != nil {
 			t.Errorf("取主库连接池失败: %v", err)
 			return
@@ -220,7 +220,7 @@ func mainDB(t *testing.T) *gorm.DB {
 			t.Errorf("关闭主库连接失败: %v", err)
 		}
 	})
-	return db
+	return db.DB
 }
 
 // contractEnv 是一轮契约测试的环境：主库的 GORM 句柄、它的方言与种类，三张测试表已建好。

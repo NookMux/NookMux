@@ -1,14 +1,12 @@
 package dbmigrate
 
 import (
-	"github.com/NookMux/NookMux/internal/common"
+	"strings"
+
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"gorm.io/driver/mysql"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"strings"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
 // migrateTargetMaxOpenConns 迁移目标库连接池上限：拷贝按表串行、按批
@@ -17,69 +15,43 @@ import (
 // 线上会话。
 const migrateTargetMaxOpenConns = 8
 
-func openDBByType(dsn string, dbType string) (*gorm.DB, error) {
+// migrateTargetKinds 把迁移目标库的类型名换成数据库种类。SQLite 只能作迁移的源，不在其中。
+var migrateTargetKinds = map[string]dialect.Kind{
+	db.DatabaseTypeMySQL:      dialect.MySQL,
+	db.DatabaseTypePostgreSQL: dialect.PostgreSQL,
+	db.DatabaseTypeOpenGauss:  dialect.OpenGauss,
+	db.DatabaseTypeDM:         dialect.Dameng,
+	db.DatabaseTypeKingbase:   dialect.Kingbase,
+}
+
+// openDBByType 按 DSN 打开迁移目标库（目标主库或独立的日志目标库）并返回句柄，
+// DSN 的归一与 SQL 日志行为与主库一致；连接池上限收紧到 migrateTargetMaxOpenConns。
+func openDBByType(dsn string, dbType string) (*dbstore.Handle, error) {
 	dsn = strings.TrimSpace(dsn)
 	if dsn == "" {
 		return nil, i18n.NewError(i18n.MsgDBMigrateTargetDSNRequired)
 	}
-	g, err := openDBByTypeUncapped(dsn, dbType)
+	kind, ok := migrateTargetKinds[dbType]
+	if !ok {
+		return nil, i18n.NewError(i18n.MsgDBMigrateUnsupportedDBType)
+	}
+	target, err := dbstore.Open(kind, dsn)
 	if err != nil {
 		return nil, err
 	}
-	sqlDB, err := g.DB()
+	sqlDB, err := target.SQLDB()
 	if err != nil {
-		_ = closeGormDB(g)
+		_ = target.Close()
 		return nil, err
 	}
 	sqlDB.SetMaxOpenConns(migrateTargetMaxOpenConns)
-	return g, nil
+	return target, nil
 }
 
-func openDBByTypeUncapped(dsn string, dbType string) (*gorm.DB, error) {
-	switch dbType {
-	case db.DatabaseTypePostgreSQL:
-		return gorm.Open(postgres.New(postgres.Config{
-			DSN:                  dsn,
-			PreferSimpleProtocol: true,
-		}), &gorm.Config{
-			PrepareStmt: common.GetEnvOrDefaultBool("SQL_PREPARE_STMT", false),
-		})
-	case db.DatabaseTypeOpenGauss:
-		return dbstore.OpenOpenGaussGorm(dsn, &gorm.Config{
-			PrepareStmt: common.GetEnvOrDefaultBool("SQL_PREPARE_STMT", false),
-		})
-	case db.DatabaseTypeMySQL:
-		driverDSN, err := db.MySQLDsnFromURL(dsn)
-		if err != nil {
-			return nil, err
-		}
-		driverDSN, err = db.NormalizeMySQLDsn(driverDSN)
-		if err != nil {
-			return nil, err
-		}
-		return gorm.Open(mysql.Open(driverDSN), &gorm.Config{
-			PrepareStmt: common.GetEnvOrDefaultBool("SQL_PREPARE_STMT", false),
-		})
-	case db.DatabaseTypeDM:
-		return dbstore.OpenDMGorm(dsn, &gorm.Config{
-			PrepareStmt: common.GetEnvOrDefaultBool("SQL_PREPARE_STMT", false),
-		})
-	case db.DatabaseTypeKingbase:
-		return dbstore.OpenKingbaseGorm(dsn, &gorm.Config{
-			PrepareStmt: common.GetEnvOrDefaultBool("SQL_PREPARE_STMT", false),
-		})
-	default:
-		return nil, i18n.NewError(i18n.MsgDBMigrateUnsupportedDBType)
-	}
-}
-
-func closeGormDB(db *gorm.DB) error {
-	if db == nil {
+// closeTarget 关闭迁移目标库的连接池，空句柄不做任何事。
+func closeTarget(target *dbstore.Handle) error {
+	if target == nil {
 		return nil
 	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		return err
-	}
-	return sqlDB.Close()
+	return target.Close()
 }

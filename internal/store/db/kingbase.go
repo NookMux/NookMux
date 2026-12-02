@@ -16,7 +16,7 @@ import (
 // 匹配全部取值。
 const kingbaseOraEmptyStrParam = "ora_input_emptystr_isnull"
 
-// OpenKingbaseGorm 统一封装金仓 KingbaseES 的 GORM 连接建立，使用
+// openKingbase 按 kingbase:// 形态的 DSN 打开金仓 KingbaseES 连接，使用
 // gorm-kingbase 方言（内置金仓官方 Gokb 驱动，database/sql 驱动名
 // "kingbase"，Migrator 基于 pg_catalog / information_schema 探测表结构）。
 //
@@ -35,7 +35,7 @@ const kingbaseOraEmptyStrParam = "ora_input_emptystr_isnull"
 // EnsureKingbaseOraEmptyStrIsNotNull 统一归一该参数为 off；DSN 显式携带
 // =on 类取值（任意大小写变体、任意携带位置）时连接期直接拒绝（与 enable_ci
 // 校验同为硬拒绝，不让破坏性语义推迟到运行期以数据异常暴露）。
-func OpenKingbaseGorm(dsn string, cfg *gorm.Config) (*gorm.DB, error) {
+func openKingbase(dsn string) (*gorm.DB, error) {
 	u, err := parseKingbaseURL(dsn)
 	if err != nil {
 		return nil, err
@@ -50,7 +50,7 @@ func OpenKingbaseGorm(dsn string, cfg *gorm.Config) (*gorm.DB, error) {
 	gormDB, err := gorm.Open(kingbase.New(kingbase.Config{
 		DriverName: kingbase.DriverName,
 		DSN:        normalized,
-	}), cfg)
+	}), newGormConfig())
 	if err != nil {
 		return nil, err
 	}

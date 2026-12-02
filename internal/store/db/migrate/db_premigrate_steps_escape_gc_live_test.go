@@ -32,7 +32,7 @@ func cursorLiveKey(seq, k int) string {
 // 内存 SQLite 库，每批一百行。源库每批查询之前、目标库每批写入之前都让栈增长。
 //
 //go:noinline
-func copyCursorProbeFromSource(src *gorm.DB, seq, want int) (err error) {
+func copyCursorProbeFromSource(src *dbstore.Handle, seq, want int) (err error) {
 	dst, err := cursorProbeOpen(fmt.Sprintf("cursor-probe-live-%d", seq))
 	if err != nil {
 		return err
@@ -50,7 +50,7 @@ func copyCursorProbeFromSource(src *gorm.DB, seq, want int) (err error) {
 		return fmt.Errorf("注册目标库的探针回调失败: %w", err)
 	}
 
-	copied, total, err := copyTable[cursorLiveRow](context.Background(), src, dst, copyTableOptions{BatchSize: 100}, nil)
+	copied, total, err := copyTable[cursorLiveRow](context.Background(), src, copyTestHandle(dst), copyTableOptions{BatchSize: 100}, nil)
 	if err != nil {
 		return fmt.Errorf("copyTable: %w", err)
 	}
@@ -91,7 +91,7 @@ func TestLiveCopyTableCursorGCProbe(t *testing.T) {
 		if err := src.Migrator().DropTable(&cursorLiveRow{}); err != nil {
 			t.Errorf("删除用例表失败: %v", err)
 		}
-		sqlDB, err := src.DB()
+		sqlDB, err := src.SQLDB()
 		if err != nil {
 			t.Errorf("取主库连接池失败: %v", err)
 			return

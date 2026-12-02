@@ -9,6 +9,7 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
 // setupDynamicRatioRuleTestDB 用内存 SQLite 建出动态倍率规则表，测试结束后复原
@@ -31,7 +32,7 @@ func setupDynamicRatioRuleTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&DynamicRatioRule{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 }
 
 // TestCreateDynamicRatioRuleKeepsEnableFalse 新建停用的规则：enable 落库为 false，

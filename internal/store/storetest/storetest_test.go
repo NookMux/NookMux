@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
 // fakeDSNs 是各库的假 DSN，只用于校验环境变量解析：不含账号，也不会用来连接数据库。
@@ -78,26 +80,26 @@ func TestKindsAreRegistered(t *testing.T) {
 	if !slices.Equal(kinds, want) {
 		t.Fatalf("kinds = %v, want %v", kinds, want)
 	}
-	if len(kindProfiles) != len(kinds) {
-		t.Fatalf("kindProfiles 登记了 %d 种库，kinds 列出 %d 种", len(kindProfiles), len(kinds))
-	}
 	pgFamily := []Kind{}
 	for _, kind := range kinds {
-		profile := kindProfiles[kind]
+		family, err := kindFamily(kind)
+		if err != nil {
+			t.Fatalf("kindFamily(%s) 失败: %v", kind, err)
+		}
 		if kind == KindSQLite {
-			if profile.dbType != "" || profile.family != familySQLite {
-				t.Errorf("%s 的识别信息 = %+v，want 空 dbType 与 SQLite 家族", kind, profile)
+			if family != dialect.FamilySQLite {
+				t.Errorf("%s 的家族 = %s，want %s", kind, family, dialect.FamilySQLite)
 			}
 			continue
 		}
-		if profile.family == familySQLite {
+		if family == dialect.FamilySQLite {
 			t.Errorf("%s 不应归入 SQLite 家族", kind)
 		}
 		dbType, err := infradb.ParseDBTypeFromDSN(fakeDSNs[kind])
-		if err != nil || dbType != profile.dbType {
-			t.Errorf("%s 的假 DSN 识别为 %q（err=%v），登记的类型是 %q", kind, dbType, err, profile.dbType)
+		if err != nil || dbType != dbstore.KindToDBType(kind) {
+			t.Errorf("%s 的假 DSN 识别为 %q（err=%v），种类对应的类型是 %q", kind, dbType, err, dbstore.KindToDBType(kind))
 		}
-		if profile.family == familyPostgreSQL {
+		if family == dialect.FamilyPostgreSQL {
 			pgFamily = append(pgFamily, kind)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -41,7 +42,7 @@ func openPasskeyTestDB(t *testing.T) {
 	if err := handle.AutoMigrate(&passkeystore.PasskeyCredential{}); err != nil {
 		t.Fatalf("建出 passkey_credentials 表失败: %v", err)
 	}
-	dbstore.DB = handle
+	dbstore.DB = dbstore.NewHandle(handle, dialect.SQLite)
 	t.Cleanup(func() {
 		if sqlDB, err := handle.DB(); err == nil {
 			_ = sqlDB.Close()

@@ -18,7 +18,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"net/http"
 	"strconv"
 	"time"
@@ -371,7 +370,7 @@ func RegenerateBackupCodes(c *gin.Context) {
 
 	// 备用码属登录凭证：保存新的备用码与失效既有会话在同一个事务里完成，任一步失败整体回滚，原有备用码保持可用。
 	var backupCodesErr error
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if saveErr := twofastore.CreateBackupCodesTx(tx, userId, backupCodes); saveErr != nil {
 			backupCodesErr = fmt.Errorf("保存备用码失败: %w", saveErr)
 			return backupCodesErr
@@ -576,7 +575,7 @@ func AdminDisable2FA(c *gin.Context) {
 // 会话随之在下一请求被拒绝；任一步失败整体回滚，2FA 保持启用。bumpFailure 是凭证版本号写不进库时错误里说明
 // 这一步的文字。
 func disableTwoFAAndBumpAuthVersion(userId int, bumpFailure string) error {
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := twofastore.DisableTwoFATx(tx, userId); err != nil {
 			return fmt.Errorf("disable twofa failed: %w", err)
 		}

@@ -309,7 +309,7 @@ func DeletePasskeyByUserID(userID int) error {
 
 // DeletePasskeyByUserIDTx 在事务内硬删除用户全部 passkey 凭据，
 // 供用户硬删除流程编排调用；写入出错时返回带原因的数据库错误。
-func DeletePasskeyByUserIDTx(tx *gorm.DB, userID int) error {
+func DeletePasskeyByUserIDTx(tx *dbstore.Handle, userID int) error {
 	if err := tx.Unscoped().Where("user_id = ?", userID).Delete(&PasskeyCredential{}).Error; err != nil {
 		return fmt.Errorf("delete passkey credentials of user %d: %w", userID, err)
 	}

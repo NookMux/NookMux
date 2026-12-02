@@ -11,7 +11,6 @@ import (
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // storedUserSetting 读回用户 userID 的设置。
@@ -76,7 +75,7 @@ func TestUserQuotaAdjustmentOnlyWritesToDatabase(t *testing.T) {
 	}
 
 	abort := errors.New("abort the transaction")
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := userstore.IncreaseUserQuotaTx(tx, userID, 100); err != nil {
 			return err
 		}

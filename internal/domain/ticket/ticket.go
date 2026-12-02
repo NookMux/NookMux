@@ -5,7 +5,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/ticket"
-	"gorm.io/gorm"
 	"strings"
 	"unicode/utf8"
 )
@@ -114,7 +113,7 @@ func CreateTicket(lang string, input CreateTicketInput) (*TicketDetail, error) {
 		CreatedAt:    ticket.CreatedAt,
 	}
 
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := ticketstore.CreateTicketTx(tx, ticket); err != nil {
 			return err
 		}
@@ -152,7 +151,7 @@ func ReplyTicket(lang string, input ReplyTicketInput) error {
 		return err
 	}
 
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		ticket, err := ticketstore.GetTicketByIDForUpdate(tx, input.TicketId)
 		if err != nil {
 			return err
@@ -197,7 +196,7 @@ func UpdateTicketStatus(lang string, ticketId int, userId int, role int, usernam
 }
 
 func changeTicketStatus(lang string, ticketId int, userId int, role int, username string, targetStatus int) error {
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		ticket, err := ticketstore.GetTicketByIDForUpdate(tx, ticketId)
 		if err != nil {
 			return err

@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/config/manager"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/option"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	optionstore "github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
@@ -292,16 +293,17 @@ func setupConsoleMigrateTestDB(t *testing.T) {
 func setupConsoleMigrateTestDBWith(t *testing.T, values map[string]string) {
 	t.Helper()
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "console-migrate.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "console-migrate.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开 SQLite 失败: %v", err)
 	}
-	if err := handle.AutoMigrate(&optionstore.Option{}); err != nil {
+	if err := db.AutoMigrate(&optionstore.Option{}); err != nil {
 		t.Fatalf("建 options 表失败: %v", err)
 	}
+	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB, dbstore.LOG_DB = handle, handle
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			if err := sqlDB.Close(); err != nil {
 				t.Errorf("关闭 SQLite 连接失败: %v", err)
 			}

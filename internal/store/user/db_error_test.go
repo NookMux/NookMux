@@ -11,7 +11,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
-	"gorm.io/gorm"
 )
 
 // openUserErrorStore 用 SQLite 准备本文件断言用到的表。
@@ -178,10 +177,10 @@ func assertUserUpdateStopsOnLoadFailure(t *testing.T) {
 		update func(user *userstore.User) error
 	}{
 		{"UpdateTx", func(user *userstore.User) error {
-			return dbstore.DB.Transaction(func(tx *gorm.DB) error { return user.UpdateTx(tx, false) })
+			return dbstore.DB.Transaction(func(tx *dbstore.Handle) error { return user.UpdateTx(tx, false) })
 		}},
 		{"EditTx", func(user *userstore.User) error {
-			return dbstore.DB.Transaction(func(tx *gorm.DB) error { return user.EditTx(tx, false) })
+			return dbstore.DB.Transaction(func(tx *dbstore.Handle) error { return user.EditTx(tx, false) })
 		}},
 	}
 	for _, tc := range updates {

@@ -5,10 +5,17 @@ import (
 	"fmt"
 	"testing"
 
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
+
+// copyTestHandle 给内存 SQLite 连接绑上方言，得到拷贝步骤收的句柄。
+func copyTestHandle(db *gorm.DB) *dbstore.Handle {
+	return dbstore.NewHandle(db, dialect.SQLite)
+}
 
 // copyTableTestRow 显式主键实体，模拟跨库迁移时保留源库主键写入目标库的场景。
 type copyTableTestRow struct {
@@ -68,7 +75,7 @@ func TestCopyTableCopiesRowsAndContent(t *testing.T) {
 	src, dst := openCopyTableTestDB(t)
 	seedCopyTableRows(t, src, 1, 2, 3)
 
-	copied, total, err := copyTable[copyTableTestRow](context.Background(), src, dst, copyTableOptions{}, nil)
+	copied, total, err := copyTable[copyTableTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{}, nil)
 	if err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
@@ -93,7 +100,7 @@ func TestCopyTableSplitsBatchesAndReportsProgress(t *testing.T) {
 
 	type progress struct{ done, total int64 }
 	var records []progress
-	copied, total, err := copyTable[copyTableTestRow](context.Background(), src, dst, copyTableOptions{BatchSize: 2}, func(done int64, all int64) {
+	copied, total, err := copyTable[copyTableTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, func(done int64, all int64) {
 		records = append(records, progress{done, all})
 	})
 	if err != nil {
@@ -127,7 +134,7 @@ func TestCopyTableClearDst(t *testing.T) {
 	seedCopyTableRows(t, src, 1, 2)
 	seedCopyTableRows(t, dst, 90, 91)
 
-	copied, _, err := copyTable[copyTableTestRow](context.Background(), src, dst, copyTableOptions{ClearDst: true}, nil)
+	copied, _, err := copyTable[copyTableTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{ClearDst: true}, nil)
 	if err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
@@ -147,7 +154,7 @@ func TestCopyTableFailingBatchRollsBackAndKeepsCommittedBatches(t *testing.T) {
 	// 已提交的第 1 批 [1,2,3] 保留。
 	seedCopyTableRows(t, dst, 5)
 
-	copied, _, err := copyTable[copyTableTestRow](context.Background(), src, dst, copyTableOptions{BatchSize: 3}, nil)
+	copied, _, err := copyTable[copyTableTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 3}, nil)
 	if err == nil {
 		t.Fatal("expect copyTable to fail on conflicting batch")
 	}
@@ -167,7 +174,7 @@ func TestCopyTableFailingBatchRollsBackAndKeepsCommittedBatches(t *testing.T) {
 func TestCopyTableEmptySource(t *testing.T) {
 	src, dst := openCopyTableTestDB(t)
 
-	copied, total, err := copyTable[copyTableTestRow](context.Background(), src, dst, copyTableOptions{}, nil)
+	copied, total, err := copyTable[copyTableTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{}, nil)
 	if err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}

@@ -26,7 +26,6 @@ import (
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"math"
 	"net/http"
 	"net/url"
@@ -663,7 +662,7 @@ func UpdateUser(c *gin.Context) {
 	}
 	updatePassword := updatedUser.Password != ""
 	// 资料写入与重置口令时的凭证版本号递增在同一个事务里完成，任一步失败整体回滚。
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if editErr := updatedUser.EditTx(tx, updatePassword); editErr != nil {
 			return fmt.Errorf("edit user failed: %w", editErr)
 		}
@@ -735,7 +734,7 @@ func UpdateSelf(c *gin.Context) {
 		return
 	}
 	// 资料写入与改密时的凭证版本号递增在同一个事务里完成，任一步失败整体回滚。
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if updateErr := cleanUser.UpdateTx(tx, updatePassword); updateErr != nil {
 			return fmt.Errorf("update user failed: %w", updateErr)
 		}
@@ -803,7 +802,7 @@ func DeleteUser(c *gin.Context) {
 	}
 	// 同一事务内硬删除用户行及其全部认证数据（API 令牌、2FA、passkey），
 	// 消除孤儿凭据；随后统一失效缓存。
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tokenstore.DeleteTokensByUserIdTx(tx, id); err != nil {
 			return err
 		}
@@ -980,7 +979,7 @@ func ManageUser(c *gin.Context) {
 		}
 		// 递增凭证版本号与软删除在同一个事务里完成，任一步失败整体回滚。凭证版本号先于软删除写入：
 		// 用户行被软删除之后，带软删除条件的更新不再命中它。
-		err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 			if bumpErr := userstore.BumpAuthVersionTx(tx, user.Id); bumpErr != nil {
 				return fmt.Errorf("failed to bump auth version for user deletion: %w", bumpErr)
 			}

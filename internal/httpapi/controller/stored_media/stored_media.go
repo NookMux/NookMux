@@ -8,9 +8,9 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/security"
+	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/stored_media"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -111,7 +111,7 @@ func GetSelfStoredMedia(c *gin.Context) {
 func loadStoredMediaMeta(c *gin.Context, mediaType string, id string) (*storedmediastore.StoredMedia, bool) {
 	meta, err := storedmediastore.GetStoredMediaMetaByID(c.Request.Context(), id)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			httpapi.ApiErrorI18n(c, i18n.MsgStoredMediaNotFound)
 			return nil, false
 		}

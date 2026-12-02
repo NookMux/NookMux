@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"github.com/NookMux/NookMux/internal/i18n"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
 
 // openTargetEmptyTestDB 打开一个内存 SQLite 库，按生产路径的建表步骤建好主库或日志库的表。
-func openTargetEmptyTestDB(t *testing.T, role string, migrate func(*gorm.DB) error) *gorm.DB {
+func openTargetEmptyTestDB(t *testing.T, role string, migrate func(*dbstore.Handle) error) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%s?mode=memory&cache=shared", t.Name(), role)), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
@@ -29,7 +30,7 @@ func openTargetEmptyTestDB(t *testing.T, role string, migrate func(*gorm.DB) err
 			_ = sqlDB.Close()
 		}
 	})
-	if err := migrate(db); err != nil {
+	if err := migrate(copyTestHandle(db)); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
 	return db

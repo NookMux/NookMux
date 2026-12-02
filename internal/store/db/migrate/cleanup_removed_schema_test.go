@@ -148,7 +148,7 @@ func openLegacyTargetTestDB(t *testing.T) *gorm.DB {
 func TestAutoMigrateTargetMainSchemaDropsRemovedQuotaDataColumns(t *testing.T) {
 	handle := openLegacyTargetTestDB(t)
 
-	if err := autoMigrateTargetMainSchema(handle); err != nil {
+	if err := autoMigrateTargetMainSchema(copyTestHandle(handle)); err != nil {
 		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
 	}
 	assertQuotaDataCacheColumnsDropped(t, handle)
@@ -180,7 +180,7 @@ func TestAutoMigrateTargetMainSchemaReturnsCleanupError(t *testing.T) {
 	// SQLite 删列时先把表重建为 quota_data__temp，让重建的第一条语句失败。
 	failFirstStatementContaining(t, handle, "`quota_data__temp`")
 
-	err := autoMigrateTargetMainSchema(handle)
+	err := autoMigrateTargetMainSchema(copyTestHandle(handle))
 	if !errors.Is(err, errTargetFault) {
 		t.Fatalf("删列失败时建图步骤应返回带注入错误的错误，得到 %v", err)
 	}

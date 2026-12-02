@@ -7,10 +7,10 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/audit"
+	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/voice"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"net/http"
 	"strconv"
 	"strings"
@@ -154,7 +154,7 @@ func UpdateVoice(c *gin.Context) {
 
 	before, err := voicestore.GetVoiceById(id)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"success": false, "message": i18n.T(c, i18n.MsgVoiceNotFound)})
 			return
 		}
@@ -222,7 +222,7 @@ func DeleteVoice(c *gin.Context) {
 	}
 	before, err := voicestore.GetVoiceById(id)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"success": false, "message": i18n.T(c, i18n.MsgVoiceNotFound)})
 			return
 		}

@@ -7,7 +7,6 @@ import (
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // quotaUserIds 返回库里全部 quota_data 聚合行的 user_id，按 user_id 升序。开区间用例里
@@ -30,7 +29,7 @@ func userIdsBetween(first, last int) []int {
 
 // TestLiveDeleteQuotaDataInRangeHonorsOpenBounds 验证 quota_data 的区间清理按开区间理解取值
 // 为 0 的端点：只给出下界时不限上界，只给出上界时不限下界，两端都给出时只删区间内的聚合行；
-// 两端都不给出时没有删除范围，返回 gorm.ErrMissingWhereClause，并且不发出任何删除语句。
+// 两端都不给出时没有删除范围，返回 dbstore.ErrMissingWhereClause，并且不发出任何删除语句。
 func TestLiveDeleteQuotaDataInRangeHonorsOpenBounds(t *testing.T) {
 	const (
 		size     = 10
@@ -64,7 +63,7 @@ func TestLiveDeleteQuotaDataInRangeHonorsOpenBounds(t *testing.T) {
 
 			deleted, err := usedatastore.DeleteQuotaDataInRange(t.Context(), tc.start, tc.end, quotaBatchSize)
 			if tc.wantMissingKey {
-				require.ErrorIs(t, err, gorm.ErrMissingWhereClause, "两端都不给出时必须拒绝没有范围的删除")
+				require.ErrorIs(t, err, dbstore.ErrMissingWhereClause, "两端都不给出时必须拒绝没有范围的删除")
 			} else {
 				require.NoError(t, err)
 			}

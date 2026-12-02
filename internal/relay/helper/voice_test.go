@@ -4,6 +4,7 @@ import (
 	"fmt"
 	configmodel "github.com/NookMux/NookMux/internal/config/model"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -23,7 +24,7 @@ func setupVoiceResolveTestDB(t *testing.T) {
 	if err := gdb.AutoMigrate(&voicestore.Voice{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = gdb
+	dbstore.DB = dbstore.NewHandle(gdb, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := gdb.DB(); err == nil {

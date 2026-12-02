@@ -53,14 +53,14 @@ func withFlagsOf(base, another processState) processState {
 }
 
 // openMain 按生产方式打开当前注入的主库（SQL_DSN），测试结束时关闭。
-func openMain(t *testing.T) *gorm.DB {
+func openMain(t *testing.T) *dbstore.Handle {
 	t.Helper()
 	handle, err := dbstore.ChooseDB("SQL_DSN", false)
 	if err != nil {
 		t.Fatalf("按生产方式打开主库失败: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := closeHandle(handle); err != nil {
+		if err := handle.Close(); err != nil {
 			t.Errorf("关闭主库连接失败: %v", err)
 		}
 	})
@@ -103,27 +103,27 @@ func insertProbe(t *testing.T, handle *gorm.DB) int {
 // TestLiveDropAllTables 清空后的库与全新库一致：没有数据表，自增主键从 1 开始。
 func TestLiveDropAllTables(t *testing.T) {
 	Boot(t)
-	handle := openMain(t)
-	if tables := userTables(t, handle); len(tables) > 0 {
+	db := openMain(t).DB
+	if tables := userTables(t, db); len(tables) > 0 {
 		t.Fatalf("Boot 之后库应为空，实际有表: %v", tables)
 	}
 
 	// 写入两行让自增计数前进，再清表。
-	if err := handle.Migrator().AutoMigrate(&storetestProbe{}); err != nil {
+	if err := db.Migrator().AutoMigrate(&storetestProbe{}); err != nil {
 		t.Fatalf("建探针表失败: %v", err)
 	}
-	if first, second := insertProbe(t, handle), insertProbe(t, handle); first != 1 || second != 2 {
+	if first, second := insertProbe(t, db), insertProbe(t, db); first != 1 || second != 2 {
 		t.Fatalf("探针主键 = %d, %d, want 1, 2", first, second)
 	}
-	DropAllTables(t, handle)
-	if tables := userTables(t, handle); len(tables) > 0 {
+	DropAllTables(t, db)
+	if tables := userTables(t, db); len(tables) > 0 {
 		t.Fatalf("DropAllTables 之后库应为空，实际有表: %v", tables)
 	}
 
-	if err := handle.Migrator().AutoMigrate(&storetestProbe{}); err != nil {
+	if err := db.Migrator().AutoMigrate(&storetestProbe{}); err != nil {
 		t.Fatalf("重建探针表失败: %v", err)
 	}
-	if id := insertProbe(t, handle); id != 1 {
+	if id := insertProbe(t, db); id != 1 {
 		t.Fatalf("清空后重建的表自增主键 = %d, want 1", id)
 	}
 }
@@ -136,16 +136,16 @@ func TestLiveBootClosesPreviousHandles(t *testing.T) {
 
 	tests := []struct {
 		name string
-		open func(*testing.T) (main, log *gorm.DB)
+		open func(*testing.T) (main, log *dbstore.Handle)
 	}{
-		{"主库与日志库是同一个句柄", func(t *testing.T) (*gorm.DB, *gorm.DB) {
+		{"主库与日志库是同一个句柄", func(t *testing.T) (*dbstore.Handle, *dbstore.Handle) {
 			handle := openMain(t)
 			return handle, handle
 		}},
-		{"主库与日志库各是一个句柄", func(t *testing.T) (*gorm.DB, *gorm.DB) {
+		{"主库与日志库各是一个句柄", func(t *testing.T) (*dbstore.Handle, *dbstore.Handle) {
 			return openMain(t), openMain(t)
 		}},
-		{"日志库句柄为空", func(t *testing.T) (*gorm.DB, *gorm.DB) {
+		{"日志库句柄为空", func(t *testing.T) (*dbstore.Handle, *dbstore.Handle) {
 			return openMain(t), nil
 		}},
 	}
@@ -159,11 +159,11 @@ func TestLiveBootClosesPreviousHandles(t *testing.T) {
 			if dbstore.DB != nil || dbstore.LOG_DB != nil {
 				t.Fatalf("Boot 之后 dbstore.DB / dbstore.LOG_DB = %p / %p, want 均为 nil", dbstore.DB, dbstore.LOG_DB)
 			}
-			for name, handle := range map[string]*gorm.DB{"主库": previousMain, "日志库": previousLog} {
+			for name, handle := range map[string]*dbstore.Handle{"主库": previousMain, "日志库": previousLog} {
 				if handle == nil {
 					continue
 				}
-				sqlDB, err := handle.DB()
+				sqlDB, err := handle.SQLDB()
 				if err != nil {
 					t.Fatalf("取 %s 连接池失败: %v", name, err)
 				}
@@ -171,7 +171,7 @@ func TestLiveBootClosesPreviousHandles(t *testing.T) {
 					t.Errorf("Boot 没有关闭上一个测试留下的%s连接", name)
 				}
 			}
-			if tables := userTables(t, openMain(t)); len(tables) > 0 {
+			if tables := userTables(t, openMain(t).DB); len(tables) > 0 {
 				t.Fatalf("Boot 之后库应为空，实际有表: %v", tables)
 			}
 		})

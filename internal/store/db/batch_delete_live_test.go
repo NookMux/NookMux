@@ -38,7 +38,7 @@ func bootBatchDeleteStore(t *testing.T) {
 // 结构体里带 default 标签的零值替换成默认值，写入的数据会失真。也不走 CreateInBatches：
 // 模型带默认值列、数据库支持 RETURNING 时，它把回填的主键行追加进批次切片，覆盖调用方
 // 切片里下一批的数据。
-func insertRows(t *testing.T, handle *gorm.DB, model any, rows []map[string]any) {
+func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
 	t.Helper()
 	for i, row := range rows {
 		if err := handle.Model(model).Create(row).Error; err != nil {
@@ -80,7 +80,7 @@ func bucketStarts(t *testing.T, model string) []int64 {
 }
 
 // bucketScope 返回圈定 model 在 [start, end] 内各桶的查询；连接（事务句柄）随 handle 传入。
-func bucketScope(handle *gorm.DB, model string, start, end int64) *gorm.DB {
+func bucketScope(handle *dbstore.Handle, model string, start, end int64) *dbstore.Handle {
 	return handle.Model(&perfmetricsstore.PerfMetric{}).
 		Where("model_name = ? AND bucket_start >= ? AND bucket_start <= ?", model, start, end)
 }
@@ -98,7 +98,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(inside, batchRangeStart, 250))
 		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(outside, batchRangeEnd+1, 25))
 
-		deleted, err := dbstore.DeleteInBatches(bucketScope(dbstore.DB, inside, batchRangeStart, batchRangeEnd), batchSize)
+		deleted, err := bucketScope(dbstore.DB, inside, batchRangeStart, batchRangeEnd).DeleteInBatches(batchSize)
 		require.NoError(t, err)
 		assert.Equal(t, int64(250), deleted)
 		assert.Equal(t, []int64{100, 100, 50}, rows.take(), "每条语句最多删除 batchSize 行")
@@ -112,7 +112,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 		const model = "live-one-batch"
 		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
 
-		deleted, err := dbstore.DeleteBatch(bucketScope(dbstore.DB, model, batchRangeStart, batchRangeEnd).Order("bucket_start asc"), batchSize)
+		deleted, err := bucketScope(dbstore.DB, model, batchRangeStart, batchRangeEnd).Order("bucket_start asc").DeleteBatch(batchSize)
 		require.NoError(t, err)
 		assert.Equal(t, int64(100), deleted)
 		assert.Equal(t, []int64{100}, rows.take(), "只发一条删除语句")
@@ -127,7 +127,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 		require.NoError(t, tx.Error)
 		t.Cleanup(func() { _ = tx.Rollback() })
 
-		deleted, err := dbstore.DeleteInBatches(bucketScope(tx, model, batchRangeStart, batchRangeEnd), batchSize)
+		deleted, err := bucketScope(dbstore.DB.Bind(tx), model, batchRangeStart, batchRangeEnd).DeleteInBatches(batchSize)
 		require.NoError(t, err)
 		assert.Equal(t, int64(250), deleted)
 		assert.Equal(t, []int64{100, 100, 50}, rows.take())
@@ -150,7 +150,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 			{"group": "vip", "model": "live-a", "channel_id": 2, "enabled": true},
 		})
 
-		_, err := dbstore.DeleteInBatches(dbstore.DB.Model(&channelstore.Ability{}).Where("channel_id = ?", 1), batchSize)
+		_, err := dbstore.DB.Model(&channelstore.Ability{}).Where("channel_id = ?", 1).DeleteInBatches(batchSize)
 		require.ErrorContains(t, err, "模型 Ability 的主键有 3 列")
 
 		var remaining int64
@@ -178,7 +178,7 @@ func TestLiveDeleteInBatchesConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			results[i], errs[i] = dbstore.DeleteInBatches(bucketScope(dbstore.DB, model, batchRangeStart, batchRangeEnd), batchSize)
+			results[i], errs[i] = bucketScope(dbstore.DB, model, batchRangeStart, batchRangeEnd).DeleteInBatches(batchSize)
 		}()
 	}
 	close(start)
@@ -247,7 +247,7 @@ func TestLiveDeleteInBatchesWithStringKeys(t *testing.T) {
 	rows := recordStatementRows(t, dbstore.DB, "stored_media")
 
 	const keyBatchSize = 3
-	deleted, err := dbstore.DeleteInBatches(dbstore.DB.Model(&storedmediastore.StoredMedia{}).Where("media_type = ?", image), keyBatchSize)
+	deleted, err := dbstore.DB.Model(&storedmediastore.StoredMedia{}).Where("media_type = ?", image).DeleteInBatches(keyBatchSize)
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(keys)), deleted, "条件命中的图片全部删除")
 	assert.Equal(t, []int64{3, 3, 3, 1}, rows.take(), "每条语句最多删除 keyBatchSize 行")
@@ -274,7 +274,7 @@ func (r *statementRows) take() []int64 {
 
 // recordStatementRows 在 handle 上记录针对 table 的每条 DELETE / UPDATE 语句影响的行数，
 // 供断言单条语句影响的行数不超过批大小（软删除模型的删除是一条 UPDATE）。
-func recordStatementRows(t *testing.T, handle *gorm.DB, table string) *statementRows {
+func recordStatementRows(t *testing.T, handle *dbstore.Handle, table string) *statementRows {
 	t.Helper()
 	recorded := &statementRows{}
 	record := func(tx *gorm.DB) {

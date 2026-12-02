@@ -6,6 +6,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
@@ -24,7 +25,7 @@ func setupTokenModelMappingTestDB(t *testing.T) func() {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
 
-	dbstore.DB = testDB
+	dbstore.DB = dbstore.NewHandle(testDB, dialect.SQLite)
 	redis.RedisEnabled = false
 
 	return func() {
@@ -182,7 +183,7 @@ func TestTokenModelMappingMigrationOnExistingTable(t *testing.T) {
 		t.Fatalf("automigrate legacy table: %v", err)
 	}
 
-	dbstore.DB = testDB
+	dbstore.DB = dbstore.NewHandle(testDB, dialect.SQLite)
 	redis.RedisEnabled = false
 
 	token := Token{

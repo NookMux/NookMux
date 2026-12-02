@@ -72,11 +72,11 @@ func assertMarkerDependentMigrationsDone(t *testing.T) {
 	if got := liveTokenKey(t); got != "sk-"+liveLegacyTokenKey {
 		t.Errorf("迁移完成之后令牌 key = %q, want 补上 sk- 前缀", got)
 	}
-	if optionRowExists(t, dbstore.DB, "Chats") {
+	if optionRowExists(t, dbstore.DB.DB, "Chats") {
 		t.Error("迁移完成之后聊天广场的配置行应当被删除")
 	}
 	for _, marker := range []string{emailNormalizeBackfillMarker, tokenKeyPrefixMigrationMarker, markerRemovedChatPlaygroundKey} {
-		if !optionRowExists(t, dbstore.DB, marker) {
+		if !optionRowExists(t, dbstore.DB.DB, marker) {
 			t.Errorf("迁移完成之后缺少标记 %s", marker)
 		}
 	}
@@ -95,7 +95,7 @@ func TestLiveMigrateDBStopsWhenMarkerReadFails(t *testing.T) {
 
 	errorLog := captureMigrateSysError(t)
 	injected := errors.New("live test: 迁移标记读取被拒绝")
-	stop := failQueriesOfTable(t, dbstore.DB, "options", injected)
+	stop := failQueriesOfTable(t, dbstore.DB.DB, "options", injected)
 
 	err := migrateDB()
 
@@ -112,7 +112,7 @@ func TestLiveMigrateDBStopsWhenMarkerReadFails(t *testing.T) {
 	assertNoSysError(t, errorLog)
 
 	stop()
-	if !optionRowExists(t, dbstore.DB, "Chats") {
+	if !optionRowExists(t, dbstore.DB.DB, "Chats") {
 		t.Error("标记读取失败的这一次启动不应执行聊天广场清理，配置行 Chats 应当还在")
 	}
 	if err := migrateDB(); err != nil {
@@ -135,7 +135,7 @@ func TestLiveMigrateDBReturnsMarkerWriteError(t *testing.T) {
 
 	errorLog := captureMigrateSysError(t)
 	injected := errors.New("live test: 迁移标记写入被拒绝")
-	stop := failCreatesOfTable(t, dbstore.DB, "options", injected)
+	stop := failCreatesOfTable(t, dbstore.DB.DB, "options", injected)
 
 	err := migrateDB()
 
@@ -152,7 +152,7 @@ func TestLiveMigrateDBReturnsMarkerWriteError(t *testing.T) {
 	assertNoSysError(t, errorLog)
 
 	stop()
-	if optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Error("标记落库失败却留下了标记")
 	}
 	if err := migrateDB(); err != nil {

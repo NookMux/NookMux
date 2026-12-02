@@ -65,9 +65,9 @@ const exactUpdateChunkRows = 500
 // 能写回。切片输入时按「列 + 取值」把各行归并，每组发一条或几条 UPDATE（主键
 // IN 分块），不逐行更新。
 //
-// db 已在事务里时沿用该事务，否则自己开一个事务；没有列需要写回时不开事务。
-func CreateExact(db *gorm.DB, value any) error {
-	return createExact(db, value, nil)
+// h 已在事务里时沿用该事务，否则自己开一个事务；没有列需要写回时不开事务。
+func (h *Handle) CreateExact(value any) error {
+	return createExact(h.gormDB(), value, nil)
 }
 
 // CreateExactWithNulls 在 CreateExact 的基础上，把 nulls 指定的列写成 NULL，优先于
@@ -80,8 +80,10 @@ func CreateExact(db *gorm.DB, value any) error {
 // 带唯一索引的列取值为 NULL 的行单独成组：这一组的 INSERT 不带这些列，行里的这些列
 // 先是 NULL，插入后再按调用方给的值写回。否则 INSERT 把 NULL 写成零值，会与同批里
 // 该列取值为零值的行在唯一索引上冲突。这样的列不能带默认值。
-func CreateExactWithNulls(db *gorm.DB, value any, nulls []NullColumns) error {
-	return createExact(db, value, nulls)
+//
+// 需要控制每条 INSERT 的行数时写成 h.Session(&gorm.Session{CreateBatchSize: n}).CreateExactWithNulls(...)。
+func (h *Handle) CreateExactWithNulls(value any, nulls []NullColumns) error {
+	return createExact(h.gormDB(), value, nulls)
 }
 
 func createExact(db *gorm.DB, value any, nulls []NullColumns) error {

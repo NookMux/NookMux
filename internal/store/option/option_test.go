@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config/operation"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"strings"
@@ -26,7 +27,7 @@ func TestLoadOptionsMigratesToolBillingRulesAndRefreshesRuntimeConfig(t *testing
 	if err := db.AutoMigrate(&Option{}); err != nil {
 		t.Fatalf("migrate option table: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {
@@ -151,7 +152,7 @@ func TestUpdateOptionValidatesPayAddressScheme(t *testing.T) {
 	if err := db.AutoMigrate(&Option{}); err != nil {
 		t.Fatalf("migrate option table: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {

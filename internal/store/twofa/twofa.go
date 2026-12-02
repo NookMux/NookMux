@@ -47,11 +47,11 @@ func GetTwoFAByUserId(userId int) (*TwoFA, error) {
 }
 
 // getTwoFAByUserId 在 db 上按用户 ID 读取 2FA 设置：用户没有设置时返回 nil，查询出错时返回数据库错误。
-func getTwoFAByUserId(db *gorm.DB, userId int) (*TwoFA, error) {
+func getTwoFAByUserId(db *dbstore.Handle, userId int) (*TwoFA, error) {
 	var twoFA TwoFA
 	err := db.Where("user_id = ?", userId).First(&twoFA).Error
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, nil // 返回nil表示未设置2FA
 		}
 		return nil, err
@@ -75,7 +75,7 @@ func IsTwoFAEnabled(userId int) (bool, error) {
 
 // DeleteTwoFAByUserIdTx 在事务内硬删除用户的全部 2FA 数据（设置与备用码），
 // 供用户硬删除流程编排调用。
-func DeleteTwoFAByUserIdTx(tx *gorm.DB, userId int) error {
+func DeleteTwoFAByUserIdTx(tx *dbstore.Handle, userId int) error {
 	if err := tx.Unscoped().Where("user_id = ?", userId).Delete(&TwoFABackupCode{}).Error; err != nil {
 		return err
 	}
@@ -96,7 +96,7 @@ func (t *TwoFA) Create() error {
 	// 验证用户存在
 	var user userstore.User
 	if err := dbstore.DB.First(&user, t.UserId).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			return errors.New("用户不存在")
 		}
 		return err
@@ -115,7 +115,7 @@ func (t *TwoFA) Delete() error {
 }
 
 // deleteTx 在 tx 内硬删除这条 2FA 设置与用户名下的全部备用码记录。
-func (t *TwoFA) deleteTx(tx *gorm.DB) error {
+func (t *TwoFA) deleteTx(tx *dbstore.Handle) error {
 	if err := tx.Unscoped().Where("user_id = ?", t.UserId).Delete(&TwoFABackupCode{}).Error; err != nil {
 		return err
 	}
@@ -184,14 +184,14 @@ func (t *TwoFA) IsLocked() bool {
 
 // CreateBackupCodes 用新的备用码 codes 替换用户 userId 现有的备用码，替换在同一个事务里完成。
 func CreateBackupCodes(userId int, codes []string) error {
-	return dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		return CreateBackupCodesTx(tx, userId, codes)
 	})
 }
 
 // CreateBackupCodesTx 在 tx 内用新的备用码 codes 替换用户 userId 现有的备用码。调用方把随这一步生效的其它写入
 // 放进同一个事务：事务回滚时原有的备用码保持可用。
-func CreateBackupCodesTx(tx *gorm.DB, userId int, codes []string) error {
+func CreateBackupCodesTx(tx *dbstore.Handle, userId int, codes []string) error {
 	// 先删除现有的备用码
 	if err := tx.Where("user_id = ?", userId).Delete(&TwoFABackupCode{}).Error; err != nil {
 		return err
@@ -246,7 +246,7 @@ func unusedBackupCodeID(userId int, code string) (int, error) {
 // consumeBackupCode 在 tx 内把主键为 backupCodeId 的备用码标记为已使用。核销采用条件原子更新
 // （WHERE id = ? AND is_used = false），同一备用码并发提交只有一方成功：它已被并发请求核销时
 // 返回 false，不写入。
-func consumeBackupCode(tx *gorm.DB, backupCodeId int) (bool, error) {
+func consumeBackupCode(tx *dbstore.Handle, backupCodeId int) (bool, error) {
 	now := time.Now()
 	result := tx.Model(&TwoFABackupCode{}).
 		Where("id = ? AND is_used = ?", backupCodeId, false).
@@ -269,7 +269,7 @@ func GetUnusedBackupCodeCount(userId int) (int, error) {
 
 // DisableTwoFATx 在 tx 内禁用用户的2FA：删除 2FA 设置与全部备用码记录。用户没有 2FA 设置时返回
 // ErrTwoFANotEnabled。调用方把凭证版本号的递增放进同一个事务：事务回滚时 2FA 保持启用。
-func DisableTwoFATx(tx *gorm.DB, userId int) error {
+func DisableTwoFATx(tx *dbstore.Handle, userId int) error {
 	twoFA, err := getTwoFAByUserId(tx, userId)
 	if err != nil {
 		return err
@@ -299,7 +299,7 @@ func (t *TwoFA) notFound() error {
 // 不重新插入。影响行数为 0 时不直接当作这条设置已被删除：按实际改动的行数回报影响行数的连接（未带
 // clientFoundRows 的 MySQL 连接）对新值与原值相同的更新也报 0。所以再按主键查一次，查不到才返回包裹
 // dbstore.ErrNotFound 的错误。
-func (t *TwoFA) updateColumns(tx *gorm.DB, columns map[string]interface{}) error {
+func (t *TwoFA) updateColumns(tx *dbstore.Handle, columns map[string]interface{}) error {
 	result := tx.Model(&TwoFA{}).Where("id = ?", t.Id).Updates(columns)
 	if result.Error != nil {
 		return result.Error
@@ -312,7 +312,7 @@ func (t *TwoFA) updateColumns(tx *gorm.DB, columns map[string]interface{}) error
 
 // requireStored 在 tx 内按主键确认这条 2FA 设置仍在库里：已被删除（用户禁用 2FA、管理员强制禁用）时
 // 返回包裹 dbstore.ErrNotFound 的错误。
-func (t *TwoFA) requireStored(tx *gorm.DB) error {
+func (t *TwoFA) requireStored(tx *dbstore.Handle) error {
 	var count int64
 	if err := tx.Model(&TwoFA{}).Where("id = ?", t.Id).Count(&count).Error; err != nil {
 		return err
@@ -381,7 +381,7 @@ func (t *TwoFA) ValidateBackupCodeAndUpdateUsage(code string) (bool, error) {
 	now := time.Now()
 	verified := false
 	if backupCodeId != 0 {
-		err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+		err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 			consumed, err := consumeBackupCode(tx, backupCodeId)
 			if err != nil || !consumed {
 				return err

@@ -100,7 +100,7 @@ func TestLiveGetBoundChannelsByModelsMap(t *testing.T) {
 	}
 
 	// 关闭连接池后查询空列表仍返回空结果：没有可查的模型时不触库。
-	sqlDB, err := dbstore.DB.DB()
+	sqlDB, err := dbstore.DB.SQLDB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 	empty, err := vendormetastore.GetBoundChannelsByModelsMap(nil)

@@ -6,11 +6,12 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
-func setupStoredMediaTestDB(t *testing.T) *gorm.DB {
+func setupStoredMediaTestDB(t *testing.T) *dbstore.Handle {
 	t.Helper()
 
 	oldDB := dbstore.DB
@@ -22,14 +23,14 @@ func setupStoredMediaTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
 
-	dbstore.DB = testDB
+	dbstore.DB = dbstore.NewHandle(testDB, dialect.SQLite)
 	t.Cleanup(func() {
 		if sqlDB, err := testDB.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB = oldDB
 	})
-	return testDB
+	return dbstore.DB
 }
 
 func mustInsertMedia(t *testing.T, m *StoredMedia) {

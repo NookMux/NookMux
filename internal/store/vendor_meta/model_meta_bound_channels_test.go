@@ -7,6 +7,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -16,21 +17,22 @@ import (
 )
 
 // setupBoundChannelsTestDB 用内存 SQLite 建出渠道与能力表，测试结束后复原 dbstore.DB。
-func setupBoundChannelsTestDB(t *testing.T) *gorm.DB {
+func setupBoundChannelsTestDB(t *testing.T) *dbstore.Handle {
 	t.Helper()
 	oldDB := dbstore.DB
-	handle, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
 		Logger: gormlogger.Discard,
 	})
 	if err != nil {
 		t.Fatalf("打开 SQLite 失败: %v", err)
 	}
-	if err := handle.AutoMigrate(&channelstore.Channel{}, &channelstore.Ability{}); err != nil {
+	if err := db.AutoMigrate(&channelstore.Channel{}, &channelstore.Ability{}); err != nil {
 		t.Fatalf("建渠道与能力表失败: %v", err)
 	}
+	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB = handle
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB = oldDB
@@ -40,7 +42,7 @@ func setupBoundChannelsTestDB(t *testing.T) *gorm.DB {
 
 // captureBoundChannelsStatement 记下 GetBoundChannelsByModelsMap 发出的查询语句（参数仍为
 // 占位符），测试结束后撤销。
-func captureBoundChannelsStatement(t *testing.T, handle *gorm.DB) *string {
+func captureBoundChannelsStatement(t *testing.T, handle *dbstore.Handle) *string {
 	t.Helper()
 	statement := ""
 	const callback = "test:capture_bound_channels_statement"

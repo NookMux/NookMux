@@ -8,7 +8,6 @@ import (
 	relayconstant "github.com/NookMux/NookMux/internal/relay/constant"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/samber/lo"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"strings"
 	"sync"
@@ -119,7 +118,7 @@ func getPriorityCountDB(group string, model string) (int, error) {
 	return int(count), nil
 }
 
-func getChannelQuery(group string, model string, priorityIndex int, excludeChannelId int) (*gorm.DB, error) {
+func getChannelQuery(group string, model string, priorityIndex int, excludeChannelId int) (*dbstore.Handle, error) {
 	condition, args := enabledAbilityCondition(group, model)
 	maxPrioritySubQuery := dbstore.DB.Model(&Ability{}).Select("MAX(priority)").Where(condition, args...)
 	channelQuery := dbstore.DB.Where(condition+" AND priority = (?)", append(args, maxPrioritySubQuery)...)
@@ -235,7 +234,7 @@ func (channel *Channel) newAbility(group string, model string) Ability {
 
 // AddAbilities 按渠道的模型与分组在 handle 上写入渠道能力，每个（分组 × 模型）一行；已经存在的
 // 能力行保持不变。
-func (channel *Channel) AddAbilities(handle *gorm.DB) error {
+func (channel *Channel) AddAbilities(handle *dbstore.Handle) error {
 	models_ := strings.Split(channel.Models, ",")
 	groups_ := strings.Split(channel.Group, ",")
 	abilitySet := make(map[string]struct{})
@@ -259,14 +258,14 @@ func (channel *Channel) AddAbilities(handle *gorm.DB) error {
 }
 
 // DeleteAbilities 在事务 tx 里删除渠道的全部能力行。
-func (channel *Channel) DeleteAbilities(tx *gorm.DB) error {
+func (channel *Channel) DeleteAbilities(tx *dbstore.Handle) error {
 	return tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
 }
 
 // UpdateAbilities 在事务 tx 里按渠道的模型、分组、状态、优先级、权重与标签重建渠道能力：先删除
 // 渠道现有的全部能力行，再写入新的能力行。调用方把渠道行的修改与这次重建放进同一个事务 tx，
 // 两边的改动一起提交或一起回滚；调用前 channel 需是数据库里的完整渠道。
-func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
+func (channel *Channel) UpdateAbilities(tx *dbstore.Handle) error {
 	if err := channel.DeleteAbilities(tx); err != nil {
 		return err
 	}
@@ -274,17 +273,17 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 }
 
 // UpdateAbilityStatus 让渠道 channelId 的能力行启用（enabled 为 true）或停用，与渠道状态保持一致。
-func UpdateAbilityStatus(tx *gorm.DB, channelId int, enabled bool) error {
+func UpdateAbilityStatus(tx *dbstore.Handle, channelId int, enabled bool) error {
 	return tx.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", enabled).Error
 }
 
 // UpdateAbilityStatusByTag 让标签 tag 下全部渠道的能力行启用或停用，与渠道状态保持一致。
-func UpdateAbilityStatusByTag(tx *gorm.DB, tag string, enabled bool) error {
+func UpdateAbilityStatusByTag(tx *dbstore.Handle, tag string, enabled bool) error {
 	return tx.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", enabled).Error
 }
 
 // UpdateAbilityByTag 让标签 tag 下的能力行改挂到 newTag，与渠道的标签保持一致。
-func UpdateAbilityByTag(tx *gorm.DB, tag string, newTag *string) error {
+func UpdateAbilityByTag(tx *dbstore.Handle, tag string, newTag *string) error {
 	ability := Ability{}
 	if newTag != nil {
 		ability.Tag = newTag

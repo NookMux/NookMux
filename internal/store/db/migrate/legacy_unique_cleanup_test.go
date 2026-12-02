@@ -222,7 +222,7 @@ func TestAutoMigrateTargetMainSchemaCleansLegacyUniqueIndexesOnSQLite(t *testing
 	seedLegacyUniqueIndexes(t, handle)
 	assertLegacyIndexState(t, handle, everyLegacyIndexName())
 
-	if err := autoMigrateTargetMainSchema(handle); err != nil {
+	if err := autoMigrateTargetMainSchema(copyTestHandle(handle)); err != nil {
 		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
 	}
 

@@ -4,20 +4,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/NookMux/NookMux/internal/common"
-	"github.com/NookMux/NookMux/internal/infra/db"
-	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/driver/mysql"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
-	gormlogger "gorm.io/gorm/logger"
 	"log"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/infra/db"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // CommonGroupCol / CommonKeyCol 是 group/key 保留字列在当前主库方言下的引用
@@ -35,11 +31,11 @@ func init() {
 }
 
 // InitCol 按数据库类型设置保留字列的引用形式：主库的 group、key 列由主库的
-// 类型旗标决定；LOG_SQL_DSN 为空时日志库与主库同库，LogGroupCol 等于
-// CommonGroupCol，否则只由日志库类型 LogSqlType 决定。LOG_SQL_DSN 已设置而
-// 日志库尚未打开时 LogSqlType 停在初值 SQLite，此时取 SQLite 的引用形式，
-// 日志库打开后 ChooseDB 会重新计算。日志库类型未登记时返回错误，三个变量
-// 保持调用前的取值。
+// 类型旗标决定；LOG_SQL_DSN 去掉首尾空白后为空时日志库与主库同库（与
+// InitLogDB 的判空口径相同），LogGroupCol 等于 CommonGroupCol，否则只由日志库
+// 类型 LogSqlType 决定。LOG_SQL_DSN 已设置而日志库尚未打开时 LogSqlType 停在
+// 初值 SQLite，此时取 SQLite 的引用形式，日志库打开后 ChooseDB 会重新计算。
+// 日志库类型未登记时返回错误，三个变量保持调用前的取值。
 func InitCol() error {
 	// DM 标识符引用与 PostgreSQL 同为双引号（Oracle 风格），大小写敏感
 	// 内核下反引号列名无法识别。
@@ -48,7 +44,7 @@ func InitCol() error {
 		groupCol, keyCol = `"group"`, `"key"`
 	}
 	logGroupCol := groupCol
-	if os.Getenv("LOG_SQL_DSN") != "" {
+	if strings.TrimSpace(os.Getenv("LOG_SQL_DSN")) != "" {
 		switch db.LogSqlType {
 		case db.DatabaseTypePostgreSQL, db.DatabaseTypeOpenGauss, db.DatabaseTypeDM, db.DatabaseTypeKingbase:
 			logGroupCol = `"group"`
@@ -62,144 +58,9 @@ func InitCol() error {
 	return nil
 }
 
-var DB *gorm.DB
-
-var LOG_DB *gorm.DB
-
 // DefaultSQLMaxIdleConns 是连接池 idle 连接数的保守默认值（可被 SQL_MAX_IDLE_CONNS 覆盖），
 // 供主库与日志库初始化共用；保持保守以控制低流量/待机场景的常驻内存。
 const DefaultSQLMaxIdleConns = 20
-
-// ChooseDB 按环境变量指定的 DSN 打开主库或日志库连接，并设置对应的数据库类型标记。
-// 迁移编排（AutoMigrate 等）由 dbmigrate 包负责，本包只承载连接与句柄。
-// 每次打开连接后都按最新的数据库类型重算保留字列的引用形式；重算出错
-// （日志库类型未登记）时作为本函数的错误返回，启动流程随之失败。
-func ChooseDB(envName string, isLog bool) (handle *gorm.DB, err error) {
-	defer func() {
-		if colErr := InitCol(); err == nil {
-			err = colErr
-		}
-	}()
-	dsn := strings.TrimSpace(os.Getenv(envName))
-	if dsn == "" {
-		// Use SQLite
-		common.SysLog("SQL_DSN not set, using SQLite as database")
-		db.UsingSQLite = true
-		sqliteDSN, err := db.NormalizeSQLiteDsn(db.SQLitePath)
-		if err != nil {
-			return nil, err
-		}
-		return gorm.Open(sqlite.Open(sqliteDSN), newGormConfig())
-	}
-	dbType, err := db.ParseDBTypeFromDSN(dsn)
-	if err != nil {
-		return nil, err
-	}
-	switch dbType {
-	case db.DatabaseTypePostgreSQL:
-		common.SysLog("using PostgreSQL as database")
-		if !isLog {
-			db.UsingPostgreSQL = true
-		} else {
-			db.LogSqlType = db.DatabaseTypePostgreSQL
-		}
-		return gorm.Open(postgres.New(postgres.Config{
-			DSN:                  dsn,
-			PreferSimpleProtocol: true, // disables implicit prepared statement usage
-		}), newGormConfig())
-	case db.DatabaseTypeOpenGauss:
-		common.SysLog("using openGauss as database")
-		logStmtCacheHint("openGauss")
-		if !isLog {
-			// openGauss 为 PG 兼容内核，方言行为归入 PostgreSQL 家族；
-			// 需要区分具体产品处使用 UsingOpenGauss 判断。
-			db.UsingPostgreSQL = true
-			db.UsingOpenGauss = true
-		} else {
-			db.LogSqlType = db.DatabaseTypeOpenGauss
-		}
-		return OpenOpenGaussGorm(dsn, newGormConfig())
-	case db.DatabaseTypeMySQL:
-		common.SysLog("using MySQL as database")
-		driverDSN, err := db.MySQLDsnFromURL(dsn)
-		if err != nil {
-			return nil, err
-		}
-		driverDSN, err = db.NormalizeMySQLDsn(driverDSN)
-		if err != nil {
-			return nil, err
-		}
-		if !isLog {
-			db.UsingMySQL = true
-		} else {
-			db.LogSqlType = db.DatabaseTypeMySQL
-		}
-		return gorm.Open(mysql.Open(driverDSN), newGormConfig())
-	case db.DatabaseTypeDM:
-		common.SysLog("using DM (达梦) as database")
-		if !isLog {
-			db.UsingDM = true
-		} else {
-			db.LogSqlType = db.DatabaseTypeDM
-		}
-		return OpenDMGorm(dsn, newGormConfig())
-	case db.DatabaseTypeKingbase:
-		common.SysLog("using KingbaseES (金仓) as database")
-		logStmtCacheHint("KingbaseES")
-		if !isLog {
-			// 金仓 KingbaseES 为 PG 兼容内核，方言行为归入 PostgreSQL 家族；
-			// 需要区分具体产品处使用 UsingKingbase 判断。
-			db.UsingPostgreSQL = true
-			db.UsingKingbase = true
-		} else {
-			db.LogSqlType = db.DatabaseTypeKingbase
-		}
-		return OpenKingbaseGorm(dsn, newGormConfig())
-	default:
-		return nil, fmt.Errorf("未知数据库类型: %s", dbType)
-	}
-}
-
-// logStmtCacheHint 对点查吞吐高度依赖语句缓存的方言（openGauss/金仓）输出
-// 一次性配置提示：未显式设置 SQL_PREPARE_STMT 时建议开启，并成对提醒
-// SQL_MAX_LIFETIME——默认 60 秒的连接轮换会周期性清空语句缓存（重连还
-// 携带 openGauss 私有握手），开启缓存时应同步调大生命周期。
-func logStmtCacheHint(product string) {
-	if os.Getenv("SQL_PREPARE_STMT") != "" {
-		return
-	}
-	common.SysLog(fmt.Sprintf("提示：%s 点查吞吐对语句缓存敏感（默认关闭时点查约慢 2.7 倍），生产部署建议设置 SQL_PREPARE_STMT=true；开启时建议同步调大 SQL_MAX_LIFETIME（如 1800），避免默认 60 秒连接轮换使语句缓存周期性失效", product))
-}
-
-// newGormConfig 构建统一的 GORM 配置。
-//
-// 关键点：默认 logger 的 IgnoreRecordNotFoundError 为 false，会把
-// gorm.ErrRecordNotFound 当作 SQL 错误日志打印。在本项目中，按 key/id 查
-// token、user、channel 等实体时"记录不存在"是合法的业务路径（无效 key、
-// 过期、扫描、缓存回填探测等都会命中），不应该污染运行日志。
-//
-// 这里显式打开 IgnoreRecordNotFoundError，仅屏蔽 not-found 类日志，
-// 慢查询和真正的 SQL 错误仍会正常输出。
-func newGormConfig() *gorm.Config {
-	logLevel := gormlogger.Warn
-	if common.DebugEnabled {
-		logLevel = gormlogger.Info
-	}
-	return &gorm.Config{
-		// Prepared statement caching improves hot SQL paths but retains driver and
-		// GORM statement state while idle. Keep it opt-in for small deployments.
-		PrepareStmt: common.GetEnvOrDefaultBool("SQL_PREPARE_STMT", false),
-		Logger: gormlogger.New(
-			log.New(gin.DefaultWriter, "\n", log.LstdFlags),
-			gormlogger.Config{
-				SlowThreshold:             200 * time.Millisecond,
-				LogLevel:                  logLevel,
-				IgnoreRecordNotFoundError: true,
-				Colorful:                  true,
-			},
-		),
-	}
-}
 
 // CleanupLegacyUniqueConstraints 删除 tableName 的 columnName 列上的全部 UNIQUE 约束与
 // legacyIndexNames 列出的旧索引，在 GORM AutoMigrate 之前执行：AutoMigrate 的
@@ -272,23 +133,23 @@ func scanSingleColumn(rows *sql.Rows) (values []string, err error) {
 	return values, nil
 }
 
+// closeDB 关闭一个 GORM 连接的连接池。
 func closeDB(db *gorm.DB) error {
 	sqlDB, err := db.DB()
 	if err != nil {
 		return err
 	}
-	err = sqlDB.Close()
-	return err
+	return sqlDB.Close()
 }
 
+// CloseDB 关闭主库与日志库句柄的连接池；日志库与主库是同一个句柄时只关一次。
 func CloseDB() error {
 	if LOG_DB != DB {
-		err := closeDB(LOG_DB)
-		if err != nil {
+		if err := LOG_DB.Close(); err != nil {
 			return err
 		}
 	}
-	return closeDB(DB)
+	return DB.Close()
 }
 
 // CheckMySQLChineseSupport ensures the MySQL connection and current schema
@@ -396,7 +257,7 @@ func PingDB() error {
 		return nil
 	}
 
-	sqlDB, err := DB.DB()
+	sqlDB, err := DB.SQLDB()
 	if err != nil {
 		log.Printf("Error getting sql.DB from GORM: %v", err)
 		return err

@@ -21,7 +21,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-webauthn/webauthn/protocol"
 	webauthnlib "github.com/go-webauthn/webauthn/webauthn"
-	"gorm.io/gorm"
 	"net/http"
 	"strconv"
 	"strings"
@@ -553,7 +552,7 @@ func AdminResetPasskey(c *gin.Context) {
 	}
 
 	// 删除用户的全部 Passkey 凭据与失效目标用户全部既有会话在同一个事务里完成，任一步失败整体回滚。
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if deleteErr := passkeystore.DeletePasskeyByUserIDTx(tx, user.Id); deleteErr != nil {
 			return fmt.Errorf("delete passkey by user id failed: %w", deleteErr)
 		}

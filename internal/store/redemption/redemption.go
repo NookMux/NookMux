@@ -96,7 +96,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 
 	keyCol := dbstore.CommonKeyCol
 	common.RandomSleep()
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(keyCol+" = ?", key).First(redemption).Error
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return errors.New("无效的兑换码")
@@ -110,7 +110,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
 			return errors.New("该兑换码已过期")
 		}
-		err = tx.Model(&userstore.User{}).Where("id = ?", userId).Update("quota", gorm.Expr("quota + ?", redemption.Quota)).Error
+		err = tx.Model(&userstore.User{}).Where("id = ?", userId).Update("quota", dbstore.Expr("quota + ?", redemption.Quota)).Error
 		if err != nil {
 			return err
 		}
@@ -188,5 +188,5 @@ func DeleteInvalidRedemptions() (int64, error) {
 		Where("status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?)",
 			[]int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled},
 			common.RedemptionCodeStatusEnabled, now)
-	return dbstore.DeleteInBatches(invalid, dbstore.DefaultDeleteBatchSize)
+	return invalid.DeleteInBatches(dbstore.DefaultDeleteBatchSize)
 }

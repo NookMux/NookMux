@@ -32,7 +32,7 @@ func openCleanupLiveDB(t *testing.T) *gorm.DB {
 	previous := dbstore.DB
 	dbstore.DB = handle
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := handle.SQLDB(); err == nil {
 			if err := sqlDB.Close(); err != nil {
 				t.Errorf("关闭主库连接失败: %v", err)
 			}
@@ -42,7 +42,7 @@ func openCleanupLiveDB(t *testing.T) *gorm.DB {
 	if err := handle.AutoMigrate(&optionstore.Option{}, &userstore.User{}, &channelstore.Channel{}); err != nil {
 		t.Fatalf("建出 options、users、channels 表失败: %v", err)
 	}
-	return handle
+	return handle.DB
 }
 
 // markerDependentCleanup 描述一项带一次性迁移标记的清理，以及观察它有没有执行的位置。

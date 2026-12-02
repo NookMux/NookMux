@@ -56,7 +56,7 @@ func (mi *Model) Insert() error {
 	now := common.GetTimestamp()
 	mi.CreatedTime = now
 	mi.UpdatedTime = now
-	return dbstore.CreateExact(dbstore.DB, mi)
+	return dbstore.DB.CreateExact(mi)
 }
 
 func IsModelNameDuplicated(id int, name string) (bool, error) {

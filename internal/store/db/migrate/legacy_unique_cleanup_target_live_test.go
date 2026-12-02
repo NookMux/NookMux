@@ -60,7 +60,8 @@ func assertLegacyIndexesRemainOnDameng(t *testing.T, handle *gorm.DB) {
 // 清单在各方言上的取舍由 TestLegacyUniqueConstraintsFor 固定。
 func TestLivePremigrateTargetCleansLegacyUniqueIndexes(t *testing.T) {
 	storetest.Boot(t)
-	handle := openMainDBForSeeding(t)
+	target := openMainHandleForSeeding(t)
+	handle := target.DB
 	switch dialect := handle.Dialector.Name(); dialect {
 	case infradb.DatabaseTypeMySQL:
 		// 存量 MySQL 实例的样子：模型在这四列上的索引还没有，每一列上留着旧版 uniqueIndex 建出的
@@ -68,7 +69,7 @@ func TestLivePremigrateTargetCleansLegacyUniqueIndexes(t *testing.T) {
 		seedLegacyUniqueIndexesOnBootDB(t, handle)
 		assertLegacyIndexState(t, handle, everyLegacyIndexName())
 
-		if err := autoMigrateTargetMainSchema(handle); err != nil {
+		if err := autoMigrateTargetMainSchema(target); err != nil {
 			t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
 		}
 
@@ -77,7 +78,7 @@ func TestLivePremigrateTargetCleansLegacyUniqueIndexes(t *testing.T) {
 		seedLegacyIndexesOnDamengTarget(t, handle)
 		assertLegacyIndexesRemainOnDameng(t, handle)
 
-		if err := autoMigrateTargetMainSchema(handle); err != nil {
+		if err := autoMigrateTargetMainSchema(target); err != nil {
 			t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
 		}
 
@@ -86,7 +87,7 @@ func TestLivePremigrateTargetCleansLegacyUniqueIndexes(t *testing.T) {
 		seedLegacyUniqueIndexes(t, handle)
 		assertLegacyIndexState(t, handle, everyLegacyIndexName())
 
-		if err := autoMigrateTargetMainSchema(handle); err != nil {
+		if err := autoMigrateTargetMainSchema(target); err != nil {
 			t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
 		}
 

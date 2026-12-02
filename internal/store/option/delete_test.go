@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -13,19 +14,20 @@ import (
 
 // setupDeleteOptionsTestDB 用内存 SQLite 建出 options 表并写入 given 列出的配置项，
 // 测试结束后复原 dbstore.DB。
-func setupDeleteOptionsTestDB(t *testing.T, given ...string) *gorm.DB {
+func setupDeleteOptionsTestDB(t *testing.T, given ...string) *dbstore.Handle {
 	t.Helper()
 	oldDB := dbstore.DB
-	handle, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open sqlite test db: %v", err)
 	}
-	if err := handle.AutoMigrate(&Option{}); err != nil {
+	if err := db.AutoMigrate(&Option{}); err != nil {
 		t.Fatalf("migrate option table: %v", err)
 	}
+	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB = handle
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB = oldDB
@@ -92,7 +94,7 @@ func TestDeleteOptionsReportsDeleteFailure(t *testing.T) {
 func TestDeleteOptionsWithoutKeysSkipsDatabase(t *testing.T) {
 	handle := setupDeleteOptionsTestDB(t, "keep")
 
-	sqlDB, err := handle.DB()
+	sqlDB, err := handle.SQLDB()
 	if err != nil {
 		t.Fatalf("取内存库连接池失败: %v", err)
 	}

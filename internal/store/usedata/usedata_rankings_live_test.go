@@ -12,7 +12,6 @@ import (
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 const (
@@ -58,8 +57,8 @@ func dropRankingLogTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("按生产方式打开日志库失败: %v", err)
 	}
-	storetest.DropAllTables(t, handle)
-	sqlDB, err := handle.DB()
+	storetest.DropAllTables(t, handle.DB)
+	sqlDB, err := handle.SQLDB()
 	if err != nil {
 		t.Fatalf("取日志库连接池失败: %v", err)
 	}
@@ -69,7 +68,7 @@ func dropRankingLogTables(t *testing.T) {
 }
 
 // seedRankingRows 以 map 行把 rows 写入 handle 所指库的 quota_data，全部记在同一个用户名下。
-func seedRankingRows(t *testing.T, handle *gorm.DB, rows []rankingRow) {
+func seedRankingRows(t *testing.T, handle *dbstore.Handle, rows []rankingRow) {
 	t.Helper()
 
 	for i, row := range rows {

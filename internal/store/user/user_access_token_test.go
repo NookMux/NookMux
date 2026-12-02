@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -26,7 +27,7 @@ func setupUserAccessTokenTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&User{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {
@@ -143,7 +144,7 @@ func TestValidateAccessTokenRejectsUnknownTokenWithoutRecordNotFoundLog(t *testi
 	}
 
 	oldDB := dbstore.DB
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()

@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
@@ -30,8 +31,9 @@ func setupPaymentProviderGuardTestDB(t *testing.T) {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
 
-	dbstore.DB = db
-	dbstore.LOG_DB = db
+	handle := dbstore.NewHandle(db, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 	common.QuotaPerUnit = 100
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false

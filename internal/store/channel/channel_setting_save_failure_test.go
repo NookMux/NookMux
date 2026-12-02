@@ -49,7 +49,7 @@ func captureChannelSysLog(t *testing.T) *bytes.Buffer {
 
 // failChannelUpdates 让 handle 上对 channels 表的每一条更新语句都带着 injected 失败，返回解除
 // 注入的函数。
-func failChannelUpdates(t *testing.T, handle *gorm.DB, injected error) func() {
+func failChannelUpdates(t *testing.T, handle *dbstore.Handle, injected error) func() {
 	t.Helper()
 
 	const callback = "test:fail_channel_updates"

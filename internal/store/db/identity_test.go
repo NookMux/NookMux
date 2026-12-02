@@ -7,7 +7,6 @@ import (
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestGetDBIdentityUnsupportedType 验证未适配的数据库类型在取得连接标识前即报错。
@@ -86,7 +85,7 @@ func TestGetOpenGaussIdentityAcrossAddressFamilies(t *testing.T) {
 
 func openGaussIdentityFromDSN(t *testing.T, dsn string) dbIdentity {
 	t.Helper()
-	g, err := OpenOpenGaussGorm(dsn, &gorm.Config{})
+	g, err := openOpenGauss(dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if sqlDB, err := g.DB(); err == nil {

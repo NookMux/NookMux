@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
@@ -27,7 +28,7 @@ func setupEmailNormalizeTestDB(t *testing.T) *gorm.DB {
 	if err := handle.AutoMigrate(&userstore.User{}, &optionstore.Option{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = handle
+	dbstore.DB = dbstore.NewHandle(handle, dialect.SQLite)
 
 	t.Cleanup(func() {
 		dbstore.DB = oldDB
@@ -145,7 +146,7 @@ func TestBackfillEmailNormalizationMarksDoneAndSkipsLaterRuns(t *testing.T) {
 	if got := userEmailOf(t, "upper"); got == nil || *got != "foo@example.com" {
 		t.Fatalf("回填之后邮箱 = %s, want %q", describeOptionalString(got), "foo@example.com")
 	}
-	if !optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Fatal("回填执行完之后没有留下标记")
 	}
 
@@ -206,7 +207,7 @@ func TestBackfillEmailNormalizationUpgradesFromLegacyMarker(t *testing.T) {
 	}
 
 	assertUserEmails(t, want)
-	if !optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Fatal("升级后的回填执行完之后没有留下当前版本的标记")
 	}
 }
@@ -234,7 +235,7 @@ func TestBackfillEmailNormalizationLeavesMarkerUnsetOnFailure(t *testing.T) {
 	if !errors.Is(err, injected) {
 		t.Fatalf("写回失败时 backfillEmailNormalization 返回 %v, want 包装 %v 的错误", err, injected)
 	}
-	if optionRowExists(t, dbstore.DB, emailNormalizeBackfillMarker) {
+	if optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
 		t.Fatal("写回失败却留下了标记")
 	}
 	if got := userEmailOf(t, "upper"); got == nil || *got != "Foo@Example.com" {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -93,7 +94,7 @@ func (r *exactSQLRecorder) take() []string {
 }
 
 // openExactTestDB 打开一个内存 SQLite 库并建表，记录之后执行的 SQL。
-func openExactTestDB(t *testing.T, models ...any) (*gorm.DB, *exactSQLRecorder) {
+func openExactTestDB(t *testing.T, models ...any) (*Handle, *exactSQLRecorder) {
 	t.Helper()
 	recorder := &exactSQLRecorder{Interface: gormlogger.Discard}
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
@@ -102,16 +103,17 @@ func openExactTestDB(t *testing.T, models ...any) (*gorm.DB, *exactSQLRecorder) 
 	if err != nil {
 		t.Fatalf("打开 SQLite 失败: %v", err)
 	}
+	handle := NewHandle(db, dialect.SQLite)
 	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
+		if err := handle.Close(); err != nil {
+			t.Errorf("关闭 SQLite 连接失败: %v", err)
 		}
 	})
 	if err := db.AutoMigrate(models...); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
 	recorder.take()
-	return db, recorder
+	return handle, recorder
 }
 
 // exactCell 把驱动返回的取值写成便于比较的形式：NULL、十进制数（SQLite 的布尔列
@@ -140,7 +142,7 @@ func exactCell(value any) string {
 
 // assertExactRows 按给定的顺序断言表里的行。want 的每个元素是一行「列名 → 取值」，
 // 取值同样经 exactCell 整理；没有列出的列不断言。
-func assertExactRows(t *testing.T, db *gorm.DB, table string, order string, want []map[string]any) {
+func assertExactRows(t *testing.T, db *Handle, table string, order string, want []map[string]any) {
 	t.Helper()
 	var rows []map[string]any
 	query := db.Table(table)
@@ -195,7 +197,7 @@ func TestCreateExactStructKeepsZeroValues(t *testing.T) {
 	db, _ := openExactTestDB(t, &exactTestRow{})
 
 	row := &exactTestRow{Title: "t"}
-	if err := CreateExact(db, row); err != nil {
+	if err := db.CreateExact(row); err != nil {
 		t.Fatalf("CreateExact: %v", err)
 	}
 
@@ -213,7 +215,7 @@ func TestCreateExactStructKeepsGivenValues(t *testing.T) {
 	db, recorder := openExactTestDB(t, &exactTestRow{})
 
 	row := exactTestFilled()
-	if err := CreateExact(db, &row); err != nil {
+	if err := db.CreateExact(&row); err != nil {
 		t.Fatalf("CreateExact: %v", err)
 	}
 
@@ -235,7 +237,7 @@ func TestCreateExactSliceKeepsZeroValuesAndGroupsWrites(t *testing.T) {
 	db, recorder := openExactTestDB(t, &exactTestRow{})
 
 	rows := []exactTestRow{{Title: "a"}, exactTestFilled(), {Title: "c"}}
-	if err := CreateExact(db.Session(&gorm.Session{CreateBatchSize: 2}), &rows); err != nil {
+	if err := db.Session(&gorm.Session{CreateBatchSize: 2}).CreateExact(&rows); err != nil {
 		t.Fatalf("CreateExact: %v", err)
 	}
 
@@ -280,7 +282,7 @@ func TestCreateExactPointerSlice(t *testing.T) {
 	db, _ := openExactTestDB(t, &exactTestRow{})
 
 	rows := []*exactTestRow{{Title: "a"}, {Title: "b"}}
-	if err := CreateExact(db, &rows); err != nil {
+	if err := db.CreateExact(&rows); err != nil {
 		t.Fatalf("CreateExact: %v", err)
 	}
 	assertExactRows(t, db, "exact_test_rows", "id", []map[string]any{
@@ -292,7 +294,7 @@ func TestCreateExactPointerSlice(t *testing.T) {
 	}
 
 	withNil := []*exactTestRow{{Title: "a"}, nil}
-	if err := CreateExact(db, &withNil); err == nil || !strings.Contains(err.Error(), "空指针") {
+	if err := db.CreateExact(&withNil); err == nil || !strings.Contains(err.Error(), "空指针") {
 		t.Errorf("切片含空指针应报错，得到 %v", err)
 	}
 	assertExactRows(t, db, "exact_test_rows", "", []map[string]any{{"id": 1}, {"id": 2}})
@@ -308,7 +310,7 @@ func TestCreateExactNullsOverrideStructValues(t *testing.T) {
 	rows[0].Title = "keep"
 	rows[1].Title = "to-null"
 	rows[2].Status, rows[2].Note = 0, "note"
-	if err := CreateExactWithNulls(db, &rows, []NullColumns{
+	if err := db.CreateExactWithNulls(&rows, []NullColumns{
 		nil,
 		{"title": {}, "status": {}},
 		{"status": {}, "note": {}},
@@ -344,7 +346,7 @@ func TestCreateExactCompositePrimaryKey(t *testing.T) {
 		{Group: "g", Model: "m", ChannelID: 2, Priority: &zero, Enabled: true},
 		{Group: "g", Model: "n", ChannelID: 1},
 	}
-	if err := CreateExactWithNulls(db, &rows, []NullColumns{{"enabled": {}}, nil, {}}); err != nil {
+	if err := db.CreateExactWithNulls(&rows, []NullColumns{{"enabled": {}}, nil, {}}); err != nil {
 		t.Fatalf("CreateExactWithNulls: %v", err)
 	}
 
@@ -388,7 +390,7 @@ func TestCreateExactWriteBackFailureRollsBackInsert(t *testing.T) {
 	}
 
 	row := &exactTestRow{Title: "t"}
-	err := CreateExact(db, row)
+	err := db.CreateExact(row)
 	if err == nil || !strings.Contains(err.Error(), "status") {
 		t.Fatalf("写回被 CHECK 约束拒绝时应报错，得到 %v", err)
 	}
@@ -401,8 +403,8 @@ func TestCreateExactWriteBackFailureRollsBackInsert(t *testing.T) {
 func TestCreateExactUsesCallerTransaction(t *testing.T) {
 	db, recorder := openExactTestDB(t, &exactTestRow{})
 
-	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := CreateExact(tx, &exactTestRow{Title: "t"}); err != nil {
+	err := db.Transaction(func(tx *Handle) error {
+		if err := tx.CreateExact(&exactTestRow{Title: "t"}); err != nil {
 			return err
 		}
 		return errors.New("调用方回滚")
@@ -422,7 +424,7 @@ func TestCreateExactRejectsInvalidInput(t *testing.T) {
 	db, _ := openExactTestDB(t, &exactTestRow{}, &exactNoPKRow{})
 
 	cases := map[string]struct {
-		db    *gorm.DB
+		db    *Handle
 		value any
 		nulls []NullColumns
 		want  string
@@ -438,7 +440,7 @@ func TestCreateExactRejectsInvalidInput(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := CreateExactWithNulls(tc.db, tc.value, tc.nulls)
+			err := tc.db.CreateExactWithNulls(tc.value, tc.nulls)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("应报含 %q 的错误，得到 %v", tc.want, err)
 			}
@@ -452,7 +454,7 @@ func TestCreateExactWriteBackChunksByPrimaryKeys(t *testing.T) {
 
 	const count = exactUpdateChunkRows + 1
 	batch := make([]exactTestRow, count)
-	if err := CreateExact(db, &batch); err != nil {
+	if err := db.CreateExact(&batch); err != nil {
 		t.Fatalf("CreateExact: %v", err)
 	}
 	// 7 组写回各按 exactUpdateChunkRows 行分块，得到 2 条 UPDATE。
@@ -499,7 +501,7 @@ func TestCreateExactNullInUniqueColumnIsOmittedFromInsert(t *testing.T) {
 		{Id: 3, Key: "k", Name: "k"},
 		{Id: 4, Name: "null-too"},
 	}
-	if err := CreateExactWithNulls(db, &rows, []NullColumns{{"key": {}}, nil, nil, {"key": {}}}); err != nil {
+	if err := db.CreateExactWithNulls(&rows, []NullColumns{{"key": {}}, nil, nil, {"key": {}}}); err != nil {
 		t.Fatalf("CreateExactWithNulls: %v", err)
 	}
 
@@ -537,7 +539,7 @@ func TestCreateExactNullInUniqueColumnPointerSlice(t *testing.T) {
 	db, _ := openExactTestDB(t, &exactUniqueRow{})
 
 	rows := []*exactUniqueRow{{Name: "a"}, {Key: "k", Name: "b"}, {Name: "c"}}
-	if err := CreateExactWithNulls(db, &rows, []NullColumns{{"key": {}}, nil, {"key": {}}}); err != nil {
+	if err := db.CreateExactWithNulls(&rows, []NullColumns{{"key": {}}, nil, {"key": {}}}); err != nil {
 		t.Fatalf("CreateExactWithNulls: %v", err)
 	}
 
@@ -558,7 +560,7 @@ func TestCreateExactNullInUniqueColumnWithDefaultIsRejected(t *testing.T) {
 	db, recorder := openExactTestDB(t, &exactUniqueDefaultRow{})
 
 	rows := []exactUniqueDefaultRow{{Code: ""}, {Code: "c"}}
-	err := CreateExactWithNulls(db, &rows, []NullColumns{{"code": {}}, nil})
+	err := db.CreateExactWithNulls(&rows, []NullColumns{{"code": {}}, nil})
 	if err == nil || !strings.Contains(err.Error(), "唯一索引列 code 取值为 NULL 且带默认值") {
 		t.Fatalf("应报唯一索引列带默认值的错误，得到 %v", err)
 	}

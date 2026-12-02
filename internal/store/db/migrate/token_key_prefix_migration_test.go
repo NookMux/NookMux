@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/glebarez/sqlite"
@@ -25,7 +26,7 @@ func setupTokenKeyPrefixTestDB(t *testing.T) {
 	if err := dbHandle.AutoMigrate(&tokenstore.Token{}, &optionstore.Option{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = dbHandle
+	dbstore.DB = dbstore.NewHandle(dbHandle, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := dbHandle.DB(); err == nil {
@@ -72,7 +73,7 @@ func TestMigrateTokenKeyPrefixesPrefixesLegacyKeys(t *testing.T) {
 	if got := getTokenKey(t, 3); got != "sk-XyZ0123456789AbCdEf0123456789AbCdEf0123456789AB" {
 		t.Fatalf("legacy key not prefixed: %q", got)
 	}
-	if !optionRowExists(t, dbstore.DB, tokenKeyPrefixMigrationMarker) {
+	if !optionRowExists(t, dbstore.DB.DB, tokenKeyPrefixMigrationMarker) {
 		t.Fatal("migration marker not persisted")
 	}
 
@@ -117,7 +118,7 @@ func TestMigrateTokenKeyPrefixesEmptyTable(t *testing.T) {
 	if err := migrateTokenKeyPrefixes(); err != nil {
 		t.Fatalf("empty table run: %v", err)
 	}
-	if !optionRowExists(t, dbstore.DB, tokenKeyPrefixMigrationMarker) {
+	if !optionRowExists(t, dbstore.DB.DB, tokenKeyPrefixMigrationMarker) {
 		t.Fatal("migration marker not persisted on empty table")
 	}
 }

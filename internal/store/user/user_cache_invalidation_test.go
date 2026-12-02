@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -19,7 +20,7 @@ func setupUserCacheInvalidationTestDB(t *testing.T) {
 	oldMemoryCacheEnabled := common.MemoryCacheEnabled
 	t.Cleanup(func() {
 		if dbstore.DB != nil {
-			if sqlDB, err := dbstore.DB.DB(); err == nil {
+			if sqlDB, err := dbstore.DB.SQLDB(); err == nil {
 				_ = sqlDB.Close()
 			}
 		}
@@ -35,7 +36,7 @@ func setupUserCacheInvalidationTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&User{}, &tokenstore.Token{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false
 }
@@ -67,7 +68,7 @@ func createCacheInvalidationUserWithToken(t *testing.T, username string) User {
 func TestHardDeleteUserByIdTxDeletesUserRow(t *testing.T) {
 	setupUserCacheInvalidationTestDB(t)
 	user := createCacheInvalidationUserWithToken(t, "cache-hard-delete-user")
-	if err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	if err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tokenstore.DeleteTokensByUserIdTx(tx, user.Id); err != nil {
 			return err
 		}

@@ -175,7 +175,8 @@ func openLegacyStartupTestDB(t *testing.T) *gorm.DB {
 	seedLegacyRemovedSchemaOn(t, handle)
 
 	previousDB, previousLogDB, isMaster := dbstore.DB, dbstore.LOG_DB, common.IsMasterNode
-	dbstore.DB, dbstore.LOG_DB, common.IsMasterNode = handle, handle, true
+	mainHandle := copyTestHandle(handle)
+	dbstore.DB, dbstore.LOG_DB, common.IsMasterNode = mainHandle, mainHandle, true
 	t.Cleanup(func() {
 		dbstore.DB, dbstore.LOG_DB, common.IsMasterNode = previousDB, previousLogDB, isMaster
 	})
@@ -204,7 +205,7 @@ func TestMigrateDBDropsRemovedColumnsBeforeAutoMigrate(t *testing.T) {
 func TestAutoMigrateTargetMainSchemaDropsRemovedColumnsBeforeAutoMigrate(t *testing.T) {
 	handle := openLegacyTargetTestDB(t)
 
-	if err := autoMigrateTargetMainSchema(handle); err != nil {
+	if err := autoMigrateTargetMainSchema(copyTestHandle(handle)); err != nil {
 		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
 	}
 

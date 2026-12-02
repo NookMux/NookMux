@@ -15,6 +15,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/infra/security"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/stored_media"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -33,7 +34,7 @@ func setupStoredMediaHandlerTestDB(t *testing.T) {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
 
-	dbstore.DB = testDB
+	dbstore.DB = dbstore.NewHandle(testDB, dialect.SQLite)
 	t.Cleanup(func() {
 		if sqlDB, err := testDB.DB(); err == nil {
 			_ = sqlDB.Close()

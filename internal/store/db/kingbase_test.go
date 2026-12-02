@@ -3,8 +3,6 @@ package dbstore
 import (
 	"strings"
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // TestEnsureKingbaseOraEmptyStrIsNotNull 验证 kingbase:// DSN 的
@@ -99,7 +97,7 @@ func TestOpenKingbaseGormRejectsOraEmptyStrIsNullOn(t *testing.T) {
 		// 重复携带：Gokb 后值覆盖，任一取值为 on 即拒绝
 		"kingbase://system:pass@127.0.0.1:54321/nookmux?ora_input_emptystr_isnull=off&ora_input_emptystr_isnull=on",
 	} {
-		_, err := OpenKingbaseGorm(dsn, &gorm.Config{})
+		_, err := openKingbase(dsn)
 		if err == nil || !strings.Contains(err.Error(), kingbaseOraEmptyStrParam) {
 			t.Fatalf("OpenKingbaseGorm(%q) 应拒绝 on 类取值（含大小写与重复携带变体），得到错误: %v", dsn, err)
 		}
@@ -110,7 +108,7 @@ func TestOpenKingbaseGormRejectsOraEmptyStrIsNullOn(t *testing.T) {
 // 报错（错误不回显 DSN 原文），不被静默放行。
 func TestOpenKingbaseGormRejectsMalformedURL(t *testing.T) {
 	dsn := "kingbase://system:p%zz@127.0.0.1:54321/nookmux?ora_input_emptystr_isnull=on"
-	_, err := OpenKingbaseGorm(dsn, &gorm.Config{})
+	_, err := openKingbase(dsn)
 	if err == nil || !strings.Contains(err.Error(), "解析 kingbase:// DSN 失败") {
 		t.Fatalf("OpenKingbaseGorm 应在连接前报 URL 解析错误，得到: %v", err)
 	}

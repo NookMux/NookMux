@@ -37,16 +37,16 @@ func TestLiveBootKeepsIndexesWhenDroppingRemovedColumns(t *testing.T) {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
 
-	assertRemovedColumnsDroppedBeforeIndexes(t, dbstore.DB)
+	assertRemovedColumnsDroppedBeforeIndexes(t, dbstore.DB.DB)
 	// 唯一约束在各库上生效：这是迁移之后的那段运行里的第一次写入。
-	assertUserUniqueColumnsEnforced(t, dbstore.DB)
-	assertLegacyUserKept(t, dbstore.DB)
-	assertLegacyQuotaDataRowKept(t, dbstore.DB)
+	assertUserUniqueColumnsEnforced(t, dbstore.DB.DB)
+	assertLegacyUserKept(t, dbstore.DB.DB)
+	assertLegacyQuotaDataRowKept(t, dbstore.DB.DB)
 
 	if err := InitDB(); err != nil {
 		t.Fatalf("再次 InitDB 失败: %v", err)
 	}
-	assertRemovedColumnsDroppedBeforeIndexes(t, dbstore.DB)
+	assertRemovedColumnsDroppedBeforeIndexes(t, dbstore.DB.DB)
 }
 
 // TestLiveMigrateDBDropsRemovedColumnsAfterColumnProbe 迁移器在 AutoMigrate 之前读过的列信息
@@ -56,8 +56,9 @@ func TestLiveMigrateDBDropsRemovedColumnsAfterColumnProbe(t *testing.T) {
 	storetest.Boot(t)
 	storetest.RunAsMaster(t)
 	seedRemovedLegacySchema(t)
-	handle := openMainDBForSeeding(t)
-	useMainDB(t, handle)
+	target := openMainHandleForSeeding(t)
+	useMainDB(t, target)
+	handle := target.DB
 
 	// 迁移之前：迁移器读到旧列。
 	for _, probe := range legacyRemovedColumnProbes {
@@ -91,7 +92,7 @@ func TestLiveMigrateDBDropsRemovedColumnsAfterColumnProbe(t *testing.T) {
 }
 
 // useMainDB 让 handle 充当 dbstore.DB（日志库与主库同库），测试结束后复原。
-func useMainDB(t *testing.T, handle *gorm.DB) {
+func useMainDB(t *testing.T, handle *dbstore.Handle) {
 	t.Helper()
 
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB

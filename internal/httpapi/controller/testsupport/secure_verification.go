@@ -12,6 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/twofa"
@@ -38,8 +39,8 @@ func SetupSecureVerificationTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &logstore.Log{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
-	dbstore.LOG_DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
+	dbstore.LOG_DB = dbstore.DB
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false
 

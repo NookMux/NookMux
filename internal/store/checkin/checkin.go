@@ -11,7 +11,6 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
-	"gorm.io/gorm"
 )
 
 var (
@@ -95,7 +94,7 @@ func UserCheckin(userId int) (*Checkin, error) {
 		CreatedAt:    time.Now().Unix(),
 	}
 
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		// 步骤1: 创建签到记录
 		// 数据库有唯一约束 (user_id, checkin_date)，可以防止并发重复签到
 		if err := tx.Create(checkin).Error; err != nil {
@@ -104,7 +103,7 @@ func UserCheckin(userId int) (*Checkin, error) {
 
 		// 步骤2: 在事务中增加用户额度
 		if err := tx.Model(&userstore.User{}).Where("id = ?", userId).
-			Update("quota", gorm.Expr("quota + ?", quotaAwarded)).Error; err != nil {
+			Update("quota", dbstore.Expr("quota + ?", quotaAwarded)).Error; err != nil {
 			return fmt.Errorf("%w: %w", ErrCheckinUpdateQuotaFailed, err)
 		}
 

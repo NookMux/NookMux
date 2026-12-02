@@ -414,9 +414,9 @@ func sanitizeLikeLiteral(input string) string {
 func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string, ip string, ua string, xTitle string, httpReferer string) (logs []*Log, total int64, err error) {
 	var tx *gorm.DB
 	if logType == LogTypeUnknown {
-		tx = dbstore.LOG_DB
+		tx = dbstore.LOG_DB.DB
 	} else {
-		tx = dbstore.LOG_DB.Where("logs.type = ?", logType)
+		tx = dbstore.LOG_DB.DB.Where("logs.type = ?", logType)
 	}
 
 	if modelName != "" {
@@ -477,9 +477,9 @@ const logSearchCountLimit = 10000
 func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string, ip string, ua string, xTitle string, httpReferer string) (logs []*Log, total int64, err error) {
 	var tx *gorm.DB
 	if logType == LogTypeUnknown {
-		tx = dbstore.LOG_DB.Where("logs.user_id = ?", userId)
+		tx = dbstore.LOG_DB.DB.Where("logs.user_id = ?", userId)
 	} else {
-		tx = dbstore.LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
+		tx = dbstore.LOG_DB.DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
 	}
 
 	if modelName != "" {
@@ -564,7 +564,7 @@ func (filter LogStatFilter) HasLogOnlyFilters() bool {
 }
 
 // buildStatConditions 构建统计查询的通用 WHERE 条件
-func buildStatConditions(tx *gorm.DB, filter LogStatFilter, startTimestamp int64, endTimestamp int64) (*gorm.DB, error) {
+func buildStatConditions(tx *dbstore.Handle, filter LogStatFilter, startTimestamp int64, endTimestamp int64) (*dbstore.Handle, error) {
 	if filter.Username != "" {
 		tx = tx.Where("logs.username = ?", filter.Username)
 	}
@@ -724,12 +724,12 @@ func DeleteOldLog(ctx context.Context, targetTimestamp int64, limit int) (int64,
 
 // DeleteLogsInRange 删除 created_at 在 [startTimestamp, endTimestamp] 区间内的日志，
 // 返回删除的日志条数。startTimestamp 为 0 表示不限下界，endTimestamp 为 0 表示不限上界；
-// 两者都为 0 时没有删除范围，返回 gorm.ErrMissingWhereClause。
+// 两者都为 0 时没有删除范围，返回 dbstore.ErrMissingWhereClause。
 // limit 是每条语句最多删除的条数（小于等于 0 时取 100）：按主键分批、循环到区间内的
 // 日志清空为止，各批自行提交；中途出错（含上下文取消）时返回已删除的条数与错误。
 func DeleteLogsInRange(ctx context.Context, startTimestamp, endTimestamp int64, limit int) (int64, error) {
 	if startTimestamp <= 0 && endTimestamp <= 0 {
-		return 0, gorm.ErrMissingWhereClause
+		return 0, dbstore.ErrMissingWhereClause
 	}
 	if limit <= 0 {
 		limit = 100
@@ -741,5 +741,5 @@ func DeleteLogsInRange(ctx context.Context, startTimestamp, endTimestamp int64, 
 	if endTimestamp > 0 {
 		tx = tx.Where("created_at <= ?", endTimestamp)
 	}
-	return dbstore.DeleteInBatches(tx, limit)
+	return tx.DeleteInBatches(limit)
 }

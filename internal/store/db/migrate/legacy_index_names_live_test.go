@@ -24,20 +24,20 @@ func TestLiveLegacyCleanupAfterBootKeepsCurrentIndexes(t *testing.T) {
 	}
 
 	models := mainDBModels()
-	before := indexLists(t, dbstore.DB, models)
-	requireCurrentIndexes(t, dbstore.DB, models, before)
+	before := indexLists(t, dbstore.DB.DB, models)
+	requireCurrentIndexes(t, dbstore.DB.DB, models, before)
 
 	if err := cleanupLegacyUniqueIndexes(); err != nil {
 		t.Fatalf("启动迁移之后再次执行旧约束清理失败: %v", err)
 	}
 
-	after := indexLists(t, dbstore.DB, models)
+	after := indexLists(t, dbstore.DB.DB, models)
 	for table, want := range before {
 		if !slices.Equal(after[table], want) {
 			t.Errorf("再次清理之后表 %s 的索引 = %v，与清理前的 %v 不一致", table, after[table], want)
 		}
 	}
-	requireCurrentIndexes(t, dbstore.DB, models, after)
+	requireCurrentIndexes(t, dbstore.DB.DB, models, after)
 }
 
 // requireCurrentIndexes 断言 handle 上 models 声明的索引全部在各自表的索引清单 lists 里。

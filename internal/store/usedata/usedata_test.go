@@ -3,6 +3,7 @@ package usedatastore_test
 import (
 	"fmt"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/glebarez/sqlite"
@@ -27,8 +28,9 @@ func setupQuotaDataTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&usedatastore.QuotaData{}, &logstore.Log{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
-	dbstore.LOG_DB = db
+	handle := dbstore.NewHandle(db, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 	usedatastore.CacheQuotaData = make(map[string]*usedatastore.QuotaData)
 
 	t.Cleanup(func() {

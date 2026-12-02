@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -26,7 +27,7 @@ func setupSetupTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&userstore.User{}, &Setup{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {

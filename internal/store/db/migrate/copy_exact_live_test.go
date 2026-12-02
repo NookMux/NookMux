@@ -20,6 +20,7 @@ import (
 
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 )
 
@@ -91,7 +92,7 @@ func TestLiveCopyStepsExactValues(t *testing.T) {
 
 	// InitDB 之外的运行路径不会往空库里写数据；启动回填留下的标记行清掉，目标库与
 	// 迁移目标一致：表已建好、全部为空。
-	copyLiveEmptyTarget(t, dbstore.DB)
+	copyLiveEmptyTarget(t, dbstore.DB.DB)
 	src := copyLiveOpenSQLite(t)
 	copyLiveRun(t, src, "sqlite", dbstore.DB, string(target.Kind))
 }
@@ -138,24 +139,24 @@ func copyLiveNextPeer(current storetest.Kind, peers []storetest.Target) storetes
 }
 
 // copyLiveOpenSQLite 打开一个临时的 SQLite 库作为拷贝源，建出全部主库表。
-func copyLiveOpenSQLite(t *testing.T) *gorm.DB {
+func copyLiveOpenSQLite(t *testing.T) *dbstore.Handle {
 	t.Helper()
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "copy-source.db")), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "copy-source.db")), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {
 		t.Fatalf("打开 SQLite 源库失败: %v", err)
 	}
-	t.Cleanup(func() { copyLiveClose(t, "SQLite 源库", handle) })
-	if err := handle.AutoMigrate(mainDBModels()...); err != nil {
+	t.Cleanup(func() { copyLiveClose(t, "SQLite 源库", db) })
+	if err := db.AutoMigrate(mainDBModels()...); err != nil {
 		t.Fatalf("SQLite 源库建表失败: %v", err)
 	}
-	return handle
+	return dbstore.NewHandle(db, dialect.SQLite)
 }
 
 // copyLiveOpenPeer 按迁移目标库的方式打开并准备 peer：清空、建表、确认为空库。
 // 测试结束时把 peer 里的数据表全部删掉，不留给别的测试。
-func copyLiveOpenPeer(t *testing.T, peer storetest.Target) *gorm.DB {
+func copyLiveOpenPeer(t *testing.T, peer storetest.Target) *dbstore.Handle {
 	t.Helper()
 	dbType, err := infradb.ParseDBTypeFromDSN(peer.DSN)
 	if err != nil {
@@ -166,14 +167,14 @@ func copyLiveOpenPeer(t *testing.T, peer storetest.Target) *gorm.DB {
 		t.Fatalf("打开目标库 %s 失败: %v", peer.Kind, err)
 	}
 	t.Cleanup(func() {
-		storetest.DropAllTables(t, handle)
-		copyLiveClose(t, "目标库 "+string(peer.Kind), handle)
+		storetest.DropAllTables(t, handle.DB)
+		copyLiveClose(t, "目标库 "+string(peer.Kind), handle.DB)
 	})
-	storetest.DropAllTables(t, handle)
+	storetest.DropAllTables(t, handle.DB)
 	if err := autoMigrateTargetMainSchema(handle); err != nil {
 		t.Fatalf("目标库 %s 建表失败: %v", peer.Kind, err)
 	}
-	if err := ensureTargetMainDBEmptyOrForce(context.Background(), handle, false); err != nil {
+	if err := ensureTargetMainDBEmptyOrForce(context.Background(), handle.DB, false); err != nil {
 		t.Fatalf("刚建好的目标库 %s 应为空库: %v", peer.Kind, err)
 	}
 	return handle
@@ -205,14 +206,15 @@ func copyLiveClose(t *testing.T, label string, handle *gorm.DB) {
 }
 
 // copyLiveRun 给源库的每张表写入数据，运行全部拷贝步骤，再逐表逐列比对。
-func copyLiveRun(t *testing.T, srcHandle *gorm.DB, sourceLabel string, dst *gorm.DB, targetLabel string) {
+func copyLiveRun(t *testing.T, srcHandle *dbstore.Handle, sourceLabel string, dst *dbstore.Handle, targetLabel string) {
 	t.Helper()
-	tables := copyLiveTables(t, srcHandle)
+	src, dstDB := srcHandle.DB, dst.DB
+	tables := copyLiveTables(t, src)
 	for _, tb := range tables {
 		if tb.step == nil {
 			continue
 		}
-		copyLiveSeed(t, srcHandle, tb.model)
+		copyLiveSeed(t, src, tb.model)
 	}
 
 	params := DBPreMigrateStartParams{IncludeLogs: true}
@@ -235,14 +237,14 @@ func copyLiveRun(t *testing.T, srcHandle *gorm.DB, sourceLabel string, dst *gorm
 		if tb.step == nil {
 			continue
 		}
-		sch := copyLiveSchema(t, srcHandle, tb.model)
-		want := copyLiveRead(t, "源库", srcHandle, sch)
+		sch := copyLiveSchema(t, src, tb.model)
+		want := copyLiveRead(t, "源库", src, sch)
 		if p, ok := progress[tb.table]; !ok {
 			t.Errorf("表 %s 没有拷贝进度记录", tb.table)
 		} else if p.Copied != int64(len(want.raw)) || p.Total != int64(len(want.raw)) {
 			t.Errorf("表 %s 的拷贝进度为 %d/%d, want %d/%d", tb.table, p.Copied, p.Total, len(want.raw), len(want.raw))
 		}
-		got := copyLiveRead(t, "目标库", dst, sch)
+		got := copyLiveRead(t, "目标库", dstDB, sch)
 		copyLiveAssertEqual(t, tb.table, sch, want, got)
 	}
 	if t.Failed() {

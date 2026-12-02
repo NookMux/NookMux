@@ -51,7 +51,7 @@ func openLegacyUniqueLiveHandle(t *testing.T) *gorm.DB {
 		if err := handle.Exec("DROP TABLE IF EXISTS ?", clause.Table{Name: legacyUniqueLiveTable}).Error; err != nil {
 			t.Errorf("删除用例表失败: %v", err)
 		}
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := handle.SQLDB(); err == nil {
 			if err := sqlDB.Close(); err != nil {
 				t.Errorf("关闭 %s 主库连接失败: %v", target.Kind, err)
 			}
@@ -73,7 +73,7 @@ func openLegacyUniqueLiveHandle(t *testing.T) *gorm.DB {
 			t.Fatalf("建用例表失败（%s）: %v", stmt.sql, err)
 		}
 	}
-	return handle
+	return handle.DB
 }
 
 // legacyUniqueLiveConstraintExists 报告用例表上是否存在名为 name 的约束。

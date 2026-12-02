@@ -27,6 +27,7 @@ import (
 	"github.com/NookMux/NookMux/internal/relay/helper"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
@@ -120,8 +121,9 @@ func TestProcessChannelError_PerAttemptDurationNotCumulative(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, testDB.AutoMigrate(&logstore.Log{}))
 
-	dbstore.DB = testDB
-	dbstore.LOG_DB = testDB
+	handle := dbstore.NewHandle(testDB, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 
 	t.Cleanup(func() {
 		runtime.WaitRelayTasks()
@@ -201,8 +203,9 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, testDB.AutoMigrate(&userstore.User{}, &tokenstore.Token{}, &channelstore.Channel{}, &channelstore.Ability{}, &logstore.Log{}))
 
-	dbstore.DB = testDB
-	dbstore.LOG_DB = testDB
+	handle := dbstore.NewHandle(testDB, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 
 	t.Cleanup(func() {
 		runtime.WaitRelayTasks()
@@ -261,7 +264,7 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 		AutoBan:  &autoBan,
 	}
 	require.NoError(t, testDB.Create(&ch1).Error)
-	require.NoError(t, ch1.AddAbilities(testDB))
+	require.NoError(t, ch1.AddAbilities(dbstore.DB))
 
 	ch2 := channelstore.Channel{
 		Id:       2,
@@ -277,7 +280,7 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 		AutoBan:  &autoBan,
 	}
 	require.NoError(t, testDB.Create(&ch2).Error)
-	require.NoError(t, ch2.AddAbilities(testDB))
+	require.NoError(t, ch2.AddAbilities(dbstore.DB))
 
 	require.NoError(t, channelstore.InitChannelCache())
 
@@ -385,8 +388,9 @@ func TestRelay_ClientAbortMidStreamDoesNotRetry(t *testing.T) {
 	testDB, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, testDB.AutoMigrate(userstore.User{}, tokenstore.Token{}, channelstore.Channel{}, channelstore.Ability{}, logstore.Log{}))
-	dbstore.DB = testDB
-	dbstore.LOG_DB = testDB
+	handle := dbstore.NewHandle(testDB, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 
 	t.Cleanup(func() {
 		runtime.WaitRelayTasks()
@@ -438,14 +442,14 @@ func TestRelay_ClientAbortMidStreamDoesNotRetry(t *testing.T) {
 		AutoBan:  &autoBan,
 	}
 	require.NoError(t, testDB.Create(&ch1).Error)
-	require.NoError(t, ch1.AddAbilities(testDB))
+	require.NoError(t, ch1.AddAbilities(dbstore.DB))
 
 	ch2 := ch1
 	ch2.Id = 2
 	ch2.Name = "channel-2"
 	ch2.Key = "sk-test2"
 	require.NoError(t, testDB.Create(&ch2).Error)
-	require.NoError(t, ch2.AddAbilities(testDB))
+	require.NoError(t, ch2.AddAbilities(dbstore.DB))
 
 	require.NoError(t, channelstore.InitChannelCache())
 

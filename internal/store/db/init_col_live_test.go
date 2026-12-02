@@ -43,7 +43,7 @@ func TestLiveInitColFollowsDatabaseTypes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("按生产方式打开 %s 日志库失败: %v", peer.Kind, err)
 			}
-			sqlDB, err := handle.DB()
+			sqlDB, err := handle.SQLDB()
 			if err != nil {
 				t.Fatalf("取日志库连接池失败: %v", err)
 			}

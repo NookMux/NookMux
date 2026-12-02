@@ -3,47 +3,28 @@ package dbmigrate
 import (
 	"strings"
 
-	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/db"
+	"github.com/NookMux/NookMux/internal/store/db"
 )
 
+// currentMainDBType 返回主库在 internal/infra/db 里的类型名；主库句柄未打开时报错。
 func currentMainDBType() (string, error) {
-	// 具体产品旗标必须先于 UsingPostgreSQL 判断：openGauss/金仓主库会同时
-	// 置 UsingPostgreSQL=true（PG 兼容内核），先判家族旗标会误报为 postgres。
-	switch {
-	case db.UsingOpenGauss:
-		return db.DatabaseTypeOpenGauss, nil
-	case db.UsingKingbase:
-		return db.DatabaseTypeKingbase, nil
-	case db.UsingPostgreSQL:
-		return db.DatabaseTypePostgreSQL, nil
-	case db.UsingMySQL:
-		return db.DatabaseTypeMySQL, nil
-	case db.UsingDM:
-		return db.DatabaseTypeDM, nil
-	case db.UsingSQLite:
-		return db.DatabaseTypeSQLite, nil
-	default:
+	kind := dbstore.MainKind()
+	if kind == "" {
 		return "", i18n.NewError(i18n.MsgDBMigrateDetectMainTypeFail)
 	}
+	return dbstore.KindToDBType(kind), nil
 }
 
+// currentLogDBType 返回日志库在 internal/infra/db 里的类型名，取自日志库句柄自带的数据库
+// 种类：日志库与主库同库时日志库句柄就是主库句柄，结果即主库的类型。日志库句柄未打开时
+// 报错。
 func currentLogDBType() (string, error) {
-	// LOG_SQL_DSN 为空时，日志库与主库相同；否则用 db.LogSqlType
-	mainType, err := currentMainDBType()
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(common.GetEnvOrDefaultString("LOG_SQL_DSN", "")) == "" {
-		return mainType, nil
-	}
-	switch db.LogSqlType {
-	case db.DatabaseTypePostgreSQL, db.DatabaseTypeOpenGauss, db.DatabaseTypeMySQL, db.DatabaseTypeDM, db.DatabaseTypeSQLite, db.DatabaseTypeKingbase:
-		return db.LogSqlType, nil
-	default:
+	if dbstore.LOG_DB == nil {
 		return "", i18n.NewError(i18n.MsgDBMigrateDetectLogTypeFail)
 	}
+	return dbstore.KindToDBType(dbstore.LOG_DB.Kind()), nil
 }
 
 // preMigratableTargets 是预迁移允许的目标数据库类型及展示名的有序清单

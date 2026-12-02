@@ -41,7 +41,7 @@ func backfillEmailNormalization() error {
 	if done {
 		return nil
 	}
-	updated, err := normalizeUserEmails(dbstore.DB)
+	updated, err := normalizeUserEmails(dbstore.DB.DB)
 	if err != nil {
 		return fmt.Errorf("email normalization backfill failed: %w", err)
 	}

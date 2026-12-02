@@ -95,7 +95,7 @@ func TestLiveBootCleansRemovedOptions(t *testing.T) {
 
 	// 启动之后又出现的废弃行（例如重新导入了旧版本的配置）：下一次启动照常清理。
 	for key, value := range removedOptionRows {
-		createOptionRow(t, dbstore.DB, key, value)
+		createOptionRow(t, dbstore.DB.DB, key, value)
 	}
 	if err := InitDB(); err != nil {
 		t.Fatalf("再次 InitDB 失败: %v", err)

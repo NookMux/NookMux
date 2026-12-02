@@ -8,6 +8,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func setupUserQuotaConcurrencyTestDB(t *testing.T) func() {
 	sqlDB.SetMaxOpenConns(1)
 
 	dbstore.ResetBatchUpdateStores()
-	dbstore.DB = gdb
+	dbstore.DB = dbstore.NewHandle(gdb, dialect.SQLite)
 
 	return func() {
 		// 排空后台协程池中的异步配额缓存任务，避免与全局变量恢复产生数据竞争

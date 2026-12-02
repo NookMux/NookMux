@@ -7,6 +7,7 @@ import (
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
@@ -40,7 +41,7 @@ func setupTokenAuthErrorTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&userstore.User{}, &tokenstore.Token{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {

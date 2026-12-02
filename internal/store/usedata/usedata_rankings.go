@@ -4,7 +4,6 @@ import (
 	"fmt"
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"gorm.io/gorm"
 )
 
 type RankingQuotaTotal struct {
@@ -78,12 +77,13 @@ func GetRankingQuotaBuckets(startTime int64, endTime int64, bucketSize int64, da
 	var rows []rankingQuotaBucketRow
 	query := dbstore.DB.Table("quota_data").
 		Select(fmt.Sprintf("model_name, %s as bucket, sum(token_used) as tokens", bucketExpr)).
-		Where("model_name <> ''").
+		Where("model_name <> ''")
+	query = applyRankingQuotaTimeRange(query, startTime, endTime)
+	if err := query.DB.
 		Group(fmt.Sprintf("model_name, %s", bucketExpr)).
 		Having("sum(token_used) > 0").
-		Order("bucket ASC")
-	query = applyRankingQuotaTimeRange(query, startTime, endTime)
-	if err := query.Find(&rows).Error; err != nil {
+		Order("bucket ASC").
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	buckets := make([]RankingQuotaBucket, 0, len(rows))
@@ -128,7 +128,7 @@ func timeBucketExpr(bucketSize int64, dayOffset int64, truncates bool) string {
 	return fmt.Sprintf("(created_at / %d) * %d", bucketSize, bucketSize)
 }
 
-func applyRankingQuotaTimeRange(query *gorm.DB, startTime int64, endTime int64) *gorm.DB {
+func applyRankingQuotaTimeRange(query *dbstore.Handle, startTime int64, endTime int64) *dbstore.Handle {
 	if startTime > 0 {
 		query = query.Where("created_at >= ?", startTime)
 	}
@@ -163,12 +163,13 @@ func GetRankingPlatformBuckets(startTime int64, endTime int64, bucketSize int64,
 	var rows []rankingPlatformBucketRow
 	query := dbstore.DB.Table("quota_data").
 		Select(fmt.Sprintf("platform, %s as bucket, sum(token_used) as tokens", bucketExpr)).
-		Where("platform <> ''").
+		Where("platform <> ''")
+	query = applyRankingQuotaTimeRange(query, startTime, endTime)
+	if err := query.DB.
 		Group(fmt.Sprintf("platform, %s", bucketExpr)).
 		Having("sum(token_used) > 0").
-		Order("bucket ASC")
-	query = applyRankingQuotaTimeRange(query, startTime, endTime)
-	if err := query.Find(&rows).Error; err != nil {
+		Order("bucket ASC").
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	buckets := make([]RankingPlatformBucket, 0, len(rows))

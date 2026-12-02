@@ -21,7 +21,7 @@ func mixedLogDBDropAllTables(t *testing.T) {
 		t.Fatalf("按生产方式打开日志库失败: %v", err)
 	}
 	defer func() {
-		sqlDB, closeErr := handle.DB()
+		sqlDB, closeErr := handle.SQLDB()
 		if closeErr != nil {
 			t.Errorf("取日志库连接池失败: %v", closeErr)
 			return
@@ -30,7 +30,7 @@ func mixedLogDBDropAllTables(t *testing.T) {
 			t.Errorf("关闭日志库连接失败: %v", closeErr)
 		}
 	}()
-	storetest.DropAllTables(t, handle)
+	storetest.DropAllTables(t, handle.DB)
 }
 
 // mixedLogRow 是写入日志库的一行日志；content 为「日志-序号」，用于辨认行。
@@ -277,7 +277,7 @@ func TestLiveLogQueriesOnEveryMixedLogDB(t *testing.T) {
 			peer.Apply(t, "LOG_SQL_DSN")
 			// 上一个子测试留下的独立日志库连接先关掉，日志库由 InitLogDB 重新打开。
 			if dbstore.LOG_DB != nil && dbstore.LOG_DB != dbstore.DB {
-				sqlDB, err := dbstore.LOG_DB.DB()
+				sqlDB, err := dbstore.LOG_DB.SQLDB()
 				if err != nil {
 					t.Fatalf("取上一个日志库的连接池失败: %v", err)
 				}

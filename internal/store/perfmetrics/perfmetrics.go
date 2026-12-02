@@ -15,7 +15,6 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -290,7 +289,7 @@ func upsertPerfMetric(k bucketKey, c bucketCounters) error {
 // 几方各持着间隙锁再往同一处插入，会互相等待而死锁。累加没有命中任何行说明桶行刚被保留期
 // 清理删掉，与不存在同样处理，接着插入。
 func accumulatePerfMetric(k bucketKey, c bucketCounters, keyCondition string, updates map[string]any) (conflict bool, err error) {
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		var existing int64
 		if err := tx.Model(&PerfMetric{}).Where(keyCondition, k.model, k.group, k.bucketStart).Count(&existing).Error; err != nil {
 			return err
@@ -336,13 +335,13 @@ func perfMetricIncrement(c bucketCounters) map[string]any {
 		return clause.Column{Table: perfMetricsTable, Name: name}
 	}
 	return map[string]any{
-		"request_count":    gorm.Expr("? + ?", column("request_count"), c.requestCount),
-		"success_count":    gorm.Expr("? + ?", column("success_count"), c.successCount),
-		"total_latency_ms": gorm.Expr("? + ?", column("total_latency_ms"), c.totalLatencyMs),
-		"total_frt_ms":     gorm.Expr("? + ?", column("total_frt_ms"), c.totalFrtMs),
-		"frt_count":        gorm.Expr("? + ?", column("frt_count"), c.frtCount),
-		"output_tokens":    gorm.Expr("? + ?", column("output_tokens"), c.outputTokens),
-		"generation_ms":    gorm.Expr("? + ?", column("generation_ms"), c.generationMs),
+		"request_count":    dbstore.Expr("? + ?", column("request_count"), c.requestCount),
+		"success_count":    dbstore.Expr("? + ?", column("success_count"), c.successCount),
+		"total_latency_ms": dbstore.Expr("? + ?", column("total_latency_ms"), c.totalLatencyMs),
+		"total_frt_ms":     dbstore.Expr("? + ?", column("total_frt_ms"), c.totalFrtMs),
+		"frt_count":        dbstore.Expr("? + ?", column("frt_count"), c.frtCount),
+		"output_tokens":    dbstore.Expr("? + ?", column("output_tokens"), c.outputTokens),
+		"generation_ms":    dbstore.Expr("? + ?", column("generation_ms"), c.generationMs),
 	}
 }
 
@@ -369,7 +368,7 @@ func DeletePerfMetricsBefore(cutoff int64, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	return dbstore.DeleteInBatches(dbstore.DB.Model(&PerfMetric{}).Where("bucket_start < ?", cutoff), limit)
+	return dbstore.DB.Model(&PerfMetric{}).Where("bucket_start < ?", cutoff).DeleteInBatches(limit)
 }
 
 // BucketAgg 单个 (model × group × bucket) 聚合值，由数据库行与内存热桶合并而来。
@@ -395,7 +394,7 @@ func GetPerfMetricBuckets(modelName string, groups []string, startTs, endTs int6
 		return nil, nil
 	}
 	var rows []BucketAgg
-	err := dbstore.DB.Table("perf_metrics").
+	err := dbstore.DB.DB.Table("perf_metrics").
 		Select(fmt.Sprintf(bucketSumSelect, dbstore.CommonGroupCol)).
 		Where("model_name = ? AND bucket_start >= ? AND bucket_start <= ? AND "+dbstore.CommonGroupCol+" IN ?", modelName, startTs, endTs, groups).
 		Group(fmt.Sprintf("model_name, %s, bucket_start", dbstore.CommonGroupCol)).

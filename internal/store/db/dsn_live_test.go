@@ -167,7 +167,7 @@ func TestLiveSQLiteBusyTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	sqlDB, err := dbstore.DB.DB()
+	sqlDB, err := dbstore.DB.SQLDB()
 	if err != nil {
 		t.Fatalf("取主库连接池失败: %v", err)
 	}

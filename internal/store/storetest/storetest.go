@@ -42,7 +42,8 @@
 //
 // # 依赖边界
 //
-// 本包的非测试源码只依赖 internal/common、dbstore、internal/infra/db、GORM 与标准库。各资源包
+// 本包的非测试源码只依赖 internal/common、dbstore、internal/store/dialect、internal/infra/db、
+// GORM 与标准库。各资源包
 // （token、user、channel 等）与 dbmigrate 的测试都要导入本包，本包一旦反向
 // 依赖它们就会形成导入环；imports_test.go 守住这条边界。dbstore 的包内测试
 // 同样不能导入本包（会成环），需要时写成外部测试包。
@@ -53,11 +54,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"gorm.io/gorm"
 )
 
@@ -71,50 +74,31 @@ const (
 	dsnEnvPrefix = "NOOKMUX_TEST_DSN_"
 )
 
-// Kind 是数据库种类，取值与 scripts/live-db-test.sh 的 kind 参数一致。
-type Kind string
+// Kind 是数据库种类，取值与 scripts/live-db-test.sh 的 kind 参数一致，由方言包定义。
+type Kind = dialect.Kind
 
 // 全部数据库种类。
 const (
-	KindSQLite    Kind = "sqlite"
-	KindMySQL     Kind = "mysql"
-	KindPostgres  Kind = "postgres"
-	KindOpenGauss Kind = "opengauss"
-	KindKingbase  Kind = "kingbase"
-	KindDameng    Kind = "dameng"
+	KindSQLite    = dialect.SQLite
+	KindMySQL     = dialect.MySQL
+	KindPostgres  = dialect.PostgreSQL
+	KindOpenGauss = dialect.OpenGauss
+	KindKingbase  = dialect.Kingbase
+	KindDameng    = dialect.Dameng
 )
 
-// family 是按方言归并的数据库家族。
-type family int
-
-// 全部数据库家族；PostgreSQL、openGauss 与金仓同属 PG 系。
-const (
-	familySQLite family = iota
-	familyMySQL
-	familyPostgreSQL
-	familyDameng
-)
-
-// kindProfile 是一种数据库的识别信息。
-type kindProfile struct {
-	// dbType 是 infradb.ParseDBTypeFromDSN 从这种数据库的 DSN 识别出的类型名；
-	// SQLite 不通过 DSN 表达，为空串。
-	dbType string
-	family family
-}
-
-// kindProfiles 登记全部数据库种类；接入新库时在此登记并加入 kinds。
-var kindProfiles = map[Kind]kindProfile{
-	KindSQLite:    {family: familySQLite},
-	KindMySQL:     {dbType: infradb.DatabaseTypeMySQL, family: familyMySQL},
-	KindPostgres:  {dbType: infradb.DatabaseTypePostgreSQL, family: familyPostgreSQL},
-	KindOpenGauss: {dbType: infradb.DatabaseTypeOpenGauss, family: familyPostgreSQL},
-	KindKingbase:  {dbType: infradb.DatabaseTypeKingbase, family: familyPostgreSQL},
-	KindDameng:    {dbType: infradb.DatabaseTypeDM, family: familyDameng},
-}
-
-// kinds 按固定顺序列出全部数据库种类，Peers 的返回顺序与此一致。
+// kinds 按固定顺序列出全部数据库种类，Peers 的返回顺序与此一致。接入新库时先在方言包
+// 登记它的种类与家族，再把它加进这里。
 var kinds = []Kind{KindSQLite, KindMySQL, KindPostgres, KindOpenGauss, KindKingbase, KindDameng}
+
+// kindFamily 返回 kind 所属的方言家族，口径取自方言包。
+func kindFamily(kind Kind) (dialect.Family, error) {
+	d, err := dialect.For(kind)
+	if err != nil {
+		return "", err
+	}
+	return d.Family(), nil
+}
 
 // Target 是一个可供测试连接的数据库。
 type Target struct {
@@ -127,7 +111,7 @@ type Target struct {
 // parseKind 校验数据库种类名。
 func parseKind(raw string) (Kind, error) {
 	kind := Kind(raw)
-	if _, ok := kindProfiles[kind]; !ok {
+	if !slices.Contains(kinds, kind) {
 		return "", fmt.Errorf("%s 的取值 %q 不受支持，可选：%s", kindEnv, raw, kindNames())
 	}
 	return kind, nil
@@ -158,7 +142,7 @@ func validateDSN(kind Kind, name, dsn string) error {
 		return nil
 	}
 	dbType, err := infradb.ParseDBTypeFromDSN(dsn)
-	if err != nil || dbType != kindProfiles[kind].dbType {
+	if err != nil || dbType != dbstore.KindToDBType(kind) {
 		return fmt.Errorf("%s 缺失或不是 %s 库的 DSN", name, kind)
 	}
 	return nil
@@ -265,16 +249,20 @@ func Peers(t testing.TB) []Target {
 }
 
 // logPeerFamilies 给出 current 作为主库时日志库候选家族的优先顺序。
-func logPeerFamilies(current Kind) []family {
-	switch kindProfiles[current].family {
-	case familyPostgreSQL:
-		return []family{familyMySQL}
-	case familyMySQL:
-		return []family{familyPostgreSQL}
-	case familySQLite, familyDameng:
-		return []family{familyMySQL, familyPostgreSQL}
+func logPeerFamilies(current Kind) ([]dialect.Family, error) {
+	family, err := kindFamily(current)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	switch family {
+	case dialect.FamilyPostgreSQL:
+		return []dialect.Family{dialect.FamilyMySQL}, nil
+	case dialect.FamilyMySQL:
+		return []dialect.Family{dialect.FamilyPostgreSQL}, nil
+	case dialect.FamilySQLite, dialect.FamilyDameng:
+		return []dialect.Family{dialect.FamilyMySQL, dialect.FamilyPostgreSQL}, nil
+	}
+	return nil, fmt.Errorf("家族 %q 没有登记日志库候选", family)
 }
 
 // PickLogPeer 为「主库与日志库是不同种类」的测试挑选日志库：PG 系主库配 MySQL，
@@ -287,9 +275,21 @@ func PickLogPeer(t testing.TB) (Target, bool) {
 	if err != nil {
 		t.Fatalf("storetest: %v", err)
 	}
-	for _, want := range logPeerFamilies(current.Kind) {
+	wants, err := logPeerFamilies(current.Kind)
+	if err != nil {
+		t.Fatalf("storetest: %v", err)
+	}
+	families := make(map[Kind]dialect.Family, len(peers))
+	for _, peer := range peers {
+		family, err := kindFamily(peer.Kind)
+		if err != nil {
+			t.Fatalf("storetest: %v", err)
+		}
+		families[peer.Kind] = family
+	}
+	for _, want := range wants {
 		for _, peer := range peers {
-			if kindProfiles[peer.Kind].family == want {
+			if families[peer.Kind] == want {
 				return peer, true
 			}
 		}
@@ -335,12 +335,30 @@ func Boot(t testing.TB) Target {
 		t.Fatalf("storetest: 按生产方式打开 %s 主库失败: %v", target.Kind, err)
 	}
 	defer func() {
-		if err := closeHandle(handle); err != nil {
+		if err := handle.Close(); err != nil {
 			t.Errorf("storetest: 关闭 %s 主库连接失败: %v", target.Kind, err)
 		}
 	}()
-	DropAllTables(t, handle)
+	DropAllTables(t, handle.DB)
 	return target
+}
+
+// MainDB 按生产方式打开当前测试库（Current），返回它的 GORM 句柄，供方言层测试直接在
+// 句柄上工作；测试结束时关闭。它不改写 dbstore.DB / dbstore.LOG_DB，也不清空库：需要空库时
+// 先调用 Boot。
+func MainDB(t testing.TB) *gorm.DB {
+	t.Helper()
+	target := Current(t)
+	handle, err := dbstore.Open(target.Kind, target.DSN)
+	if err != nil {
+		t.Fatalf("storetest: 打开 %s 库失败: %v", target.Kind, err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Close(); err != nil {
+			t.Errorf("storetest: 关闭 %s 库连接失败: %v", target.Kind, err)
+		}
+	})
+	return handle.DB
 }
 
 // DropAllTables 删除 db 所指库当前 schema 里的全部数据表，并校验删除后清单为空。
@@ -375,18 +393,6 @@ func DropAllTables(t testing.TB, db *gorm.DB) {
 	if len(left) > 0 {
 		t.Fatalf("storetest: 删除后仍剩数据表: %s（是否有其它进程正在同一库上运行测试？同一库上的测试必须串行，go test 需带 -p 1）", strings.Join(left, ", "))
 	}
-}
-
-// closeHandle 关闭一个 GORM 句柄的连接池，nil 句柄不做任何事。
-func closeHandle(handle *gorm.DB) error {
-	if handle == nil {
-		return nil
-	}
-	sqlDB, err := handle.DB()
-	if err != nil {
-		return err
-	}
-	return sqlDB.Close()
 }
 
 // processState 是 dbstore.ChooseDB 打开连接时改写的进程级状态。
@@ -424,6 +430,14 @@ func (s processState) restore() error {
 	infradb.UsingDM = s.usingDM
 	infradb.LogSqlType = s.logSqlType
 	return dbstore.InitCol()
+}
+
+// closeHandle 关闭一个句柄的连接池，nil 句柄不做任何事。
+func closeHandle(handle *dbstore.Handle) error {
+	if handle == nil {
+		return nil
+	}
+	return handle.Close()
 }
 
 // releaseGlobals 关闭 dbstore.DB 与 dbstore.LOG_DB 里的连接并把两个句柄清空，

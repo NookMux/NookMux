@@ -373,7 +373,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 		}
 		return token, nil
 	}
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, dbstore.ErrNotFound) {
 		// 令牌不存在是调用方拿了无效的令牌发起请求，不属于系统故障，只记普通日志。
 		common.SysLog("ValidateUserToken: failed to get token: " + err.Error())
 		return nil, dbstore.ErrTokenInvalid
@@ -507,7 +507,7 @@ func (token *Token) Delete() (err error) {
 
 // DeleteTokensByUserIdTx 在事务内硬删除用户全部 API 令牌，供用户硬删除
 // 流程编排调用。
-func DeleteTokensByUserIdTx(tx *gorm.DB, userId int) error {
+func DeleteTokensByUserIdTx(tx *dbstore.Handle, userId int) error {
 	return tx.Unscoped().Where("user_id = ?", userId).Delete(&Token{}).Error
 }
 
@@ -607,8 +607,8 @@ func IncreaseTokenQuota(id int, key string, quota int) (err error) {
 func increaseTokenQuota(id int, quota int) (err error) {
 	return dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]interface{}{
-			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota - ?", quota),
+			"remain_quota":  dbstore.Expr("remain_quota + ?", quota),
+			"used_quota":    dbstore.Expr("used_quota - ?", quota),
 			"accessed_time": common.GetTimestamp(),
 		},
 	).Error
@@ -642,8 +642,8 @@ func decreaseTokenQuota(id int, quota int) (err error) {
 		Where("id = ? AND remain_quota >= ?", id, quota).
 		Updates(
 			map[string]interface{}{
-				"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-				"used_quota":    gorm.Expr("used_quota + ?", quota),
+				"remain_quota":  dbstore.Expr("remain_quota - ?", quota),
+				"used_quota":    dbstore.Expr("used_quota + ?", quota),
 				"accessed_time": common.GetTimestamp(),
 			},
 		)
@@ -677,7 +677,7 @@ func UpdateTokenUsedQuota(id int, key string, delta int) error {
 func updateTokenUsedQuota(id int, delta int) error {
 	return dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]interface{}{
-			"used_quota":    gorm.Expr("used_quota + ?", delta),
+			"used_quota":    dbstore.Expr("used_quota + ?", delta),
 			"accessed_time": common.GetTimestamp(),
 		},
 	).Error
@@ -725,7 +725,7 @@ func DecreaseWindowQuota(id int, key string, quota int) (err error) {
 func decreaseWindowQuota(id int, quota int) (err error) {
 	result := dbstore.DB.Model(&Token{}).Where("id = ? AND window_used_quota + ? <= window_quota", id, quota).Updates(
 		map[string]interface{}{
-			"window_used_quota": gorm.Expr("window_used_quota + ?", quota),
+			"window_used_quota": dbstore.Expr("window_used_quota + ?", quota),
 			"accessed_time":     common.GetTimestamp(),
 		},
 	)
@@ -740,7 +740,7 @@ func decreaseWindowQuota(id int, quota int) (err error) {
 
 func increaseWindowQuota(id int, quota int) (err error) {
 	updates := map[string]interface{}{
-		"window_used_quota": gorm.Expr("window_used_quota + ?", quota),
+		"window_used_quota": dbstore.Expr("window_used_quota + ?", quota),
 		"accessed_time":     common.GetTimestamp(),
 	}
 	err = dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(updates).Error
@@ -789,7 +789,7 @@ func DecreaseCycleQuota(id int, key string, quota int) (err error) {
 func decreaseCycleQuota(id int, quota int) (err error) {
 	result := dbstore.DB.Model(&Token{}).Where("id = ? AND cycle_used_quota + ? <= cycle_quota", id, quota).Updates(
 		map[string]interface{}{
-			"cycle_used_quota": gorm.Expr("cycle_used_quota + ?", quota),
+			"cycle_used_quota": dbstore.Expr("cycle_used_quota + ?", quota),
 			"accessed_time":    common.GetTimestamp(),
 		},
 	)
@@ -805,7 +805,7 @@ func decreaseCycleQuota(id int, quota int) (err error) {
 func increaseCycleQuota(id int, quota int) (err error) {
 	err = dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]interface{}{
-			"cycle_used_quota": gorm.Expr("cycle_used_quota + ?", quota),
+			"cycle_used_quota": dbstore.Expr("cycle_used_quota + ?", quota),
 			"accessed_time":    common.GetTimestamp(),
 		},
 	).Error

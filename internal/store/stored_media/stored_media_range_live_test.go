@@ -8,12 +8,11 @@ import (
 	storedmediastore "github.com/NookMux/NookMux/internal/store/stored_media"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestLiveDeleteStoredMediaInRangeHonorsOpenBounds 验证媒体的区间清理按开区间理解取值为 0 的
 // 端点：只给出下界时不限上界，只给出上界时不限下界，两端都给出时只删区间内的媒体，三种
-// 情况都只动指定类型的媒体；两端都不给出时没有删除范围，返回 gorm.ErrMissingWhereClause，
+// 情况都只动指定类型的媒体；两端都不给出时没有删除范围，返回 dbstore.ErrMissingWhereClause，
 // 并且不发出任何删除语句。
 func TestLiveDeleteStoredMediaInRangeHonorsOpenBounds(t *testing.T) {
 	const (
@@ -51,7 +50,7 @@ func TestLiveDeleteStoredMediaInRangeHonorsOpenBounds(t *testing.T) {
 
 			deleted, err := storedmediastore.DeleteStoredMediaInRange(context.Background(), image, tc.start, tc.end, mediaBatchSize)
 			if tc.wantMissingKey {
-				require.ErrorIs(t, err, gorm.ErrMissingWhereClause, "两端都不给出时必须拒绝没有范围的删除")
+				require.ErrorIs(t, err, dbstore.ErrMissingWhereClause, "两端都不给出时必须拒绝没有范围的删除")
 			} else {
 				require.NoError(t, err)
 			}

@@ -117,18 +117,20 @@ func TestInitColLogGroupColFollowsLogDB(t *testing.T) {
 	}
 }
 
-// TestInitColLogGroupColFollowsMainDB 日志库与主库同库时，LogGroupCol 等于
+// TestInitColLogGroupColFollowsMainDB 日志库与主库同库时（LOG_SQL_DSN 未设置或只含空白），LogGroupCol 等于
 // CommonGroupCol，LogSqlType 不参与。
 func TestInitColLogGroupColFollowsMainDB(t *testing.T) {
-	t.Setenv("LOG_SQL_DSN", "")
-	for _, flags := range allDBTypeFlags {
-		for _, logType := range []string{db.DatabaseTypeSQLite, db.DatabaseTypeMySQL, db.DatabaseTypePostgreSQL, "unregistered"} {
-			setDBTypeState(t, flags, logType)
-			if err := InitCol(); err != nil {
-				t.Fatalf("InitCol: %v", err)
-			}
-			if LogGroupCol != CommonGroupCol {
-				t.Errorf("主库 %+v、LogSqlType %s：LogGroupCol = %q, want 等于 CommonGroupCol %q", flags, logType, LogGroupCol, CommonGroupCol)
+	for _, dsn := range []string{"", "   "} {
+		t.Setenv("LOG_SQL_DSN", dsn)
+		for _, flags := range allDBTypeFlags {
+			for _, logType := range []string{db.DatabaseTypeSQLite, db.DatabaseTypeMySQL, db.DatabaseTypePostgreSQL, "unregistered"} {
+				setDBTypeState(t, flags, logType)
+				if err := InitCol(); err != nil {
+					t.Fatalf("InitCol: %v", err)
+				}
+				if LogGroupCol != CommonGroupCol {
+					t.Errorf("LOG_SQL_DSN %q、主库 %+v、LogSqlType %s：LogGroupCol = %q, want 等于 CommonGroupCol %q", dsn, flags, logType, LogGroupCol, CommonGroupCol)
+				}
 			}
 		}
 	}
@@ -174,7 +176,7 @@ func TestChooseDBPropagatesInitColError(t *testing.T) {
 		t.Fatalf("ChooseDB 的错误 = %v, want 日志库类型未登记", err)
 	}
 	if handle != nil {
-		if sqlDB, dbErr := handle.DB(); dbErr == nil {
+		if sqlDB, dbErr := handle.SQLDB(); dbErr == nil {
 			if closeErr := sqlDB.Close(); closeErr != nil {
 				t.Errorf("关闭连接失败: %v", closeErr)
 			}

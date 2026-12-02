@@ -16,6 +16,7 @@ import (
 	relayconstant "github.com/NookMux/NookMux/internal/relay/constant"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -38,17 +39,18 @@ func openChannelSelectTestDB(t *testing.T) {
 	t.Helper()
 
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-select.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-select.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开 SQLite 测试库失败: %v", err)
 	}
-	if err := handle.AutoMigrate(&channelstore.Channel{}, &channelstore.Ability{}); err != nil {
+	if err := db.AutoMigrate(&channelstore.Channel{}, &channelstore.Ability{}); err != nil {
 		t.Fatalf("迁移 SQLite 测试库失败: %v", err)
 	}
+	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB, dbstore.LOG_DB = handle, handle
 
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB, dbstore.LOG_DB = previousDB, previousLogDB

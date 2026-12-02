@@ -38,20 +38,22 @@ func TestLiveBootCleansRemovedLegacySchema(t *testing.T) {
 // 其余列原样保留。
 func TestLivePremigrateTargetDropsRemovedQuotaDataColumns(t *testing.T) {
 	storetest.Boot(t)
-	handle := openMainDBForSeeding(t)
+	target := openMainHandleForSeeding(t)
+	handle := target.DB
 	if err := handle.AutoMigrate(&legacyCacheStatsQuotaData{}); err != nil {
 		t.Fatalf("建旧版本的 quota_data 表失败: %v", err)
 	}
 	insertLegacyQuotaDataRow(t, handle)
 
-	if err := autoMigrateTargetMainSchema(handle); err != nil {
+	if err := autoMigrateTargetMainSchema(target); err != nil {
 		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
 	}
 	assertQuotaDataCacheColumnsDropped(t, handle)
 }
 
-// openMainDBForSeeding 按生产方式打开主库，供测试在 InitDB 之前写入旧数据；测试结束时关闭。
-func openMainDBForSeeding(t *testing.T) *gorm.DB {
+// openMainHandleForSeeding 按生产方式打开主库，供测试在 InitDB 之前写入旧数据，或让主库充当迁移
+// 目标库；测试结束时关闭。
+func openMainHandleForSeeding(t *testing.T) *dbstore.Handle {
 	t.Helper()
 
 	handle, err := dbstore.ChooseDB("SQL_DSN", false)
@@ -59,7 +61,7 @@ func openMainDBForSeeding(t *testing.T) *gorm.DB {
 		t.Fatalf("按生产方式打开主库失败: %v", err)
 	}
 	t.Cleanup(func() {
-		sqlDB, err := handle.DB()
+		sqlDB, err := handle.SQLDB()
 		if err != nil {
 			t.Errorf("取主库连接池失败: %v", err)
 			return
@@ -69,6 +71,13 @@ func openMainDBForSeeding(t *testing.T) *gorm.DB {
 		}
 	})
 	return handle
+}
+
+// openMainDBForSeeding 给出 openMainHandleForSeeding 打开的主库句柄内嵌的 GORM 连接。
+func openMainDBForSeeding(t *testing.T) *gorm.DB {
+	t.Helper()
+
+	return openMainHandleForSeeding(t).DB
 }
 
 // seedRemovedLegacySchema 按旧版本库的状态准备主库：users 表多 discord_id、telegram_id
@@ -122,7 +131,7 @@ func assertRemovedLegacySchemaCleaned(t *testing.T) {
 			t.Errorf("InitDB 之后表 %s 仍在", table)
 		}
 	}
-	assertQuotaDataCacheColumnsDropped(t, dbstore.DB)
+	assertQuotaDataCacheColumnsDropped(t, dbstore.DB.DB)
 
 	var quotas []int
 	if err := dbstore.DB.Table("users").Where("username = ?", legacyUsername).Pluck("quota", &quotas).Error; err != nil {

@@ -9,7 +9,6 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/passwordcrypto"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -34,7 +33,7 @@ func InitPasswordEncryptionKey() error {
 		}
 		return nil
 	}
-	if !errors.Is(queryErr, gorm.ErrRecordNotFound) {
+	if !errors.Is(queryErr, dbstore.ErrNotFound) {
 		return fmt.Errorf("read password encryption key: %w", queryErr)
 	}
 

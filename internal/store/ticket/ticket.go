@@ -134,7 +134,7 @@ func ListAdminTickets(filter TicketListFilter) ([]*Ticket, int64, error) {
 	return listTickets(query, filter)
 }
 
-func buildTicketListQuery(query *gorm.DB, filter TicketListFilter) *gorm.DB {
+func buildTicketListQuery(query *dbstore.Handle, filter TicketListFilter) *dbstore.Handle {
 	if filter.Status > 0 {
 		query = query.Where("status = ?", filter.Status)
 	}
@@ -153,7 +153,7 @@ func buildTicketListQuery(query *gorm.DB, filter TicketListFilter) *gorm.DB {
 	return query
 }
 
-func listTickets(query *gorm.DB, filter TicketListFilter) ([]*Ticket, int64, error) {
+func listTickets(query *dbstore.Handle, filter TicketListFilter) ([]*Ticket, int64, error) {
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, errors.New("查询工单失败")
@@ -169,7 +169,7 @@ func listTickets(query *gorm.DB, filter TicketListFilter) ([]*Ticket, int64, err
 func GetTicketByID(id int) (*Ticket, error) {
 	var ticket Ticket
 	if err := dbstore.DB.First(&ticket, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, ErrTicketNotFound
 		}
 		return nil, err
@@ -181,10 +181,10 @@ func GetTicketByID(id int) (*Ticket, error) {
 // 其它事务对同一工单的加锁读取会等到那时才返回，读到的已是本事务提交后的状态。
 // 必须传入事务句柄，否则行锁随语句结束立即释放。SQLite 不支持行锁，加锁子句被忽略，
 // 那里由写事务的串行化保证先后顺序。
-func GetTicketByIDForUpdate(tx *gorm.DB, id int) (*Ticket, error) {
+func GetTicketByIDForUpdate(tx *dbstore.Handle, id int) (*Ticket, error) {
 	var ticket Ticket
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&ticket, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, ErrTicketNotFound
 		}
 		return nil, err
@@ -200,19 +200,19 @@ func GetTicketEntries(ticketId int) ([]*TicketEntry, error) {
 	return entries, nil
 }
 
-func CreateTicketTx(tx *gorm.DB, ticket *Ticket) error {
+func CreateTicketTx(tx *dbstore.Handle, ticket *Ticket) error {
 	return tx.Create(ticket).Error
 }
 
-func CreateTicketEntryTx(tx *gorm.DB, entry *TicketEntry) error {
+func CreateTicketEntryTx(tx *dbstore.Handle, entry *TicketEntry) error {
 	return tx.Create(entry).Error
 }
 
-func UpdateTicketFieldsTx(tx *gorm.DB, ticketId int, values map[string]any) error {
+func UpdateTicketFieldsTx(tx *dbstore.Handle, ticketId int, values map[string]any) error {
 	return tx.Model(&Ticket{}).Where("id = ?", ticketId).Updates(values).Error
 }
 
-func UpdateTicketStatusTx(tx *gorm.DB, ticketId int, fromStatus int, values map[string]any) (bool, error) {
+func UpdateTicketStatusTx(tx *dbstore.Handle, ticketId int, fromStatus int, values map[string]any) (bool, error) {
 	result := tx.Model(&Ticket{}).Where("id = ? AND status = ?", ticketId, fromStatus).Updates(values)
 	if result.Error != nil {
 		return false, result.Error

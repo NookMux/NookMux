@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/domain/rankings"
 	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	storedmediastore "github.com/NookMux/NookMux/internal/store/stored_media"
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
@@ -171,8 +172,9 @@ func TestRunCleanupDeletesExpiredTargets(t *testing.T) {
 		&storedmediastore.StoredMedia{},
 		&auditstore.AuditLog{},
 	))
-	dbstore.DB = gdb
-	dbstore.LOG_DB = gdb
+	handle := dbstore.NewHandle(gdb, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 
 	setting.AutoCleanEnabled = true
 	setting.RetentionValue = 1

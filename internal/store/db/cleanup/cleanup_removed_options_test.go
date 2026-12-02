@@ -11,6 +11,7 @@ import (
 	_ "github.com/NookMux/NookMux/internal/config/dashboard"
 	"github.com/NookMux/NookMux/internal/config/manager"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -28,7 +29,7 @@ func openOptionsTestDB(t *testing.T, migrateOptions bool) *gorm.DB {
 		migrateOptionsTable(t, handle)
 	}
 	previousDB := dbstore.DB
-	dbstore.DB = handle
+	dbstore.DB = dbstore.NewHandle(handle, dialect.SQLite)
 	t.Cleanup(func() {
 		if sqlDB, err := handle.DB(); err == nil {
 			_ = sqlDB.Close()

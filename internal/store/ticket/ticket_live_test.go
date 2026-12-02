@@ -11,7 +11,6 @@ import (
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // rowLockWait 是判断「第二个事务被行锁挡住」的观察窗口：窗口内没有返回即视为被阻塞。
@@ -53,7 +52,7 @@ func TestLiveGetTicketByIDForUpdateBlocksSecondTransaction(t *testing.T) {
 	require.NoError(t, dbstore.DB.Where("user_id = ?", 1).First(&created).Error)
 	ticketId := created.Id
 
-	first := dbstore.DB.Begin()
+	first := dbstore.DB.Bind(dbstore.DB.Begin())
 	require.NoError(t, first.Error)
 	t.Cleanup(func() { _ = first.Rollback() })
 	locked, err := ticketstore.GetTicketByIDForUpdate(first, ticketId)
@@ -63,7 +62,7 @@ func TestLiveGetTicketByIDForUpdateBlocksSecondTransaction(t *testing.T) {
 	// 第二个事务读完工单立即提交，返回时刻即取得行锁的时刻。
 	secondDone := make(chan ticketRead, 1)
 	go func() {
-		second := dbstore.DB.Begin()
+		second := dbstore.DB.Bind(dbstore.DB.Begin())
 		var read *ticketstore.Ticket
 		err := second.Error
 		if err == nil {
@@ -109,7 +108,7 @@ func TestLiveGetTicketByIDForUpdateBlocksSecondTransaction(t *testing.T) {
 	assert.Equal(t, ticketstore.TicketStatusCompleted, second.ticket.Status, "排队取得行锁后读到的是第一个事务提交后的状态")
 
 	// 后续事务以第二个事务读到的状态为起点重新打开工单。
-	reopen := dbstore.DB.Begin()
+	reopen := dbstore.DB.Bind(dbstore.DB.Begin())
 	require.NoError(t, reopen.Error)
 	t.Cleanup(func() { _ = reopen.Rollback() })
 	latest, err := ticketstore.GetTicketByIDForUpdate(reopen, ticketId)
@@ -135,7 +134,7 @@ func TestLiveGetTicketByIDForUpdateBlocksSecondTransaction(t *testing.T) {
 // 结构体里带 default 标签的零值替换成默认值，写入的数据会失真。也不走 CreateInBatches：
 // 模型带默认值列、数据库支持 RETURNING 时，它把回填的主键行追加进批次切片，覆盖调用方
 // 切片里下一批的数据。
-func insertRows(t *testing.T, handle *gorm.DB, model any, rows []map[string]any) {
+func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
 	t.Helper()
 	for i, row := range rows {
 		if err := handle.Model(model).Create(row).Error; err != nil {

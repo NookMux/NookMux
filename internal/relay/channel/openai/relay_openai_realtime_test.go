@@ -15,6 +15,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/tokenizer"
 	relaycommon "github.com/NookMux/NookMux/internal/relay/common"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -29,18 +30,19 @@ func openRealtimeTestDB(t *testing.T) {
 
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
 	previousRedis := redis.RedisEnabled
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "realtime.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "realtime.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开 SQLite 测试库失败: %v", err)
 	}
-	if err := handle.AutoMigrate(&userstore.User{}); err != nil {
+	if err := db.AutoMigrate(&userstore.User{}); err != nil {
 		t.Fatalf("迁移 SQLite 测试库失败: %v", err)
 	}
+	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB, dbstore.LOG_DB = handle, handle
 	redis.RedisEnabled = false
 
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB, dbstore.LOG_DB = previousDB, previousLogDB

@@ -53,7 +53,7 @@ var registrationPaths = []registrationPath{
 		name: "oauth",
 		create: func(user *userstore.User, inviterId int) error {
 			var rewards userstore.RegistrationRewards
-			if err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+			if err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 				if err := user.InsertWithTx(tx, inviterId); err != nil {
 					return err
 				}

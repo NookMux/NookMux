@@ -10,10 +10,10 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/stored_media"
 	"github.com/NookMux/NookMux/internal/store/token"
@@ -60,16 +60,21 @@ func openStartupFailureTestDB(t *testing.T, migrated bool) *gorm.DB {
 	}
 
 	previousDB, previousLogDB, isMaster := dbstore.DB, dbstore.LOG_DB, common.IsMasterNode
-	previousUsingPostgreSQL := infradb.UsingPostgreSQL
-	dbstore.DB, dbstore.LOG_DB, common.IsMasterNode = handle, handle, true
+	mainHandle := copyTestHandle(handle)
+	dbstore.DB, dbstore.LOG_DB, common.IsMasterNode = mainHandle, mainHandle, true
 	t.Cleanup(func() {
 		dbstore.DB, dbstore.LOG_DB, common.IsMasterNode = previousDB, previousLogDB, isMaster
-		infradb.UsingPostgreSQL = previousUsingPostgreSQL
 		if err := sqlDB.Close(); err != nil {
 			t.Errorf("关闭 SQLite 连接池失败: %v", err)
 		}
 	})
 	return handle
+}
+
+// bindMainHandleAsPostgreSQL 给 dbstore.DB 换绑 PostgreSQL 方言，连接仍是内存 SQLite。只在 PostgreSQL
+// 系上执行的迁移步骤按主库句柄的方言家族取舍，用例借此在 SQLite 上走到这些步骤内部的分支。
+func bindMainHandleAsPostgreSQL() {
+	dbstore.DB = dbstore.NewHandle(dbstore.DB.DB, dialect.PostgreSQL)
 }
 
 // execStatements 依次执行不带回结果的语句。
@@ -191,7 +196,6 @@ func optionRowExists(t *testing.T, handle *gorm.DB, key string) bool {
 // 上执行，其余数据库上直接返回。
 func TestColumnTypeMigrationsAreNoOpOutsidePostgreSQL(t *testing.T) {
 	openStartupFailureTestDB(t, false)
-	infradb.UsingPostgreSQL = false
 
 	if err := cleanupLegacyChannelJSONColumns(); err != nil {
 		t.Fatalf("非 PostgreSQL 上 cleanupLegacyChannelJSONColumns 返回错误: %v", err)
@@ -205,7 +209,7 @@ func TestColumnTypeMigrationsAreNoOpOutsidePostgreSQL(t *testing.T) {
 // 带着表名、列名与数据库返回的原因返回错误，不输出 SysError。
 func TestColumnTypeMigrationsReturnProbeError(t *testing.T) {
 	openStartupFailureTestDB(t, false)
-	infradb.UsingPostgreSQL = true
+	bindMainHandleAsPostgreSQL()
 	errorLog := captureMigrateSysError(t)
 
 	err := cleanupLegacyChannelJSONColumns()
@@ -224,7 +228,7 @@ func TestColumnTypeMigrationsReturnProbeError(t *testing.T) {
 func TestColumnTypeMigrationsSkipMissingColumn(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
 	attachColumnCatalog(t, handle)
-	infradb.UsingPostgreSQL = true
+	bindMainHandleAsPostgreSQL()
 
 	if _, err := columnDataType(handle, "channels", "setting"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("列目录里没有 channels.setting 时 columnDataType 返回 %v, want sql.ErrNoRows", err)
@@ -318,7 +322,7 @@ func TestMigrateTokenModelLimitsToTextReturnsAlterError(t *testing.T) {
 	execStatements(t, handle, "CREATE TABLE tokens (id integer primary key, model_limits text)")
 	attachColumnCatalog(t, handle)
 	seedColumnCatalog(t, handle, "tokens", "model_limits", "character varying")
-	infradb.UsingPostgreSQL = true
+	bindMainHandleAsPostgreSQL()
 	errorLog := captureMigrateSysError(t)
 
 	// SQLite 不支持改列类型的 ALTER 语句，语句被数据库拒绝。
@@ -333,7 +337,7 @@ func TestMigrateTokenModelLimitsToTextReturnsAlterError(t *testing.T) {
 // 排在它后面的步骤（包括 AutoMigrate）都不执行。
 func TestMigrateDBStopsWhenChannelColumnMigrationFails(t *testing.T) {
 	openStartupFailureTestDB(t, false)
-	infradb.UsingPostgreSQL = true
+	bindMainHandleAsPostgreSQL()
 
 	err := migrateDB()
 

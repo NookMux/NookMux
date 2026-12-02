@@ -7,31 +7,32 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
 // openPerfMetricsTestDB 用临时文件上的 SQLite 库替换主库句柄，只建 perf_metrics 表；测试结束时
 // 关闭连接并复原句柄。
-func openPerfMetricsTestDB(t *testing.T) *gorm.DB {
+func openPerfMetricsTestDB(t *testing.T) *dbstore.Handle {
 	t.Helper()
 
-	handle, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "perf_metrics.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "perf_metrics.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开 SQLite 测试库失败: %v", err)
 	}
-	if err := handle.AutoMigrate(&PerfMetric{}); err != nil {
+	if err := db.AutoMigrate(&PerfMetric{}); err != nil {
 		t.Fatalf("建 perf_metrics 表失败: %v", err)
 	}
 	previous := dbstore.DB
-	dbstore.DB = handle
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
+		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB = previous
 	})
-	return handle
+	return dbstore.DB
 }
 
 // perfStatement 是 perf_metrics 表上、事务里的一条语句：种类（查询、累加、插入）、所在的连接池，
@@ -59,7 +60,7 @@ func (l *perfStatementLog) take() []perfStatement {
 
 // recordPerfStatements 在 handle 上记录 perf_metrics 表上处于事务里的查询、累加与插入语句：同一
 // 事务里的语句共用同一个连接池（*sql.Tx）。事务之外的语句不记录。
-func recordPerfStatements(t *testing.T, handle *gorm.DB) *perfStatementLog {
+func recordPerfStatements(t *testing.T, handle *dbstore.Handle) *perfStatementLog {
 	t.Helper()
 
 	log := &perfStatementLog{}

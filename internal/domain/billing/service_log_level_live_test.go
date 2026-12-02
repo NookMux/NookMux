@@ -88,7 +88,7 @@ func newBillingFailureSession(t *testing.T) (*gin.Context, *BillingSession) {
 func closeBillingDatabase(t *testing.T) {
 	t.Helper()
 
-	pool, err := dbstore.DB.DB()
+	pool, err := dbstore.DB.SQLDB()
 	if err != nil {
 		t.Fatalf("取出主库连接池失败: %v", err)
 	}

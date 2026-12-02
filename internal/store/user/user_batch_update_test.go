@@ -7,6 +7,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,7 +56,7 @@ func setupUserBatchUpdateTestDB(t *testing.T, userUpdateCounter *int64) func() {
 	require.NoError(t, db.AutoMigrate(&User{}), "migrate sqlite test db")
 
 	dbstore.ResetBatchUpdateStores()
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 
 	return func() {
 		// 排空后台协程池中的异步配额缓存任务，避免与全局变量恢复产生数据竞争

@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
@@ -31,8 +32,9 @@ func setupLogAdminInfoTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&userstore.User{}, &logstore.Log{}); err != nil {
 		t.Fatalf("migrate sqlite test db: %v", err)
 	}
-	dbstore.DB = db
-	dbstore.LOG_DB = db
+	handle := dbstore.NewHandle(db, dialect.SQLite)
+	dbstore.DB = handle
+	dbstore.LOG_DB = handle
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false
 

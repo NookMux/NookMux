@@ -16,12 +16,21 @@ import (
 var (
 	// ErrNotFound 表示按条件没有查到记录，等同 GORM 的 ErrRecordNotFound。存储层查不到时
 	// 返回它，调用方用 errors.Is 判定「确实没有」，与查询出错的其它错误区分开。
-	ErrNotFound             = gorm.ErrRecordNotFound
+	ErrNotFound = gorm.ErrRecordNotFound
+	// ErrMissingWhereClause 表示没有条件的更新或删除被拒绝，等同 GORM 的 ErrMissingWhereClause。
+	ErrMissingWhereClause   = gorm.ErrMissingWhereClause
 	ErrDatabase             = errors.New("database error")
 	ErrInvalidCredentials   = errors.New("invalid credentials")
 	ErrUserEmptyCredentials = errors.New("empty credentials")
 	ErrTokenNotProvided     = errors.New("token not provided")
 	ErrTokenInvalid         = errors.New("token invalid")
+	// ErrUpsertIncomplete 表示达梦上一批按键写入重做 3 次后语句报告的受影响行数仍不足，这一批没有写全。
+	// 它和死锁一样按冲突处理：调用方结束当前事务，自行决定是否重试整个事务。
+	ErrUpsertIncomplete = errors.New("upsert: 重做 3 次后落库行数仍不足")
+	// ErrInsertIgnoreIncomplete 表示一批只插入的行里仍有 key 不在表里：达梦上重做 3 次后仍如此，或者
+	// MySQL 与 openGauss 把撞到 Key 以外唯一键的行静默跳过了。处理方式同 ErrUpsertIncomplete。
+	// 遇到撞到 Key 以外唯一键的行时，其余四个数据库返回驱动的唯一键冲突错误。
+	ErrInsertIgnoreIncomplete = errors.New("insert ignore: 重做 3 次后仍有 key 的行不在表里")
 )
 
 // 六个数据库因唯一约束（含主键）被违反而拒绝写入时，驱动错误里的错误码。

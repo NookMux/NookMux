@@ -9,7 +9,6 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"gorm.io/gorm"
 	"sync"
 	"time"
 )
@@ -397,7 +396,7 @@ func saveQuotaData(quotaData *QuotaData) error {
 	existing := &QuotaData{}
 	err := dbstore.DB.Table("quota_data").Where(quotaDataRowCondition, args...).First(existing).Error
 	switch {
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	case errors.Is(err, dbstore.ErrNotFound):
 		if err := dbstore.DB.Table("quota_data").Create(quotaData).Error; err != nil {
 			return fmt.Errorf("插入 quota_data 失败: %w", err)
 		}
@@ -412,10 +411,10 @@ func saveQuotaData(quotaData *QuotaData) error {
 // increaseQuotaData 把一行缓存的计数累加到 id 对应的 quota_data 行上。
 func increaseQuotaData(id int, quotaData *QuotaData) error {
 	err := dbstore.DB.Table("quota_data").Where("id = ?", id).Updates(map[string]any{
-		"count":      gorm.Expr("count + ?", quotaData.Count),
-		"quota":      gorm.Expr("quota + ?", quotaData.Quota),
-		"token_used": gorm.Expr("token_used + ?", quotaData.TokenUsed),
-		"fail_count": gorm.Expr("fail_count + ?", quotaData.FailCount),
+		"count":      dbstore.Expr("count + ?", quotaData.Count),
+		"quota":      dbstore.Expr("quota + ?", quotaData.Quota),
+		"token_used": dbstore.Expr("token_used + ?", quotaData.TokenUsed),
+		"fail_count": dbstore.Expr("fail_count + ?", quotaData.FailCount),
 	}).Error
 	if err != nil {
 		return fmt.Errorf("累加 quota_data 行 %d 失败: %w", id, err)
@@ -427,7 +426,7 @@ const quotaDataAggregateSelect = "model_name, sum(count) as count, sum(quota) as
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
-	err = dbstore.DB.Table("quota_data").
+	err = dbstore.DB.DB.Table("quota_data").
 		Select(quotaDataAggregateSelect).
 		Where("username = ? and created_at >= ? and created_at <= ?", username, startTime, endTime).
 		Group("model_name, created_at").
@@ -437,7 +436,7 @@ func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (qu
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
-	err = dbstore.DB.Table("quota_data").
+	err = dbstore.DB.DB.Table("quota_data").
 		Select(quotaDataAggregateSelect).
 		Where("user_id = ? and created_at >= ? and created_at <= ?", userId, startTime, endTime).
 		Group("model_name, created_at").
@@ -447,7 +446,7 @@ func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData
 
 func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
-	err = dbstore.DB.Table("quota_data").
+	err = dbstore.DB.DB.Table("quota_data").
 		Select("username, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(fail_count) as fail_count").
 		Where("created_at >= ? and created_at <= ?", startTime, endTime).
 		Group("username, created_at").
@@ -516,7 +515,7 @@ func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaDat
 	// 从quota_data表中查询数据
 	// only select model_name, sum(count) as count, sum(quota) as quota, model_name, created_at from quota_data group by model_name, created_at;
 	//err = DB.Table("quota_data").Where("created_at >= ? and created_at <= ?", startTime, endTime).Find(&quotaDatas).Error
-	err = dbstore.DB.Table("quota_data").Select(quotaDataAggregateSelect).Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name, created_at").Find(&quotaDatas).Error
+	err = dbstore.DB.DB.Table("quota_data").Select(quotaDataAggregateSelect).Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name, created_at").Find(&quotaDatas).Error
 	return quotaDatas, err
 }
 
@@ -557,14 +556,14 @@ func GetAllQuotaStat(startTime int64, endTime int64) (QuotaStat, error) {
 
 // DeleteQuotaDataInRange 删除 created_at 在 [startTimestamp, endTimestamp] 区间内的
 // quota_data 聚合行，返回删除的行数。startTimestamp 为 0 表示不限下界，endTimestamp 为 0
-// 表示不限上界；两者都为 0 时没有删除范围，返回 gorm.ErrMissingWhereClause。
+// 表示不限上界；两者都为 0 时没有删除范围，返回 dbstore.ErrMissingWhereClause。
 // limit 是每条语句最多删除的行数（小于等于 0 时取 100）：按主键分批、
 // 循环到区间内的聚合行清空为止，各批自行提交；中途出错时返回已删除的行数与错误。
 // 全部删除后清空用户分析内存缓存，保证统计口径与库内数据一致。
 // 基于 quota_data 的排行榜缓存（domain/rankings）由调用方负责失效。
 func DeleteQuotaDataInRange(ctx context.Context, startTimestamp, endTimestamp int64, limit int) (int64, error) {
 	if startTimestamp <= 0 && endTimestamp <= 0 {
-		return 0, gorm.ErrMissingWhereClause
+		return 0, dbstore.ErrMissingWhereClause
 	}
 	if limit <= 0 {
 		limit = 100
@@ -576,7 +575,7 @@ func DeleteQuotaDataInRange(ctx context.Context, startTimestamp, endTimestamp in
 	if endTimestamp > 0 {
 		tx = tx.Where("created_at <= ?", endTimestamp)
 	}
-	deleted, err := dbstore.DeleteInBatches(tx, limit)
+	deleted, err := tx.DeleteInBatches(limit)
 	if err != nil {
 		return deleted, err
 	}
@@ -619,7 +618,7 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 
 	// 成功请求（type = 2）：按维度与小时桶聚合次数、额度与 token。
 	var successRows []quotaAggRow
-	err := dbstore.LOG_DB.Table("logs").
+	err := dbstore.LOG_DB.DB.Table("logs").
 		Select(fmt.Sprintf("user_id, username, model_name, platform, %s as created_at, count(*) as count, sum(quota) as quota, sum(prompt_tokens + completion_tokens) as token_used", bucketExpr)).
 		Where("type = 2 and created_at >= ? and created_at <= ?", startTime, endTime).
 		Group(groupDims).
@@ -630,7 +629,7 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 
 	// 失败请求（type = 5）：仅聚合次数。
 	var failRows []quotaAggRow
-	err = dbstore.LOG_DB.Table("logs").
+	err = dbstore.LOG_DB.DB.Table("logs").
 		Select(fmt.Sprintf("user_id, username, model_name, platform, %s as created_at, count(*) as count", bucketExpr)).
 		Where("type = 5 and created_at >= ? and created_at <= ?", startTime, endTime).
 		Group(groupDims).
@@ -695,9 +694,8 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 
 	// 事务保护：先删后插，删除与插入同一个事务；删除按主键分批，每条语句最多删
 	// DefaultDeleteBatchSize 行，各批都落在这个事务里，随它一起提交或回滚。
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
-		scope := tx.Model(&QuotaData{}).Where("created_at >= ? and created_at <= ?", startTime, endTime)
-		if _, err := dbstore.DeleteInBatches(scope, dbstore.DefaultDeleteBatchSize); err != nil {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
+		if _, err := tx.Model(&QuotaData{}).Where("created_at >= ? and created_at <= ?", startTime, endTime).DeleteInBatches(dbstore.DefaultDeleteBatchSize); err != nil {
 			return fmt.Errorf("删除旧 quota_data 失败: %w", err)
 		}
 		if len(batch) > 0 {

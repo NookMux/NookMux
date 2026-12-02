@@ -201,7 +201,7 @@ func TestCopyTableKeepsNullZeroAndDefaultValues(t *testing.T) {
 	)
 	want := readCopyExactRows(t, src, "copy_exact_test_rows", "id")
 
-	copied, total, err := copyTable[copyExactTestRow](context.Background(), src, dst, copyTableOptions{BatchSize: 2}, nil)
+	copied, total, err := copyTable[copyExactTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil)
 	if err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestCopyTableSerializerColumnFollowsModelValues(t *testing.T) {
 		map[string]any{"id": 5, "notes": `["a","b"]`},
 	)
 
-	if _, _, err := copyTable[copyExactTestRow](context.Background(), src, dst, copyTableOptions{}, nil); err != nil {
+	if _, _, err := copyTable[copyExactTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{}, nil); err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
 	want := []any{nil, nil, nil, "[]", `["a","b"]`}
@@ -251,7 +251,7 @@ func TestCopyTableCompositePrimaryKeyAcrossBatches(t *testing.T) {
 	const order = "`group`,`model`,`channel_id`"
 	want := readCopyExactRows(t, src, "copy_exact_composite_rows", order)
 
-	copied, total, err := copyTable[copyExactCompositeRow](context.Background(), src, dst, copyTableOptions{BatchSize: 2}, nil)
+	copied, total, err := copyTable[copyExactCompositeRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil)
 	if err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestCopyTableKeepsNullAndEmptyStringInUniqueColumn(t *testing.T) {
 	)
 	want := readCopyExactRows(t, src, "copy_exact_unique_rows", "id")
 
-	copied, total, err := copyTable[copyExactUniqueRow](context.Background(), src, dst, copyTableOptions{BatchSize: 2}, nil)
+	copied, total, err := copyTable[copyExactUniqueRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil)
 	if err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
@@ -295,7 +295,7 @@ func TestCopyTableKeepsEmptyBlobAndNull(t *testing.T) {
 	)
 	want := readCopyExactRows(t, src, "copy_exact_blob_rows", "id")
 
-	if _, _, err := copyTable[copyExactBlobRow](context.Background(), src, dst, copyTableOptions{BatchSize: 2}, nil); err != nil {
+	if _, _, err := copyTable[copyExactBlobRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil); err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
 	assertCopyExactEqual(t, "copy_exact_blob_rows", want, readCopyExactRows(t, dst, "copy_exact_blob_rows", "id"))
@@ -328,7 +328,7 @@ func TestCopyBatchWritesEmptyBlobReadAsZero(t *testing.T) {
 		{Model: copyExactBlobRow{ID: 9, Data: nil, Thumb: nil}},
 		{Model: copyExactBlobRow{ID: 10, Data: []byte{7}, Thumb: nil}, NullMask: bits["thumb"]},
 	}
-	if err := copyBatch(context.Background(), dst, stmt.Schema, probe, rows, 100); err != nil {
+	if err := copyBatch(context.Background(), copyTestHandle(dst), stmt.Schema, probe, rows, 100); err != nil {
 		t.Fatalf("copyBatch: %v", err)
 	}
 	got := readCopyExactRows(t, dst, "copy_exact_blob_rows", "id")
@@ -360,7 +360,7 @@ func TestCopyTableFailsWhenRowCountDiffers(t *testing.T) {
 		map[string]any{"id": 3},
 	)
 	removed := false
-	_, _, err := copyTable[copyExactTestRow](context.Background(), src, dst, copyTableOptions{}, func(done, total int64) {
+	_, _, err := copyTable[copyExactTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{}, func(done, total int64) {
 		// 拷贝结束后目标库少了一行软删行，模拟两边行数不一致。
 		if !removed && done == total {
 			removed = true
@@ -407,7 +407,7 @@ func TestCopyTableClearDstOnEmptySource(t *testing.T) {
 	src, dst := openCopyExactTestDB[copyExactTestRow](t)
 	insertCopyExactRows[copyExactTestRow](t, dst, map[string]any{"id": 90}, map[string]any{"id": 91})
 
-	copied, total, err := copyTable[copyExactTestRow](context.Background(), src, dst, copyTableOptions{ClearDst: true}, nil)
+	copied, total, err := copyTable[copyExactTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{ClearDst: true}, nil)
 	if err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}

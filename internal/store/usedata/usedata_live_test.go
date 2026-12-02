@@ -44,7 +44,7 @@ func bootQuotaDataStore(t *testing.T) {
 // 结构体里带 default 标签的零值替换成默认值，写入的数据会失真。也不走 CreateInBatches：
 // 模型带默认值列、数据库支持 RETURNING 时，它把回填的主键行追加进批次切片，覆盖调用方
 // 切片里下一批的数据。
-func insertRows(t *testing.T, handle *gorm.DB, model any, rows []map[string]any) {
+func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
 	t.Helper()
 	for i, row := range rows {
 		if err := handle.Model(model).Create(row).Error; err != nil {
@@ -367,7 +367,7 @@ func (r *statementRows) take() []int64 {
 
 // recordStatementRows 在 handle 上记录针对 table 的每条 DELETE / UPDATE 语句影响的行数，
 // 供断言单条语句影响的行数不超过批大小（软删除模型的删除是一条 UPDATE）。
-func recordStatementRows(t *testing.T, handle *gorm.DB, table string) *statementRows {
+func recordStatementRows(t *testing.T, handle *dbstore.Handle, table string) *statementRows {
 	t.Helper()
 	recorded := &statementRows{}
 	record := func(tx *gorm.DB) {

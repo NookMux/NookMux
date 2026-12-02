@@ -7,7 +7,6 @@ import (
 	"github.com/NookMux/NookMux/internal/domain/shared"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
-	"gorm.io/gorm"
 	"time"
 )
 
@@ -56,7 +55,7 @@ func NewSetupRecord(version string, initializedAt int64) Setup {
 //   - 并发实例的占位插入因主键冲突失败，事务回滚后按已初始化返回；
 //   - root 用户创建失败时整个事务回滚，不会出现"已初始化但无 root"的中间态。
 func InitializeSetup(rootUser *userstore.User, setup Setup) error {
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tx.Create(&setup).Error; err != nil {
 			return err
 		}

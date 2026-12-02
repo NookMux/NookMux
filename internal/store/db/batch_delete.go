@@ -17,18 +17,18 @@ const DefaultDeleteBatchSize = 100
 // 这些行对查询可见、对删除不生效，例如可重复读事务里被并发软删除的行。
 var ErrDeleteStalled = errors.New("按主键分批删除无法推进：上一批未被删除的主键再次被选中")
 
-// DeleteBatch 删除一批：按 query 的条件取至多 batchSize 行的主键，再按主键（附带原
-// 条件）删除，返回实际删除的行数。范围内不足一批时全部删除，其余行不受影响。
+// DeleteBatch 只删一批：按 h 上的条件取至多 batchSize 行的主键，再按主键（附带原条件）
+// 删除，返回实际删除的行数。范围内不足一批时全部删除，其余行不受影响。
 //
-// query 是尚未执行的查询：用 Model 指定模型、Where 给出条件，可用 Order 决定这一批
-// 取哪些行；连接（事务句柄）、上下文与 Unscoped 随 query 传入。条件整体成组，与主键
+// h 是尚未执行的查询：用 Model 指定模型、Where 给出条件，可用 Order 决定这一批
+// 取哪些行；连接（事务句柄）、上下文与 Unscoped 都取自 h。条件整体成组，与主键
 // 列表按 AND 合并，条件内部的或关系不扩散到这一批之外。
-// 条件只能经 Where 给出：查询里出现 Where、Order 以外的子句（Limit、Group 等）、
-// Select / Omit / Distinct / Preload / Scope 时直接报错，不触库。
-// 删除的表由 Model 决定，查询里带 Table 时同样直接报错。
+// 没有条件返回 ErrMissingWhereClause。条件只能经 Where 给出：查询里出现 Where、Order
+// 以外的子句（Limit、Group 等）、Select / Omit / Distinct / Preload / Scope 时直接报错，
+// 不触库。删除的表由 Model 决定，查询里带 Table 时同样直接报错。
 // 模型带软删除字段时删除是软删除。只支持单列主键，复合主键同样直接报错。
-func DeleteBatch(query *gorm.DB, batchSize int) (int64, error) {
-	deleter, err := newBatchDeleter(query, batchSize)
+func (h *Handle) DeleteBatch(batchSize int) (int64, error) {
+	deleter, err := newBatchDeleter(h.gormDB(), batchSize)
 	if err != nil {
 		return 0, err
 	}
@@ -39,14 +39,15 @@ func DeleteBatch(query *gorm.DB, batchSize int) (int64, error) {
 	return deleter.deleteKeys(keys)
 }
 
-// DeleteInBatches 循环 DeleteBatch，直到 query 条件范围内的行全部删除，返回删除的
-// 总行数。任何一条语句最多动 batchSize 行，范围内的行再多也不会合并成一个大事务。
+// DeleteInBatches 按主键分批删除「在 h 上拼好的查询」命中的全部行，返回删除的总行数。
+// 任何一条语句最多动 batchSize 行，范围内的行再多也不会合并成一个大事务。入参的校验
+// 同 DeleteBatch。
 //
-// query 带事务句柄时各批都在该事务里执行，供需要与后续写入保持原子的调用方使用；
+// h 带事务句柄时各批都在该事务里执行，供需要与后续写入保持原子的调用方使用；
 // 否则每批各自提交。中途出错（含上下文取消）时返回已删除的行数与错误，已提交的
 // 批次不回滚。
-func DeleteInBatches(query *gorm.DB, batchSize int) (int64, error) {
-	deleter, err := newBatchDeleter(query, batchSize)
+func (h *Handle) DeleteInBatches(batchSize int) (int64, error) {
+	deleter, err := newBatchDeleter(h.gormDB(), batchSize)
 	if err != nil {
 		return 0, err
 	}
@@ -136,7 +137,7 @@ func newBatchDeleter(query *gorm.DB, batchSize int) (*batchDeleter, error) {
 	}
 	conditions, ok := stmt.Clauses["WHERE"].Expression.(clause.Where)
 	if !ok || len(conditions.Exprs) == 0 {
-		return nil, gorm.ErrMissingWhereClause
+		return nil, ErrMissingWhereClause
 	}
 
 	modelValue := reflect.Indirect(reflect.ValueOf(stmt.Model))

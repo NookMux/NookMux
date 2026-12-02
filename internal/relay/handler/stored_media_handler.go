@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/NookMux/NookMux/internal/relay/core"
+	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/stored_media"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"net/http"
 	"strings"
 )
@@ -40,7 +40,7 @@ func relayStoredMedia(c *gin.Context, mediaType string, sigScope string, notFoun
 
 	m, err := storedmediastore.GetStoredMediaByID(c.Request.Context(), id)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{
 				"error": notFoundErr,
 			})

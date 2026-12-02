@@ -15,7 +15,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"io"
 	"math/rand"
 	"net"
@@ -499,7 +498,7 @@ func SyncUpstreamModels(c *gin.Context) {
 			}
 
 			// 应用字段覆盖（事务）
-			err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+			err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 				needUpdate := false
 				if containsField(ow.Fields, "icon") {
 					local.Icon = up.Icon

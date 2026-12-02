@@ -10,6 +10,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/i18n"
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/user"
@@ -172,7 +173,7 @@ func requireSameDBError(t *testing.T, err error, labelKey string) {
 // 表时判为空库；只建了一部分表时，尚未建出的表不算有数据，有数据的表才让检查不通过。
 func TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt(t *testing.T) {
 	ctx := context.Background()
-	fresh := openTargetEmptyTestDB(t, "fresh", func(*gorm.DB) error { return nil })
+	fresh := openTargetEmptyTestDB(t, "fresh", func(*dbstore.Handle) error { return nil })
 	if err := ensureTargetMainDBEmptyOrForce(ctx, fresh, false); err != nil {
 		t.Errorf("尚未建表的目标主库应判为空库，得到 %v", err)
 	}
@@ -180,7 +181,7 @@ func TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt(t *testing.T) {
 		t.Errorf("尚未建表的目标日志库应判为空库，得到 %v", err)
 	}
 
-	partial := openTargetEmptyTestDB(t, "partial", func(db *gorm.DB) error {
+	partial := openTargetEmptyTestDB(t, "partial", func(db *dbstore.Handle) error {
 		return db.AutoMigrate(&logstore.Log{}, &passkeystore.PasskeyCredential{})
 	})
 	if err := ensureTargetLogDBEmptyOrForce(ctx, partial, false); err != nil {
@@ -199,19 +200,19 @@ func TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt(t *testing.T) {
 // 空库，建图补齐全部的表与索引，原有数据保留。
 func TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	ctx := context.Background()
-	target := openTargetEmptyTestDB(t, "main", func(db *gorm.DB) error {
+	target := openTargetEmptyTestDB(t, "main", func(db *dbstore.Handle) error {
 		return db.AutoMigrate(&userstore.User{}, &logstore.Log{})
 	})
 	seedGuardRows(t, target, &userstore.User{}, 3)
 	armIndexTrigger(t, target, &userstore.User{}, "idx_users_created_at")
 	before := snapshotTarget(t, target, mainDBModels())
 
-	err := readyTargetMainDB(ctx, target, false)
+	err := readyTargetMainDB(ctx, copyTestHandle(target), false)
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users")
 	requireSameSnapshot(t, "目标主库", before, snapshotTarget(t, target, mainDBModels()))
 
-	if err := readyTargetMainDB(ctx, target, true); err != nil {
+	if err := readyTargetMainDB(ctx, copyTestHandle(target), true); err != nil {
 		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 	}
 	for _, model := range mainDBModels() {
@@ -234,12 +235,12 @@ func TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	models := []any{&logstore.Log{}}
 	before := snapshotTarget(t, target, models)
 
-	err := readyTargetLogDB(ctx, target, false)
+	err := readyTargetLogDB(ctx, copyTestHandle(target), false)
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetLogNotEmpty, "logs")
 	requireSameSnapshot(t, "目标日志库", before, snapshotTarget(t, target, models))
 
-	if err := readyTargetLogDB(ctx, target, true); err != nil {
+	if err := readyTargetLogDB(ctx, copyTestHandle(target), true); err != nil {
 		t.Fatalf("带 Force 时目标日志库就绪失败: %v", err)
 	}
 	assertIndexesComplete(t, target, &logstore.Log{})
@@ -252,7 +253,7 @@ func TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 // 检查、后建图：未带 Force 时非空的目标主库被拒绝，结构与数据不变。
 func TestSameTypeTargetRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	ctx := context.Background()
-	target := openTargetEmptyTestDB(t, "same-type-main", func(db *gorm.DB) error {
+	target := openTargetEmptyTestDB(t, "same-type-main", func(db *dbstore.Handle) error {
 		return db.AutoMigrate(&userstore.User{}, &logstore.Log{})
 	})
 	seedGuardRows(t, target, &userstore.User{}, 3)
@@ -261,14 +262,14 @@ func TestSameTypeTargetRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 
 	params := DBSameTypeMigrateStartParams{}
 	job := newDBSameTypeMigrateJob("", infradb.DatabaseTypeMySQL, params)
-	err := prepareSameTypeTargetMainDBAfterCheck(ctx, job, target, params)
+	err := prepareSameTypeTargetMainDBAfterCheck(ctx, job, copyTestHandle(target), params)
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users")
 	requireSameSnapshot(t, "目标主库", before, snapshotTarget(t, target, mainDBModels()))
 
 	forceParams := DBSameTypeMigrateStartParams{Force: true}
 	forceJob := newDBSameTypeMigrateJob("", infradb.DatabaseTypeMySQL, forceParams)
-	if err := prepareSameTypeTargetMainDBAfterCheck(ctx, forceJob, target, forceParams); err != nil {
+	if err := prepareSameTypeTargetMainDBAfterCheck(ctx, forceJob, copyTestHandle(target), forceParams); err != nil {
 		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 	}
 	for _, model := range mainDBModels() {
@@ -292,7 +293,7 @@ func TestCheckNotSameDBSkipsSQLiteSource(t *testing.T) {
 // TestCheckNotSameDBFailsWhenIdentityUnavailable 源库或目标库的连接标识取不到时拒绝继续，返回列出
 // 两侧原因的校验失败错误。这里让一个 SQLite 连接冒充 MySQL 连接，它的连接标识查询必然出错。
 func TestCheckNotSameDBFailsWhenIdentityUnavailable(t *testing.T) {
-	handle := openTargetEmptyTestDB(t, "identity", func(*gorm.DB) error { return nil })
+	handle := openTargetEmptyTestDB(t, "identity", func(*dbstore.Handle) error { return nil })
 	job := newDBPreMigrateJob("", infradb.DatabaseTypeMySQL, infradb.DatabaseTypeMySQL, DBPreMigrateStartParams{})
 
 	err := checkNotSameDB(job, handle, infradb.DatabaseTypeMySQL, handle, infradb.DatabaseTypeMySQL, i18n.MsgDBMigrateMainLabel)

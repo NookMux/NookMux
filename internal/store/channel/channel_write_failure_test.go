@@ -49,7 +49,7 @@ func TestChannelSideWritesReportDatabaseFailure(t *testing.T) {
 }
 
 // failChannelReads 让 handle 上对 channels 表的读取在执行前即以 injected 失败，返回解除注入的函数。
-func failChannelReads(t *testing.T, handle *gorm.DB, injected error) func() {
+func failChannelReads(t *testing.T, handle *dbstore.Handle, injected error) func() {
 	t.Helper()
 
 	const callback = "test:fail_channel_reads"

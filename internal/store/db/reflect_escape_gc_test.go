@@ -32,6 +32,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -186,7 +187,7 @@ func (escapeProbeRow) TableName() string { return "escape_probe_rows" }
 // 经 CreateExact 插入。
 //
 //go:noinline
-func escapeProbeInsertSlice(db *gorm.DB, i int) error {
+func escapeProbeInsertSlice(handle *Handle, i int) error {
 	var b [24]byte
 	escapeProbeFill(b[:], i)
 	num := i
@@ -195,7 +196,7 @@ func escapeProbeInsertSlice(db *gorm.DB, i int) error {
 		{Id: int64(3*i + 1), Name: string(b[:]), Num: &num, Blob: b[:8], Note: &note, Status: 2},
 		{Id: int64(3*i + 2), Name: string(b[:12]), Num: &num, Blob: b[8:16]},
 	}
-	err := CreateExact(db, &rows)
+	err := handle.CreateExact(&rows)
 	runtime.KeepAlive(rows)
 	return err
 }
@@ -204,7 +205,7 @@ func escapeProbeInsertSlice(db *gorm.DB, i int) error {
 // CreateExactWithNulls 插入。
 //
 //go:noinline
-func escapeProbeInsertSliceWithNulls(db *gorm.DB, i int) error {
+func escapeProbeInsertSliceWithNulls(handle *Handle, i int) error {
 	var b [24]byte
 	escapeProbeFill(b[:], i)
 	num := i
@@ -214,7 +215,7 @@ func escapeProbeInsertSliceWithNulls(db *gorm.DB, i int) error {
 		{Id: int64(3*i + 2), Name: string(b[:12]), Num: &num, Blob: b[8:16], Note: &note},
 	}
 	nulls := []NullColumns{nil, {"num": {}, "note": {}, "blob": {}}}
-	err := CreateExactWithNulls(db, &rows, nulls)
+	err := handle.CreateExactWithNulls(&rows, nulls)
 	runtime.KeepAlive(rows)
 	return err
 }
@@ -222,12 +223,12 @@ func escapeProbeInsertSliceWithNulls(db *gorm.DB, i int) error {
 // escapeProbeInsertStruct 在栈上拼出单个结构体与里面的临时值，经 CreateExact 插入。
 //
 //go:noinline
-func escapeProbeInsertStruct(db *gorm.DB, i int) error {
+func escapeProbeInsertStruct(handle *Handle, i int) error {
 	var b [24]byte
 	escapeProbeFill(b[:], i)
 	num := i
 	row := escapeProbeRow{Id: int64(3*i + 3), Name: string(b[:]), Num: &num, Blob: b[:16], Status: 3}
-	err := CreateExact(db, &row)
+	err := handle.CreateExact(&row)
 	runtime.KeepAlive(row)
 	return err
 }
@@ -237,17 +238,18 @@ func escapeProbeInsertStruct(db *gorm.DB, i int) error {
 // 各列取值之后、生成 INSERT 之前执行。
 func TestCreateExactStackInputGCProbe(t *testing.T) {
 	db := openEscapeProbeDB(t, &escapeProbeRow{})
+	handle := NewHandle(db, dialect.SQLite)
 	create := db.Callback().Create()
 	registerEscapeProbeChurn(t, create.Before("gorm:create"), create.Remove)
 
 	err := runEscapeProbe(func(i int) error {
 		switch i % 3 {
 		case 0:
-			return escapeProbeInsertStruct(db, i)
+			return escapeProbeInsertStruct(handle, i)
 		case 1:
-			return escapeProbeInsertSlice(db, i)
+			return escapeProbeInsertSlice(handle, i)
 		default:
-			return escapeProbeInsertSliceWithNulls(db, i)
+			return escapeProbeInsertSliceWithNulls(handle, i)
 		}
 	})
 	if err != nil {
@@ -318,7 +320,7 @@ func (escapeProbeTextKeyRow) TableName() string { return "escape_probe_text_key_
 // 并写入，再经 DeleteBatch 与 DeleteInBatches 删除。删除的回调在主键被反射取出之后执行。
 //
 //go:noinline
-func escapeProbeDelete(db *gorm.DB, i int) error {
+func escapeProbeDelete(handle *Handle, i int) error {
 	var b [24]byte
 	escapeProbeFill(b[:], i)
 	prefix := string(b[:8])
@@ -327,20 +329,20 @@ func escapeProbeDelete(db *gorm.DB, i int) error {
 		{Key: prefix + "-b", Seq: i},
 		{Key: prefix + "-c", Seq: i},
 	}
-	if err := db.Create(&rows).Error; err != nil {
+	if err := handle.Create(&rows).Error; err != nil {
 		return err
 	}
-	query := func() *gorm.DB {
-		return db.Model(&escapeProbeTextKeyRow{}).Where("seq = ?", i)
+	query := func() *Handle {
+		return handle.Model(&escapeProbeTextKeyRow{}).Where("seq = ?", i)
 	}
-	deleted, err := DeleteBatch(query(), 2)
+	deleted, err := query().DeleteBatch(2)
 	if err != nil {
 		return err
 	}
 	if deleted != 2 {
 		return fmt.Errorf("DeleteBatch 删除了 %d 行, want 2 行", deleted)
 	}
-	deleted, err = DeleteInBatches(query(), 2)
+	deleted, err = query().DeleteInBatches(2)
 	if err != nil {
 		return err
 	}
@@ -354,10 +356,11 @@ func escapeProbeDelete(db *gorm.DB, i int) error {
 // DeleteInBatches 按主键分批删除。选出的主键留在删除语句的条件里，直到删除的回调执行。
 func TestDeleteBatchKeysGCProbe(t *testing.T) {
 	db := openEscapeProbeDB(t, &escapeProbeTextKeyRow{})
+	handle := NewHandle(db, dialect.SQLite)
 	del := db.Callback().Delete()
 	registerEscapeProbeChurn(t, del.Before("gorm:delete"), del.Remove)
 
-	if err := runEscapeProbe(func(i int) error { return escapeProbeDelete(db, i) }); err != nil {
+	if err := runEscapeProbe(func(i int) error { return escapeProbeDelete(handle, i) }); err != nil {
 		t.Fatalf("探针: %v", err)
 	}
 

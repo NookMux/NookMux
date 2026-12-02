@@ -249,7 +249,7 @@ func GetUserIdByAffCode(affCode string) (int, error) {
 // HardDeleteUserByIdTx 在事务内硬删除用户行。认证数据（API 令牌、2FA、
 // passkey）的同步清除由调用方在同一事务内编排，保证用户行与全部凭据
 // 原子消失，消除 SQLite 复用 rowid 部署下孤儿凭据被新用户继承的风险。
-func HardDeleteUserByIdTx(tx *gorm.DB, id int) error {
+func HardDeleteUserByIdTx(tx *dbstore.Handle, id int) error {
 	if id == 0 {
 		return errors.New("id 为空！")
 	}
@@ -260,11 +260,11 @@ func HardDeleteUserByIdTx(tx *gorm.DB, id int) error {
 // 邀请剩余额度与邀请历史额度，由邀请人自行划转为余额。三个列在同一条 UPDATE 里原子
 // 累加：读-改-写整行保存会在并发注册下丢失更新，并把陈旧快照的其余列一并写回。
 // 邀请人不存在时返回 MsgUserInviterNotFound。
-func inviteUserTx(tx *gorm.DB, inviterId int, reward int) error {
+func inviteUserTx(tx *dbstore.Handle, inviterId int, reward int) error {
 	updates := map[string]interface{}{
-		"aff_count":   gorm.Expr("aff_count + 1"),
-		"aff_quota":   gorm.Expr("aff_quota + ?", reward),
-		"aff_history": gorm.Expr("aff_history + ?", reward),
+		"aff_count":   dbstore.Expr("aff_count + 1"),
+		"aff_quota":   dbstore.Expr("aff_quota + ?", reward),
+		"aff_history": dbstore.Expr("aff_history + ?", reward),
 	}
 	result := tx.Model(&User{}).Where("id = ?", inviterId).Updates(updates)
 	if result.Error != nil {
@@ -332,7 +332,7 @@ func currentRegistrationRewards() RegistrationRewards {
 }
 
 // grantInviteeBonusTx 在 tx 内给使用邀请码注册的新用户 userId 发放邀请码赠送。
-func (rewards RegistrationRewards) grantInviteeBonusTx(tx *gorm.DB, userId int) error {
+func (rewards RegistrationRewards) grantInviteeBonusTx(tx *dbstore.Handle, userId int) error {
 	if rewards.forInvitee <= 0 {
 		return nil
 	}
@@ -343,7 +343,7 @@ func (rewards RegistrationRewards) grantInviteeBonusTx(tx *gorm.DB, userId int) 
 }
 
 // grantInviterRewardTx 在 tx 内给邀请人 inviterId 记一次邀请并发放邀请奖励。
-func (rewards RegistrationRewards) grantInviterRewardTx(tx *gorm.DB, inviterId int) error {
+func (rewards RegistrationRewards) grantInviterRewardTx(tx *dbstore.Handle, inviterId int) error {
 	if rewards.forInviter <= 0 {
 		return nil
 	}
@@ -354,7 +354,7 @@ func (rewards RegistrationRewards) grantInviterRewardTx(tx *gorm.DB, inviterId i
 }
 
 // grantTx 在 tx 内发放带邀请码注册的两笔赠送：先邀请码赠送，再邀请奖励；没有邀请人时不发放。
-func (rewards RegistrationRewards) grantTx(tx *gorm.DB, userId int, inviterId int) error {
+func (rewards RegistrationRewards) grantTx(tx *dbstore.Handle, userId int, inviterId int) error {
 	if inviterId == 0 {
 		return nil
 	}
@@ -401,7 +401,7 @@ func (rewards RegistrationRewards) recordInviterRewardLog(inviterId int) {
 // 不留下缺少赠送的账号；赠送日志在事务提交之后写入。
 func (user *User) Insert(inviterId int) error {
 	var rewards RegistrationRewards
-	err := dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := user.InsertWithTx(tx, inviterId); err != nil {
 			return err
 		}
@@ -422,7 +422,7 @@ func (user *User) Insert(inviterId int) error {
 // InsertWithTx 在 tx 内写入用户行：口令做哈希，余额取新用户注册赠送，写入邀请码、邀请人与默认用户设置。
 // 本函数只写用户行：随建号一同生效的其它写入由调用方放进同一个事务，邀请码赠送与邀请奖励经
 // GrantRegistrationRewardsTx 发放。新用户的用户缓存在首次读取时按数据库快照建立，建号不触碰缓存。
-func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
+func (user *User) InsertWithTx(tx *dbstore.Handle, inviterId int) error {
 	var err error
 	if user.Password != "" {
 		user.Password, err = security.Password2Hash(user.Password)
@@ -446,7 +446,7 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 // GrantRegistrationRewardsTx 在 tx 内发放带邀请码注册的两笔赠送：邀请码赠送归新用户 user，邀请奖励归邀请人
 // inviterId；没有邀请人时不发放。调用方把它与用户行放进同一个事务，任一步失败整体回滚。返回这次建号的
 // 注册赠送，事务提交之后经它的 RecordLogs 写下赠送日志。
-func (user *User) GrantRegistrationRewardsTx(tx *gorm.DB, inviterId int) (RegistrationRewards, error) {
+func (user *User) GrantRegistrationRewardsTx(tx *dbstore.Handle, inviterId int) (RegistrationRewards, error) {
 	rewards := currentRegistrationRewards()
 	// 新用户注册赠送的额度以写入用户行的值为准。
 	rewards.forNewUser = user.Quota
@@ -532,15 +532,15 @@ func UpdateUserSetting(userId int, setting shared.UserSetting) error {
 // BumpAuthVersionTx 在 tx 内递增用户 userId 的凭证版本号，不触碰缓存。改密、关闭 2FA、管理员
 // 重置口令等凭证变更与它放进同一个事务，任一步失败整体回滚。携带旧版本的既有会话在下一请求即被
 // 拒绝（authHelper 每请求比对），实现全端强制下线；事务提交之后由调用方失效该用户的缓存。
-func BumpAuthVersionTx(tx *gorm.DB, userId int) error {
+func BumpAuthVersionTx(tx *dbstore.Handle, userId int) error {
 	return tx.Model(&User{}).Where("id = ?", userId).
-		Update("auth_version", gorm.Expr("auth_version + 1")).Error
+		Update("auth_version", dbstore.Expr("auth_version + 1")).Error
 }
 
 // UpdateTx 在 tx 内写入用户自己的资料，updatePassword 为 true 时先把新口令做 bcrypt 哈希并一同写入，
 // 不触碰缓存。调用方把随这次写入一同生效的其它写入（改密时递增凭证版本号）放进同一个事务，用户缓存
 // 在事务提交之后由调用方失效。
-func (user *User) UpdateTx(tx *gorm.DB, updatePassword bool) error {
+func (user *User) UpdateTx(tx *dbstore.Handle, updatePassword bool) error {
 	var err error
 	if updatePassword {
 		user.Password, err = security.Password2Hash(user.Password)
@@ -566,7 +566,7 @@ func (user *User) UpdateTx(tx *gorm.DB, updatePassword bool) error {
 // updatePassword 为 true 时先把新口令做 bcrypt 哈希并一同写入。不触碰缓存；调用方把随这次写入
 // 一同生效的其它写入（重置口令时递增凭证版本号）放进同一个事务，用户缓存在事务提交之后由
 // 调用方失效。
-func (user *User) EditTx(tx *gorm.DB, updatePassword bool) error {
+func (user *User) EditTx(tx *dbstore.Handle, updatePassword bool) error {
 	var err error
 	if updatePassword {
 		user.Password, err = security.Password2Hash(user.Password)
@@ -596,7 +596,7 @@ func (user *User) EditTx(tx *gorm.DB, updatePassword bool) error {
 
 // SoftDeleteUserByIdTx 在 tx 内软删除用户行，不触碰缓存。调用方把随这次删除一同生效的其它写入放进
 // 同一个事务，缓存与令牌缓存在事务提交之后由调用方失效。
-func SoftDeleteUserByIdTx(tx *gorm.DB, id int) error {
+func SoftDeleteUserByIdTx(tx *dbstore.Handle, id int) error {
 	if id == 0 {
 		return errors.New("id 为空！")
 	}
@@ -746,7 +746,7 @@ func ResetUserPasswordByEmail(email string, password string) (int, error) {
 	}
 	// 写入新口令与递增凭证版本号在同一个事务里完成，任一步失败整体回滚；该账户的既有会话在
 	// 下一请求被拒绝。
-	err = dbstore.DB.Transaction(func(tx *gorm.DB) error {
+	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		if err := tx.Model(&User{}).Where("id = ?", user.Id).Update("password", hashedPassword).Error; err != nil {
 			return err
 		}
@@ -916,23 +916,23 @@ func IncreaseUserQuota(id int, quota int) (err error) {
 
 // IncreaseUserQuotaTx 在 tx 内把 quota 加到用户 id 的余额上，不触碰缓存：随这一次写入一同生效的其它写入
 // 由调用方放进同一个事务，配额缓存在事务提交之后由调用方维护。
-func IncreaseUserQuotaTx(tx *gorm.DB, id int, quota int) error {
+func IncreaseUserQuotaTx(tx *dbstore.Handle, id int, quota int) error {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
-	return tx.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota + ?", quota)).Error
+	return tx.Model(&User{}).Where("id = ?", id).Update("quota", dbstore.Expr("quota + ?", quota)).Error
 }
 
 // DecreaseUserQuotaTx 在 tx 内从用户 id 的余额扣减 quota，不触碰缓存。扣减是一条带余额条件的更新：余额不足时
 // 不落库并返回 ErrUserQuotaNotEnough，防止并发窗口内透支。随这一次写入一同生效的其它写入由调用方放进同一个
 // 事务，配额缓存在写入成功之后由调用方维护。
-func DecreaseUserQuotaTx(tx *gorm.DB, id int, quota int) error {
+func DecreaseUserQuotaTx(tx *dbstore.Handle, id int, quota int) error {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
 	result := tx.Model(&User{}).
 		Where("id = ? AND quota >= ?", id, quota).
-		Update("quota", gorm.Expr("quota - ?", quota))
+		Update("quota", dbstore.Expr("quota - ?", quota))
 	if result.Error != nil {
 		return result.Error
 	}
@@ -994,8 +994,8 @@ func UpdateUserUsedQuotaAndRequestCount(id int, quota int) {
 func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) {
 	err := dbstore.DB.Model(&User{}).Where("id = ?", id).Updates(
 		map[string]interface{}{
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"request_count": gorm.Expr("request_count + ?", count),
+			"used_quota":    dbstore.Expr("used_quota + ?", quota),
+			"request_count": dbstore.Expr("request_count + ?", count),
 		},
 	).Error
 	if err != nil {
@@ -1016,9 +1016,9 @@ func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, r
 
 	err := dbstore.DB.Model(&User{}).Where("id = ?", id).Updates(
 		map[string]interface{}{
-			"quota":         gorm.Expr("quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", usedQuota),
-			"request_count": gorm.Expr("request_count + ?", requestCount),
+			"quota":         dbstore.Expr("quota + ?", quota),
+			"used_quota":    dbstore.Expr("used_quota + ?", usedQuota),
+			"request_count": dbstore.Expr("request_count + ?", requestCount),
 		},
 	).Error
 	if err != nil {
@@ -1033,10 +1033,10 @@ func IncrementMediaConvertedCount(id int, imageCount int, videoCount int) {
 	}
 	updates := map[string]interface{}{}
 	if imageCount > 0 {
-		updates["image_converted_count"] = gorm.Expr("image_converted_count + ?", imageCount)
+		updates["image_converted_count"] = dbstore.Expr("image_converted_count + ?", imageCount)
 	}
 	if videoCount > 0 {
-		updates["video_converted_count"] = gorm.Expr("video_converted_count + ?", videoCount)
+		updates["video_converted_count"] = dbstore.Expr("video_converted_count + ?", videoCount)
 	}
 	err := dbstore.DB.Model(&User{}).Where("id = ?", id).Updates(updates).Error
 	if err != nil {

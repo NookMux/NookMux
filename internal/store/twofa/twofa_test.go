@@ -7,6 +7,7 @@ import (
 	"time"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
 	"github.com/glebarez/sqlite"
 	"github.com/pquerna/otp/totp"
@@ -45,7 +46,7 @@ func openTwoFAStoreTestDB(t *testing.T) {
 	if err := handle.AutoMigrate(&twofastore.TwoFA{}, &twofastore.TwoFABackupCode{}); err != nil {
 		t.Fatalf("建出 2FA 的两张表失败: %v", err)
 	}
-	dbstore.DB = handle
+	dbstore.DB = dbstore.NewHandle(handle, dialect.SQLite)
 	t.Cleanup(func() {
 		if sqlDB, err := handle.DB(); err == nil {
 			_ = sqlDB.Close()

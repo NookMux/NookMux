@@ -338,7 +338,7 @@ func cursorProbeCopy(name string, i int) (err error) {
 	}
 
 	var progress []int64
-	copied, total, err := copyTable[cursorProbeRow](context.Background(), src, dst,
+	copied, total, err := copyTable[cursorProbeRow](context.Background(), copyTestHandle(src), copyTestHandle(dst),
 		copyTableOptions{BatchSize: 2}, func(done, all int64) {
 			progress = append(progress, done)
 		})

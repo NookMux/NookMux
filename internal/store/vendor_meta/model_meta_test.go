@@ -9,6 +9,7 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
 // setupModelMetaTestDB 用内存 SQLite 建出模型元数据表，测试结束后复原 dbstore.DB。
@@ -30,7 +31,7 @@ func setupModelMetaTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&Model{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-	dbstore.DB = db
+	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
 }
 
 // TestModelInsertKeepsZeroStatus 新建 status / sync_official 为 0 的模型元数据，

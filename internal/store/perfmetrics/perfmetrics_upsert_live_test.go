@@ -80,7 +80,7 @@ func recordPerfTransactions(t *testing.T) *transactionStatementLog {
 // writeOnOwnConnection 在主库连接池的另一条连接上执行一条不改动任何行的写语句：它要拿到数据库
 // 的写锁才会执行。
 func writeOnOwnConnection() error {
-	sqlDB, err := dbstore.DB.DB()
+	sqlDB, err := dbstore.DB.SQLDB()
 	if err != nil {
 		return err
 	}
