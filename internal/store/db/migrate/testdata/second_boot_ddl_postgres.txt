@@ -1,0 +1,11 @@
+ALTER TABLE "redemptions" ALTER COLUMN "key" TYPE char(32) USING "key"::char(32)
+ALTER TABLE "stored_media" ALTER COLUMN "sha256" TYPE char(64) USING "sha256"::char(64)
+ALTER TABLE "users" ALTER COLUMN "access_token" TYPE char(32) USING "access_token"::char(32)
+DROP INDEX IF EXISTS "idx_models_model_name"
+DROP INDEX IF EXISTS "idx_passkey_credentials_user_id"
+DROP INDEX IF EXISTS "idx_prefill_groups_name"
+DROP INDEX IF EXISTS "idx_vendors_name"
+DROP INDEX IF EXISTS "uni_models_model_name"
+DROP INDEX IF EXISTS "uni_passkey_credentials_user_id"
+DROP INDEX IF EXISTS "uni_prefill_groups_name"
+DROP INDEX IF EXISTS "uni_vendors_name"
