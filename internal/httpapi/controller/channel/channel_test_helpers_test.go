@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
 	"github.com/NookMux/NookMux/internal/domain/shared"
+	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	"github.com/gin-gonic/gin"
 	"net/http/httptest"
@@ -91,6 +92,7 @@ func TestResponseHasChannelTestToolCall(t *testing.T) {
 }
 
 func TestValidateChannelTestResponseToolUnsupported(t *testing.T) {
+	testsupport.InitTranslations(t)
 	err := validateChannelTestResponse(
 		newChannelTestValidateContext(),
 		[]byte(`{"choices":[{"message":{"content":"hello"}}]}`),
@@ -99,8 +101,8 @@ func TestValidateChannelTestResponseToolUnsupported(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected tool validation failure")
 	}
-	if !strings.Contains(err.Error(), channelTestToolNotSupported) {
-		t.Fatalf("expected tool unsupported message, got %q", err.Error())
+	if want := testsupport.MessageOf(t, channelTestToolNotSupported); !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected tool unsupported message %q, got %q", want, err.Error())
 	}
 	if !strings.Contains(err.Error(), "hello") {
 		t.Fatalf("expected original AI text in error, got %q", err.Error())

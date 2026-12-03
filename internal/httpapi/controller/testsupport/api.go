@@ -91,14 +91,14 @@ func initI18n(t testing.TB) {
 	}
 }
 
-// MessageOf 用处理器同一套翻译机制渲染消息 key，得到响应 message 的期望值。
-func MessageOf(t testing.TB, key string) string {
+// MessageOf 用处理器同一套翻译机制渲染消息 key（args 是译文模板的数据），得到响应 message 的期望值。
+func MessageOf(t testing.TB, key string, args ...map[string]any) string {
 	t.Helper()
 
 	initI18n(t)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
-	return httpapi.TranslateMessage(c, key)
+	return httpapi.TranslateMessage(c, key, args...)
 }
 
 // AssertAPISuccess 断言响应为成功。

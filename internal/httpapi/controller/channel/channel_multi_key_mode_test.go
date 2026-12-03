@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
+	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	"github.com/NookMux/NookMux/internal/store/db"
@@ -88,6 +89,7 @@ func seedMultiKeyChannel(t *testing.T) {
 }
 
 func TestUpdateChannelRejectsInvalidMultiKeyMode(t *testing.T) {
+	testsupport.InitTranslations(t)
 	setupMultiKeyModeTestDB(t)
 	seedMultiKeyChannel(t)
 
@@ -96,8 +98,8 @@ func TestUpdateChannelRejectsInvalidMultiKeyMode(t *testing.T) {
 	if success {
 		t.Fatal("expected invalid multi_key_mode to be rejected")
 	}
-	if message != i18n.MsgChannelMultiKeyModeInvalid {
-		t.Fatalf("expected error key %q, got %q", i18n.MsgChannelMultiKeyModeInvalid, message)
+	if want := testsupport.MessageOf(t, i18n.MsgChannelMultiKeyModeInvalid, map[string]any{"Mode": "sticky"}); message != want {
+		t.Fatalf("expected error message %q, got %q", want, message)
 	}
 
 	reloaded, err := channelstore.GetChannelById(1, true)
@@ -132,6 +134,7 @@ func TestUpdateChannelSwitchesMultiKeyMode(t *testing.T) {
 }
 
 func TestAddChannelRejectsInvalidMultiKeyMode(t *testing.T) {
+	testsupport.InitTranslations(t)
 	setupMultiKeyModeTestDB(t)
 
 	for _, mode := range []string{"", "sticky", "RANDOM"} {
@@ -143,8 +146,8 @@ func TestAddChannelRejectsInvalidMultiKeyMode(t *testing.T) {
 		if success {
 			t.Fatalf("expected multi_to_single with multi_key_mode=%q to be rejected", mode)
 		}
-		if message != i18n.MsgChannelMultiKeyModeInvalid {
-			t.Fatalf("multi_key_mode=%q: expected error key %q, got %q", mode, i18n.MsgChannelMultiKeyModeInvalid, message)
+		if want := testsupport.MessageOf(t, i18n.MsgChannelMultiKeyModeInvalid, map[string]any{"Mode": mode}); message != want {
+			t.Fatalf("multi_key_mode=%q: expected error message %q, got %q", mode, want, message)
 		}
 	}
 
