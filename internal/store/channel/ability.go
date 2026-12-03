@@ -274,18 +274,18 @@ func (channel *Channel) updateAbilitiesTx(tx *dbstore.Handle) error {
 	return channel.addAbilitiesTx(tx)
 }
 
-// UpdateAbilityStatus 让渠道 channelId 的能力行启用（enabled 为 true）或停用，与渠道状态保持一致。
-func UpdateAbilityStatus(tx *dbstore.Handle, channelId int, enabled bool) error {
+// updateAbilityStatusTx 在调用方的事务 tx 里，让渠道 channelId 的能力行启用（enabled 为 true）或停用，与渠道状态保持一致。
+func updateAbilityStatusTx(tx *dbstore.Handle, channelId int, enabled bool) error {
 	return tx.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", enabled).Error
 }
 
-// UpdateAbilityStatusByTag 让标签 tag 下全部渠道的能力行启用或停用，与渠道状态保持一致。
-func UpdateAbilityStatusByTag(tx *dbstore.Handle, tag string, enabled bool) error {
+// updateAbilityStatusByTagTx 在调用方的事务 tx 里，让标签 tag 下全部渠道的能力行启用或停用，与渠道状态保持一致。
+func updateAbilityStatusByTagTx(tx *dbstore.Handle, tag string, enabled bool) error {
 	return tx.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", enabled).Error
 }
 
-// UpdateAbilityByTag 让标签 tag 下的能力行改挂到 newTag，与渠道的标签保持一致。
-func UpdateAbilityByTag(tx *dbstore.Handle, tag string, newTag *string) error {
+// updateAbilityByTagTx 在调用方的事务 tx 里，让标签 tag 下的能力行改挂到 newTag，与渠道的标签保持一致。
+func updateAbilityByTagTx(tx *dbstore.Handle, tag string, newTag *string) error {
 	ability := Ability{}
 	if newTag != nil {
 		ability.Tag = newTag

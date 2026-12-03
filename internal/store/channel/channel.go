@@ -839,7 +839,7 @@ func switchChannelStatusTx(tx *dbstore.Handle, channelId int, usingKey string, s
 		return false, fmt.Errorf("failed to save status of channel %d: %w", channelId, err)
 	}
 	if statusChanged {
-		if err := UpdateAbilityStatus(tx, channelId, channel.Status == common.ChannelStatusEnabled); err != nil {
+		if err := updateAbilityStatusTx(tx, channelId, channel.Status == common.ChannelStatusEnabled); err != nil {
 			return false, fmt.Errorf("failed to update abilities of channel %d: %w", channelId, err)
 		}
 	}
@@ -876,7 +876,7 @@ func setChannelsStatusByTag(tag string, status int) error {
 		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Update("status", status).Error; err != nil {
 			return err
 		}
-		return UpdateAbilityStatusByTag(tx, tag, status == common.ChannelStatusEnabled)
+		return updateAbilityStatusByTagTx(tx, tag, status == common.ChannelStatusEnabled)
 	})
 }
 
@@ -941,7 +941,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 		}
 		if !shouldReCreateAbilities {
 			// 模型与分组不变，能力行只跟随渠道改标签
-			if err := UpdateAbilityByTag(tx, tag, newTag); err != nil {
+			if err := updateAbilityByTagTx(tx, tag, newTag); err != nil {
 				return fmt.Errorf("failed to retag abilities of tag %s: %w", tag, err)
 			}
 		}

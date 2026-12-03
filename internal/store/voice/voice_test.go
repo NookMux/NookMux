@@ -132,6 +132,22 @@ func TestDeleteExpiredVoicePreviews_RequiresConnectedDB(t *testing.T) {
 	}
 }
 
+// TestResolveVoiceForTTS_RequiresConnectedDB 主库连接尚未建立时不解析音色：返回写明主库未连接的错误，
+// 不放行任何音色 ID。
+func TestResolveVoiceForTTS_RequiresConnectedDB(t *testing.T) {
+	oldDB := dbstore.DB
+	dbstore.DB = nil
+	t.Cleanup(func() { dbstore.DB = oldDB })
+
+	found, upstream, allowed, err := ResolveVoiceForTTS("voice-1")
+	if err == nil || !strings.Contains(err.Error(), "main database is not connected") {
+		t.Fatalf("没有主库连接时 ResolveVoiceForTTS = (%v, %q, %v, %v), want 写明主库未连接的错误", found, upstream, allowed, err)
+	}
+	if found || upstream != "" || allowed {
+		t.Fatalf("没有主库连接时 ResolveVoiceForTTS = (%v, %q, %v), want 未找到、不带上游音色 ID、不允许", found, upstream, allowed)
+	}
+}
+
 // TestConfirmVoice_AtomicTransitionAndActivation 验证确认定制（支付）时：
 //  1. preview -> created 流转成功；
 //  2. quota_cost 被写入；

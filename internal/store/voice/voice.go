@@ -225,18 +225,18 @@ func ListVoices(params VoiceListParams) (*VoiceListResult, error) {
 //   - allowed: 是否允许用于 TTS（仅当 Type=created 且 Allowed=true 时为 true）。
 //
 // 该函数是 relay 层校验的唯一入口，确保按原始音色 ID 查库，避免重定向 ID 绕过白名单。
+// 主库未连接时返回错误。
 func ResolveVoiceForTTS(voiceId string) (found bool, upstreamVoiceId string, allowed bool, err error) {
 	voiceId = strings.TrimSpace(voiceId)
 	if voiceId == "" {
 		return false, "", false, nil
 	}
-	// 防御：DB 未初始化（如单元测试）时放行原 ID，避免 nil panic。
 	if dbstore.DB == nil {
-		return false, voiceId, false, nil
+		return false, "", false, errors.New("resolve voice for tts: main database is not connected")
 	}
 	var voice Voice
 	if err := dbstore.DB.Select("voice_id, redirect_id, type, allowed").Where("voice_id = ?", voiceId).First(&voice).Error; err != nil {
-		if err == dbstore.ErrNotFound {
+		if errors.Is(err, dbstore.ErrNotFound) {
 			return false, "", false, nil
 		}
 		return false, "", false, err
