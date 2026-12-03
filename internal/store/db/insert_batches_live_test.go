@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
 )
@@ -269,4 +272,79 @@ func TestLiveInsertBatches(t *testing.T) {
 			t.Errorf("上下文取消之后库里的行数 = %d, %v, want 0", count, err)
 		}
 	})
+}
+
+// TestLiveInsertBatchesAppliesHandleClausesToEveryBatch 当前库上，在句柄上拼好的子句（OnConflict）对
+// InsertBatches 的每一批都生效。
+func TestLiveInsertBatchesAppliesHandleClausesToEveryBatch(t *testing.T) {
+	assertInsertBatchesAppliesHandleClausesToEveryBatch(t, openLiveHandle(t, &clauseConflictRow{}))
+}
+
+// insertBinds 记录 handle 上针对 table 的每条 INSERT 语句绑定的参数个数。
+type insertBinds struct {
+	mu    sync.Mutex
+	binds []int
+}
+
+// take 返回到目前为止记录到的参数个数，并清空记录。
+func (r *insertBinds) take() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	binds := r.binds
+	r.binds = nil
+	return binds
+}
+
+// recordInsertBinds 在 handle 上记录针对 table 的每条 INSERT 语句绑定的参数个数。
+func recordInsertBinds(t *testing.T, handle *dbstore.Handle, table string) *insertBinds {
+	t.Helper()
+	recorded := &insertBinds{}
+	record := func(tx *gorm.DB) {
+		if tx.Error != nil || tx.Statement.Table != table {
+			return
+		}
+		recorded.mu.Lock()
+		recorded.binds = append(recorded.binds, len(tx.Statement.Vars))
+		recorded.mu.Unlock()
+	}
+	if err := handle.Callback().Create().After("gorm:create").Register("dbstore_test:record_insert_binds:"+table, record); err != nil {
+		t.Fatalf("注册 INSERT 参数个数记录回调失败: %v", err)
+	}
+	return recorded
+}
+
+// TestLiveInsertBatchesKingbaseBindParams 金仓上方言的 MaxBindParams() 是 3000：65 列的模型每批
+// 不超过 3000 ÷ 65 = 46 行，每条 INSERT 绑定的参数个数等于行数乘以每行写入的列数、不超过 3000。批大小
+// 按模型的全部列数折算，略小于按实际绑定的参数个数折算的上限。记录每条 INSERT 的行数与耗时。
+func TestLiveInsertBatchesKingbaseBindParams(t *testing.T) {
+	if currentKind(t) != dialect.Kingbase {
+		t.Skipf("只在金仓上运行，当前是 %s", currentKind(t))
+	}
+	const columns = 65
+	handle := openLiveHandle(t, &WideRow{})
+	recorded := storetest.RecordCreatedRows(t, handle, "dbstore_wide_rows")
+	binds := recordInsertBinds(t, handle, "dbstore_wide_rows")
+	rows := make([]WideRow, 200)
+	start := time.Now()
+	if err := handle.InsertBatches(&rows); err != nil {
+		t.Fatalf("InsertBatches 失败: %v", err)
+	}
+	elapsed := time.Since(start)
+	sizes, counts := recorded.Take(), binds.take()
+	t.Logf("200 行插入耗时 %s，每条 INSERT 的行数 %v，绑定的参数个数 %v", elapsed, sizes, counts)
+	bindLimit := min(dbstore.MaxBindParams, handle.Dialect.MaxBindParams())
+	rowLimit := min(dbstore.MaxInsertRows, handle.Dialect.MaxInsertRows(), bindLimit/columns)
+	if got, want := sizes, insertBatchSizes(len(rows), rowLimit); !slices.Equal(got, want) {
+		t.Errorf("金仓方言 MaxBindParams() = %d，每条 INSERT 写入的行数 = %v, want %v",
+			handle.Dialect.MaxBindParams(), got, want)
+	}
+	if len(counts) != len(sizes) {
+		t.Fatalf("记录到的 INSERT = %d 条，参数个数的记录 = %d 条, want 条数相同", len(sizes), len(counts))
+	}
+	// 自增主键由数据库生成，每行绑定的是其余 columns-1 列。
+	for i, count := range counts {
+		if want := int(sizes[i]) * (columns - 1); count != want || count > bindLimit {
+			t.Errorf("第 %d 条 INSERT 绑定了 %d 个参数（%d 行）, want %d 个且不超过 %d", i+1, count, sizes[i], want, bindLimit)
+		}
+	}
 }

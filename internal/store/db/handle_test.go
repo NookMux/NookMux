@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -769,5 +770,74 @@ func TestHandleSessionKeepsDialectAndAppliesConfig(t *testing.T) {
 	}
 	if handle.DB.CreateBatchSize != 0 {
 		t.Errorf("Session 不应改动原句柄，原句柄的 CreateBatchSize = %d", handle.DB.CreateBatchSize)
+	}
+}
+
+// createHandleRow 在 handle 上以 map 行给 handleRow 的表写入一行 key。
+func createHandleRow(handle *dbstore.Handle, key string) error {
+	return handle.Model(&handleRow{}).Create(map[string]any{"key": key}).Error
+}
+
+// handleRowKeys 返回 handleRow 的表里全部行的 key，按 key 升序。
+func handleRowKeys(t *testing.T, handle *dbstore.Handle) []string {
+	t.Helper()
+	return pluckColumn(t, handle.Model(&handleRow{}), "key")
+}
+
+// TestHandleNestedTransactionUndoesOnlyInnerWrites 嵌套的 Transaction：内层返回错误时只撤销内层的写入，
+// 外层照常继续并提交；外层返回错误时，内层已经「提交」的写入一并撤销。
+func TestHandleNestedTransactionUndoesOnlyInnerWrites(t *testing.T) {
+	handle := openSQLiteHandle(t)
+	if err := handle.AutoMigrate(&handleRow{}); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	errInner := errors.New("内层回滚")
+	errOuter := errors.New("外层回滚")
+
+	err := handle.Transaction(func(tx *dbstore.Handle) error {
+		if err := createHandleRow(tx, "a"); err != nil {
+			return err
+		}
+		err := tx.Transaction(func(inner *dbstore.Handle) error {
+			if err := createHandleRow(inner, "b"); err != nil {
+				return err
+			}
+			if got := handleRowKeys(t, inner); !slices.Equal(got, []string{"a", "b"}) {
+				t.Errorf("内层事务里可见的行 = %q, want [a b]", got)
+			}
+			return errInner
+		})
+		if !errors.Is(err, errInner) {
+			t.Fatalf("内层 Transaction 的错误 = %v, want 内层的错误", err)
+		}
+		if err := createHandleRow(tx, "c"); err != nil {
+			return fmt.Errorf("内层回滚之后外层的写入失败: %w", err)
+		}
+		if got := handleRowKeys(t, tx); !slices.Equal(got, []string{"a", "c"}) {
+			t.Errorf("内层回滚之后外层事务里可见的行 = %q, want [a c]", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("外层 Transaction 失败: %v", err)
+	}
+	if got, want := handleRowKeys(t, handle), []string{"a", "c"}; !slices.Equal(got, want) {
+		t.Errorf("提交之后表里的 key = %q, want %q", got, want)
+	}
+
+	err = handle.Transaction(func(tx *dbstore.Handle) error {
+		if err := createHandleRow(tx, "d"); err != nil {
+			return err
+		}
+		if err := tx.Transaction(func(inner *dbstore.Handle) error { return createHandleRow(inner, "e") }); err != nil {
+			return err
+		}
+		return errOuter
+	})
+	if !errors.Is(err, errOuter) {
+		t.Fatalf("外层 Transaction 的错误 = %v, want 外层的错误", err)
+	}
+	if got, want := handleRowKeys(t, handle), []string{"a", "c"}; !slices.Equal(got, want) {
+		t.Errorf("外层回滚之后表里的 key = %q, want %q（内层的写入一并撤销）", got, want)
 	}
 }

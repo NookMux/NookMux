@@ -168,7 +168,7 @@ func TestLiveInsertIgnoreCompositeKeyVerifySegments(t *testing.T) {
 // TestLiveInsertIgnoreKeepsExistingRowsLockedOnMySQL InsertIgnore 返回之后批内 key 的既有行：MySQL 上被锁住直到
 // 调用方的事务结束，另一事务更新这一行要等它提交；PostgreSQL、openGauss、金仓、达梦上另一事务照常更新。
 // MySQL 上的锁由只插入语句取得，核对不增加锁；核对语句带 FOR UPDATE 是为了让核对成为当前读
-// （TestLiveReviewInsertIgnoreVerifyReadsCurrentRowsOnMySQL）。
+// （TestLiveInsertIgnoreVerifyReadsCurrentRowsOnMySQL）。
 func TestLiveInsertIgnoreKeepsExistingRowsLockedOnMySQL(t *testing.T) {
 	kind := currentKind(t)
 	if kind == dialect.SQLite {
@@ -438,5 +438,70 @@ func TestLiveInsertIgnoreMySQLAllowsAnotherUniqueColumn(t *testing.T) {
 	}
 	if got := countTable(t, handle, &keyedTaggedRow{}); got != 2 {
 		t.Errorf("表里有 %d 行, want 2 行", got)
+	}
+}
+
+// TestLiveInsertIgnoreVerifyReadsCurrentRowsOnMySQL 只适用于 MySQL。调用方的事务先做过一次普通读，
+// 可重复读的快照就此建立；之后另一个连接写入 key 并提交。调用方事务里的 InsertIgnore 跳过这一行，
+// 事后核对必须读到快照之后提交的这一行（当前读），返回 nil，既有行不被改写，其余行照常插入。
+// 核对若是不带 FOR UPDATE 的普通读，它只看得到快照，会把这一行报成缺失。
+func TestLiveInsertIgnoreVerifyReadsCurrentRowsOnMySQL(t *testing.T) {
+	if kind := currentKind(t); kind != dialect.MySQL {
+		t.Skipf("只适用于 MySQL，当前是 %s", kind)
+	}
+	handle := openKeyedLive(t)
+	holder := keyedBeginHeld(t, handle)
+	if got := countTable(t, holder.handle, &keyedRow{}); got != 0 {
+		t.Fatalf("开始时表里有 %d 行, want 0 行", got)
+	}
+	first := map[string]any{"key": "k1", "group": "g", "name": "first", "note": "first"}
+	insertKeyedRows(t, handle, first)
+	if got := countTable(t, holder.handle, &keyedRow{}); got != 0 {
+		t.Fatalf("调用方事务做过普通读之后，普通读看到的行数 = %d, want 0（快照里没有后来提交的行）", got)
+	}
+
+	rows := []keyedRow{newKeyedRow("k1", "ignored", "ignored", "ignored"), newKeyedRow("k2", "g2", "n2", "t2")}
+	if err := holder.handle.InsertIgnore(&rows, keyedKey); err != nil {
+		t.Fatalf("调用方事务里的 InsertIgnore 失败: %v", err)
+	}
+	holder.end(t, true)
+
+	want := append(keyedCreatedLines([]keyedRow{newKeyedRow("k1", "g", "first", "first")}),
+		keyedStoredLines([]keyedRow{newKeyedRow("k2", "g2", "n2", "t2")})...)
+	if got := loadKeyedLines(t, handle); !slices.Equal(got, want) {
+		t.Errorf("表里的行 = %q, want %q", got, want)
+	}
+}
+
+// TestLiveInsertIgnoreDamengBehindAnotherTransactionWritesOtherRows 只适用于达梦。只插入语句的批里
+// 有一行的 key 被另一个未提交的事务写入：对方提交时这一行不被改写、批里其余的行照常插入；对方回滚时
+// 这一行由本次写入。调用返回 nil。
+func TestLiveInsertIgnoreDamengBehindAnotherTransactionWritesOtherRows(t *testing.T) {
+	keyedOnlyDameng(t)
+	later := []keyedRow{newKeyedRow("k1", "ignored", "ignored", "ignored"), newKeyedRow("k2", "g2", "n2", "t2")}
+	for _, c := range []struct {
+		name   string
+		commit bool
+		want   []string
+	}{
+		{"对方事务回滚", false, keyedStoredLines([]keyedRow{newKeyedRow("k1", "ignored", "ignored", "ignored"), newKeyedRow("k2", "g2", "n2", "t2")})},
+		{"对方事务提交", true, append(keyedCreatedLines([]keyedRow{newKeyedRow("k1", "g", "first", "first")}), keyedStoredLines([]keyedRow{newKeyedRow("k2", "g2", "n2", "t2")})...)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			handle := openKeyedLive(t)
+			holder := keyedBeginHeld(t, handle)
+			if err := keyedCreateRow(holder.handle, "k1", "g", "first", "first"); err != nil {
+				t.Fatalf("持有者写入 k1 失败: %v", err)
+			}
+			out := keyedCallBehind(t, handle, holder, func() { holder.end(t, c.commit) }, func(h *dbstore.Handle) error {
+				return h.InsertIgnore(&later, keyedKey)
+			})
+			if out.err != nil {
+				t.Fatalf("只插入语句返回错误: %v", out.err)
+			}
+			if got := loadKeyedLines(t, handle); !slices.Equal(got, c.want) {
+				t.Errorf("表里的行 = %q, want %q", got, c.want)
+			}
+		})
 	}
 }

@@ -22,11 +22,11 @@ func keyedExtraKeys(got, want []string) []string {
 	return extra
 }
 
-// TestReviewKeyedWritesConcurrentCallsKeepTheirOwnRows 多个调用方并发 Upsert / InsertIgnore，各写一批互不
+// TestKeyedWritesConcurrentCallsKeepTheirOwnRows 多个调用方并发 Upsert / InsertIgnore，各写一批互不
 // 重叠的键：全部返回 nil 之后，表里的 key 必须精确等于各批写入的 key。库是内存里的 SQLite、连接池只有一个连接，
 // 数据库写入串行，触库之前的取值仍在各 goroutine 里并发进行。取值阶段是否串到了别的调用，每次都不一定，
 // 所以反复多轮。
-func TestReviewKeyedWritesConcurrentCallsKeepTheirOwnRows(t *testing.T) {
+func TestKeyedWritesConcurrentCallsKeepTheirOwnRows(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		run  func(h *dbstore.Handle, rows *[]keyedRow) error

@@ -6,10 +6,9 @@ import (
 	"testing"
 )
 
-// TestReviewEscapeToHeapReturnsOwnRows escapeToHeap 在多个调用方之间共享包级的 escapeSink：一个调用方
-// Store 之后、Load 之前，另一个调用方 Store 了，它取回的就是别人的 rows。每个 goroutine 反复调用并核对
-// 取回的是不是自己交进去的那个切片指针。
-func TestReviewEscapeToHeapReturnsOwnRows(t *testing.T) {
+// TestEscapeToHeapReturnsOwnRows escapeToHeap 每次调用各建一个 holder，存进包级的 escapeSink 之后经自己手里的
+// 指针取回，并发的调用取不回别人的 rows。每个 goroutine 反复调用并核对取回的是自己交进去的那个切片指针。
+func TestEscapeToHeapReturnsOwnRows(t *testing.T) {
 	const goroutines, rounds = 16, 200000
 	var mismatches atomic.Int64
 	var wg sync.WaitGroup

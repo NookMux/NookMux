@@ -745,3 +745,123 @@ func TestLiveUpsertErrorAbortsCallerTransactionOnPostgreSQL(t *testing.T) {
 func insertRowOf(handle *dbstore.Handle, model any, row map[string]any) error {
 	return handle.Model(model).Create(row).Error
 }
+
+// TestLiveUpsertDamengRollbackToSavepointFailure 只适用于达梦。作废保存点时 ROLLBACK TO 自己出错：
+// 立即返回，错误里同时带着让这一批作废的原因与回滚命令的错误；这一次尝试不再发出 RELEASE。
+// 用故障注入制造：写入语句报告的受影响行数恒为 0（每一批都要作废重做），第一条 ROLLBACK TO 命令被注入错误。
+func TestLiveUpsertDamengRollbackToSavepointFailure(t *testing.T) {
+	keyedOnlyDameng(t)
+	errRollback := errors.New("dbstore_test: 回滚到保存点被故障注入打断")
+	inject := func(t *testing.T, handle *dbstore.Handle) {
+		t.Helper()
+		zeroKeyedAppliedBefore(t, handle, keyedWriteAttempts)
+		const name = "dbstore_test:fail_rollback_to"
+		if err := handle.Callback().Raw().Before("gorm:raw").Register(name, func(tx *gorm.DB) {
+			if strings.HasPrefix(tx.Statement.SQL.String(), "ROLLBACK TO SAVEPOINT dbstore_sp") {
+				_ = tx.AddError(errRollback)
+			}
+		}); err != nil {
+			t.Fatalf("注册故障注入回调失败: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := handle.Callback().Raw().Remove(name); err != nil {
+				t.Errorf("移除故障注入回调失败: %v", err)
+			}
+		})
+	}
+	rows := keyedRows(0, 2)
+
+	t.Run("自己开事务", func(t *testing.T) {
+		handle := openKeyedLive(t)
+		inject(t, handle)
+		log := newKeyedStatementLog()
+		err := keyedScope(handle, log).Upsert(&rows, keyedSpec)
+		if !errors.Is(err, dbstore.ErrUpsertIncomplete) || !errors.Is(err, errRollback) {
+			t.Fatalf("错误 = %v, want 同时是 ErrUpsertIncomplete 与注入的回滚错误", err)
+		}
+		if got := loadKeyedLines(t, handle); len(got) != 0 {
+			t.Errorf("失败的调用之后表里还有 %d 行", len(got))
+		}
+		if got, want := keyedSteps(log.take()), []string{"select", "savepoint", "write", "rollback"}; !slices.Equal(got, want) {
+			t.Errorf("语句的步骤 = %q, want %q（回滚失败之后不再发出 RELEASE）", got, want)
+		}
+	})
+
+	t.Run("在调用方的事务里", func(t *testing.T) {
+		handle := openKeyedLive(t)
+		inject(t, handle)
+		var upsertErr error
+		// 回滚到保存点失败之后这个事务不能再在这个连接上执行：调用方直接结束事务。
+		err := handle.Transaction(func(tx *dbstore.Handle) error {
+			if err := keyedCreateRow(tx, "prior", "g", "n", "t"); err != nil {
+				return err
+			}
+			upsertErr = tx.Upsert(&rows, keyedSpec)
+			return errRollback
+		})
+		if !errors.Is(err, errRollback) {
+			t.Fatalf("调用方事务的错误 = %v, want 调用方自己的错误", err)
+		}
+		if !errors.Is(upsertErr, dbstore.ErrUpsertIncomplete) || !errors.Is(upsertErr, errRollback) {
+			t.Errorf("Upsert 的错误 = %v, want 同时是 ErrUpsertIncomplete 与注入的回滚错误", upsertErr)
+		}
+		if got := loadKeyedLines(t, handle); len(got) != 0 {
+			t.Errorf("调用方回滚之后表里还有 %d 行", len(got))
+		}
+	})
+}
+
+// TestLiveUpsertDamengUnderPreparedStatements 只适用于达梦。SQL_PREPARE_STMT=true 下（连接经预编译语句层）重跑
+// 出错与并发的用例：写入语句出错后作废保存点的命令照常发出并被检查；并发覆盖与「每一批都重做两次、共 900 个保存点」
+// 都不因预编译语句层而出错或撞上保存点上限。
+func TestLiveUpsertDamengUnderPreparedStatements(t *testing.T) {
+	keyedOnlyDameng(t)
+	t.Setenv("SQL_PREPARE_STMT", "true")
+	handle := openKeyedLive(t)
+	if !handle.DB.PrepareStmt {
+		t.Fatal("SQL_PREPARE_STMT=true 下打开的句柄没有启用预编译语句层")
+	}
+	log := newKeyedStatementLog()
+
+	t.Run("写入语句出错后作废保存点", func(t *testing.T) {
+		stop := failKeyedWritesFrom(t, handle, 2)
+		defer stop()
+		rows := keyedRows(0, 2*keyedBatchSize(handle, keyedColumns)+5)
+		if err := keyedScope(handle, log).Upsert(&rows, keyedSpec); !errors.Is(err, errKeyedFault) {
+			t.Fatalf("第二批出错时 Upsert 的错误 = %v, want 故障注入的错误", err)
+		}
+		if got := loadKeyedLines(t, handle); len(got) != 0 {
+			t.Errorf("失败的调用之后表里还有 %d 行", len(got))
+		}
+		assertKeyedOutline(t, log.take(), []string{"done", "redone"}, "第二批出错的 Upsert")
+	})
+
+	t.Run("每一批都重做两次", func(t *testing.T) {
+		stop := zeroKeyedAppliedBefore(t, handle, keyedWriteAttempts-1)
+		rows := keyedRows(0, 300)
+		if err := keyedScope(keyedSingleRowHandle(handle), log).Upsert(&rows, keyedSpec); err != nil {
+			t.Fatalf("每批都重做两次的 Upsert 失败: %v", err)
+		}
+		stop()
+		if got := countTable(t, handle, &keyedRow{}); got != 300 {
+			t.Errorf("表里有 %d 行, want 300 行", got)
+		}
+	})
+
+	t.Run("并发覆盖同一个键", func(t *testing.T) {
+		clearKeyedTable(t, handle, &keyedRow{})
+		const key, calls = "k", 20
+		errs := keyedRunConcurrent(handle, calls, func(h *dbstore.Handle, i int) error {
+			rows := []keyedRow{newKeyedRow(key, "g", fmt.Sprintf("w%02d", i), fmt.Sprintf("w%02d", i))}
+			return h.Upsert(&rows, keyedSpec)
+		})
+		for i, err := range errs {
+			if err != nil && !errors.Is(err, dbstore.ErrUpsertIncomplete) {
+				t.Errorf("第 %d 次调用的错误 = %v, want nil 或 ErrUpsertIncomplete", i+1, err)
+			}
+		}
+		if got := countTable(t, handle, &keyedRow{}); got != 1 {
+			t.Errorf("表里 Key 为 %s 的行 = %d 行, want 1 行", key, got)
+		}
+	})
+}
