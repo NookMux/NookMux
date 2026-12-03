@@ -14,7 +14,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // batchRange 是分批删除用例划定的 bucket_start 区间；batchSize 是每条语句最多删除的行数。
@@ -31,19 +30,6 @@ func bootBatchDeleteStore(t *testing.T) {
 	storetest.RunAsMaster(t)
 	if err := dbmigrate.InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
-	}
-}
-
-// insertRows 把 rows 逐行以 map 行写入 model 所指的表。不用结构体 Create：GORM 会把
-// 结构体里带 default 标签的零值替换成默认值，写入的数据会失真。也不走 CreateInBatches：
-// 模型带默认值列、数据库支持 RETURNING 时，它把回填的主键行追加进批次切片，覆盖调用方
-// 切片里下一批的数据。
-func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
-	t.Helper()
-	for i, row := range rows {
-		if err := handle.Model(model).Create(row).Error; err != nil {
-			t.Fatalf("写入 %T 第 %d 行失败: %v", model, i, err)
-		}
 	}
 }
 
@@ -90,18 +76,18 @@ func bucketScope(handle *dbstore.Handle, model string, start, end int64) *dbstor
 // 句柄时各批都落在这个事务里，回滚后一行不少；复合主键的模型直接报错，不触库。
 func TestLiveDeleteInBatches(t *testing.T) {
 	bootBatchDeleteStore(t)
-	rows := recordStatementRows(t, dbstore.DB, "perf_metrics")
+	rows := storetest.RecordStatementRows(t, dbstore.DB, "perf_metrics")
 
 	t.Run("循环到范围内清空", func(t *testing.T) {
 		const inside, outside = "live-in-range", "live-out-of-range"
-		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(outside, batchRangeStart-25, 25))
-		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(inside, batchRangeStart, 250))
-		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(outside, batchRangeEnd+1, 25))
+		storetest.InsertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(outside, batchRangeStart-25, 25))
+		storetest.InsertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(inside, batchRangeStart, 250))
+		storetest.InsertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(outside, batchRangeEnd+1, 25))
 
 		deleted, err := bucketScope(dbstore.DB, inside, batchRangeStart, batchRangeEnd).DeleteInBatches(batchSize)
 		require.NoError(t, err)
 		assert.Equal(t, int64(250), deleted)
-		assert.Equal(t, []int64{100, 100, 50}, rows.take(), "每条语句最多删除 batchSize 行")
+		assert.Equal(t, []int64{100, 100, 50}, rows.Take(), "每条语句最多删除 batchSize 行")
 		assert.Empty(t, bucketStarts(t, inside), "范围内的行必须清空")
 
 		want := append(bucketStartRange(batchRangeStart-25, batchRangeStart-1), bucketStartRange(batchRangeEnd+1, batchRangeEnd+25)...)
@@ -110,18 +96,18 @@ func TestLiveDeleteInBatches(t *testing.T) {
 
 	t.Run("只删一批", func(t *testing.T) {
 		const model = "live-one-batch"
-		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
+		storetest.InsertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
 
 		deleted, err := bucketScope(dbstore.DB, model, batchRangeStart, batchRangeEnd).Order("bucket_start asc").DeleteBatch(batchSize)
 		require.NoError(t, err)
 		assert.Equal(t, int64(100), deleted)
-		assert.Equal(t, []int64{100}, rows.take(), "只发一条删除语句")
+		assert.Equal(t, []int64{100}, rows.Take(), "只发一条删除语句")
 		assert.Equal(t, bucketStartRange(batchRangeStart+100, batchRangeEnd), bucketStarts(t, model), "限定条数以外的行原样保留")
 	})
 
 	t.Run("事务回滚后一行不少", func(t *testing.T) {
 		const model = "live-transaction"
-		insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
+		storetest.InsertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
 
 		tx := dbstore.DB.Begin()
 		require.NoError(t, tx.Error)
@@ -130,7 +116,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 		deleted, err := bucketScope(dbstore.DB.Bind(tx), model, batchRangeStart, batchRangeEnd).DeleteInBatches(batchSize)
 		require.NoError(t, err)
 		assert.Equal(t, int64(250), deleted)
-		assert.Equal(t, []int64{100, 100, 50}, rows.take())
+		assert.Equal(t, []int64{100, 100, 50}, rows.Take())
 
 		// 各批都落在这个事务里：事务内已经看不到这些行，事务外的连接仍然看得到。
 		var inTransaction, outside int64
@@ -144,7 +130,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 	})
 
 	t.Run("复合主键直接报错", func(t *testing.T) {
-		insertRows(t, dbstore.DB, &channelstore.Ability{}, []map[string]any{
+		storetest.InsertRows(t, dbstore.DB, &channelstore.Ability{}, []map[string]any{
 			{"group": "default", "model": "live-a", "channel_id": 1, "enabled": true},
 			{"group": "default", "model": "live-b", "channel_id": 1, "enabled": true},
 			{"group": "vip", "model": "live-a", "channel_id": 2, "enabled": true},
@@ -165,8 +151,8 @@ func TestLiveDeleteInBatchesConcurrent(t *testing.T) {
 	bootBatchDeleteStore(t)
 
 	const model = "live-concurrent-delete"
-	insertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
-	rows := recordStatementRows(t, dbstore.DB, "perf_metrics")
+	storetest.InsertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
+	rows := storetest.RecordStatementRows(t, dbstore.DB, "perf_metrics")
 
 	const cleaners = 2
 	results := make([]int64, cleaners)
@@ -193,7 +179,7 @@ func TestLiveDeleteInBatchesConcurrent(t *testing.T) {
 	}
 	assert.Equal(t, int64(250), total, "两个会话删除的行数之和")
 	assert.Empty(t, bucketStarts(t, model), "范围内的行必须清空")
-	for _, n := range rows.take() {
+	for _, n := range rows.Take() {
 		if n > batchSize {
 			t.Errorf("并发清理中有一条语句删除了 %d 行，超过批大小 %d", n, batchSize)
 		}
@@ -243,54 +229,16 @@ func TestLiveDeleteInBatchesWithStringKeys(t *testing.T) {
 		"sha256":     strings.Repeat("f", 64),
 		"data":       []byte("live"),
 	})
-	insertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows)
-	rows := recordStatementRows(t, dbstore.DB, "stored_media")
+	storetest.InsertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows)
+	rows := storetest.RecordStatementRows(t, dbstore.DB, "stored_media")
 
 	const keyBatchSize = 3
 	deleted, err := dbstore.DB.Model(&storedmediastore.StoredMedia{}).Where("media_type = ?", image).DeleteInBatches(keyBatchSize)
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(keys)), deleted, "条件命中的图片全部删除")
-	assert.Equal(t, []int64{3, 3, 3, 1}, rows.take(), "每条语句最多删除 keyBatchSize 行")
+	assert.Equal(t, []int64{3, 3, 3, 1}, rows.Take(), "每条语句最多删除 keyBatchSize 行")
 
 	var remaining []string
 	require.NoError(t, dbstore.DB.Model(&storedmediastore.StoredMedia{}).Order("id").Pluck("id", &remaining).Error)
 	assert.Equal(t, []string{"live-中文-视频"}, remaining, "其它类型的媒体不受影响")
-}
-
-// statementRows 按执行顺序记录同一张表上每条 DELETE / UPDATE 语句影响的行数。
-type statementRows struct {
-	mu   sync.Mutex
-	rows []int64
-}
-
-// take 返回到目前为止记录到的各行数，并清空记录。
-func (r *statementRows) take() []int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rows := r.rows
-	r.rows = nil
-	return rows
-}
-
-// recordStatementRows 在 handle 上记录针对 table 的每条 DELETE / UPDATE 语句影响的行数，
-// 供断言单条语句影响的行数不超过批大小（软删除模型的删除是一条 UPDATE）。
-func recordStatementRows(t *testing.T, handle *dbstore.Handle, table string) *statementRows {
-	t.Helper()
-	recorded := &statementRows{}
-	record := func(tx *gorm.DB) {
-		if tx.Error != nil || tx.Statement.Table != table {
-			return
-		}
-		recorded.mu.Lock()
-		recorded.rows = append(recorded.rows, tx.RowsAffected)
-		recorded.mu.Unlock()
-	}
-	const callback = "live_test:record_statement_rows"
-	if err := handle.Callback().Delete().After("gorm:delete").Register(callback, record); err != nil {
-		t.Fatalf("注册 DELETE 语句记录回调失败: %v", err)
-	}
-	if err := handle.Callback().Update().After("gorm:update").Register(callback, record); err != nil {
-		t.Fatalf("注册 UPDATE 语句记录回调失败: %v", err)
-	}
-	return recorded
 }

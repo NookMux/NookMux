@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	secureverificationcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/secure_verification"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -194,8 +195,8 @@ func assertUniversalVerifyReturnsErrorWhenSessionCannotBeSaved(t *testing.T) {
 
 	failed, state := browser.request(t, http.MethodPost, "/verify", universalVerifyPasswordBody(password), true)
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeySaveVerifyFailed)
-	assertSysErrorContains(t, logs, "save secure verification session failed")
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, "save secure verification session failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 	assert.Nil(t, state.VerifiedAt, "保存不了会话时会话里不应留下验证状态")
 
 	ok, state := browser.request(t, http.MethodPost, "/verify", universalVerifyPasswordBody(password), false)
@@ -235,8 +236,8 @@ func assertUniversalVerifyPasskeyReturnsErrorWhenReadyMarkerCannotBeDiscarded(t 
 		browser.signIn(t, userID, ready.set)
 		failed, state := browser.request(t, http.MethodPost, "/verify", body, true)
 		testsupport.AssertAPIFailure(t, failed, i18n.MsgSecureVerifyInvalidPasskeyState)
-		assertSysErrorContains(t, logs, "delete passkey ready session failed")
-		assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+		logtest.AssertSysErrorContains(t, logs, "delete passkey ready session failed")
+		logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 		assert.Nil(t, state.VerifiedAt, "%s：保存不了会话时会话里不应留下验证状态", ready.name)
 	}
 
@@ -273,8 +274,8 @@ func assertScopeVerificationLogsWhenStaleStateCannotBeCleared(t *testing.T) {
 		t.Fatalf("保存不了会话时的状态码 = %d, want %d（响应 %s）", rejected.Status, http.StatusForbidden, rejected.Body)
 	}
 	testsupport.AssertAPIFailure(t, rejected, i18n.MsgSecureVerifyInvalid)
-	assertSysErrorContains(t, logs, "clear secure verification session failed")
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, "clear secure verification session failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 	require.NotNil(t, state.VerifiedAt, "清除没有保存时会话里仍留着失效的验证状态")
 
 	logs.Reset()

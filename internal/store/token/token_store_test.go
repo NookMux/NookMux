@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
@@ -16,36 +17,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
-
-// tokenDeleteRows 按执行顺序记录 tokens 表上每条 DELETE 语句影响的行数。
-type tokenDeleteRows struct {
-	rows []int64
-}
-
-// take 返回到目前为止记录到的各行数，并清空记录。
-func (r *tokenDeleteRows) take() []int64 {
-	rows := r.rows
-	r.rows = nil
-	return rows
-}
-
-// recordTokenDeleteRows 在主库句柄上记录 tokens 表上每条 DELETE 语句影响的行数。
-func recordTokenDeleteRows(t *testing.T) *tokenDeleteRows {
-	t.Helper()
-
-	recorded := &tokenDeleteRows{}
-	const callback = "token_store_test:record_delete_rows"
-	record := func(tx *gorm.DB) {
-		if tx.Error == nil && tx.Statement.Table == "tokens" {
-			recorded.rows = append(recorded.rows, tx.RowsAffected)
-		}
-	}
-	require.NoError(t, dbstore.DB.Callback().Delete().After("gorm:delete").Register(callback, record), "注册 DELETE 语句记录回调")
-	t.Cleanup(func() {
-		_ = dbstore.DB.Callback().Delete().Remove(callback)
-	})
-	return recorded
-}
 
 // seedOwnedTokens 在同一个事务里为用户 userID 写入 count 枚令牌，密钥以 keyPrefix 开头，返回它们的主键
 // （按写入顺序）。
@@ -105,12 +76,12 @@ func assertBatchDeleteTokensSplitsLongIdLists(t *testing.T, failSecondDelete fun
 	seedOwnedTokens(t, other, "sk-split-other-", 1)
 
 	t.Run("按主键列表的上限分段", func(t *testing.T) {
-		rows := recordTokenDeleteRows(t)
+		rows := storetest.RecordStatementRows(t, dbstore.DB, "tokens")
 
 		deleted, err := tokenstore.BatchDeleteTokens(ids, owner)
 		require.NoError(t, err, "批量删除令牌")
 		assert.Equal(t, count, deleted, "删除的令牌数")
-		assert.Equal(t, []int64{int64(dbstore.MaxInListItems), 1}, rows.take(), "每条 DELETE 语句影响的行数")
+		assert.Equal(t, []int64{int64(dbstore.MaxInListItems), 1}, rows.Take(), "每条 DELETE 语句影响的行数")
 		assert.Zero(t, ownerTokenCount(t, owner), "属主的令牌已全部删除")
 		assert.Equal(t, int64(1), ownerTokenCount(t, other), "他人名下、主键不在列表里的令牌不受影响")
 	})

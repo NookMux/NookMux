@@ -1,7 +1,6 @@
 package usercontroller_test
 
 import (
-	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	secureverificationcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/secure_verification"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	usercontroller "github.com/NookMux/NookMux/internal/httpapi/controller/user"
@@ -74,15 +74,6 @@ func failCredentialWrites(t *testing.T) (stop func()) {
 	return func() {
 		stopUpdates()
 		stopDeletes()
-	}
-}
-
-// assertSysErrorContains 断言系统错误日志 logs 里含有 contain。
-func assertSysErrorContains(t *testing.T, logs *bytes.Buffer, contain string) {
-	t.Helper()
-
-	if !strings.Contains(logs.String(), contain) {
-		t.Errorf("没有留下含 %q 的系统错误日志，日志：%s", contain, logs.String())
 	}
 }
 
@@ -173,8 +164,8 @@ func assertAdminPasswordResetRollsBackWhenSessionsCannotBeInvalidated(t *testing
 	assertRolledBack := func(failureLog string) {
 		t.Helper()
 
-		assertSysErrorContains(t, logs, failureLog)
-		assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+		logtest.AssertSysErrorContains(t, logs, failureLog)
+		logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 		assertPassword(t, userID, originalPassword)
 		assertQuota(t, userID, 100)
 		assert.Equal(t, 1, testsupport.LoadAuthVersion(t, userID), "事务回滚后凭证版本号不变")
@@ -235,8 +226,8 @@ func assertSelfPasswordChangeRollsBackWhenSessionsCannotBeInvalidated(t *testing
 	failed := testsupport.Call(t, usercontroller.UpdateSelf, request)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "failed to bump auth version after self password change")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "failed to bump auth version after self password change")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assertPassword(t, userID, originalPassword)
 	assert.Equal(t, 1, testsupport.LoadAuthVersion(t, userID), "事务回滚后凭证版本号不变")
 
@@ -245,8 +236,8 @@ func assertSelfPasswordChangeRollsBackWhenSessionsCannotBeInvalidated(t *testing
 	failed = testsupport.Call(t, usercontroller.UpdateSelf, request)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "failed to update user: update user failed")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "failed to update user: update user failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assertPassword(t, userID, originalPassword)
 	assert.Equal(t, 1, testsupport.LoadAuthVersion(t, userID), "事务回滚后凭证版本号不变")
 
@@ -308,8 +299,8 @@ func assertManageUserDeleteRollsBackWhenSessionsCannotBeInvalidated(t *testing.T
 	assertRolledBack := func(failureLog string) {
 		t.Helper()
 
-		assertSysErrorContains(t, logs, failureLog)
-		assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+		logtest.AssertSysErrorContains(t, logs, failureLog)
+		logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 		if _, found := testsupport.LoadUser(t, targetID); !found {
 			t.Errorf("事务回滚后用户 %d 不应被软删除", targetID)
 		}

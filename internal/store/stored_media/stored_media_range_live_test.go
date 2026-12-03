@@ -6,6 +6,7 @@ import (
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	storedmediastore "github.com/NookMux/NookMux/internal/store/stored_media"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -41,12 +42,12 @@ func TestLiveDeleteStoredMediaInRangeHonorsOpenBounds(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			bootStoredMediaStore(t)
-			insertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(image, mediaRangeStart-size, size))
-			insertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(image, mediaRangeStart, size))
-			insertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(image, rangeEnd+1, size))
-			insertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(video, mediaRangeStart-size, videoSize))
-			insertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(video, mediaRangeStart, videoSize))
-			rows := recordStatementRows(t, dbstore.DB, "stored_media")
+			storetest.InsertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(image, mediaRangeStart-size, size))
+			storetest.InsertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(image, mediaRangeStart, size))
+			storetest.InsertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(image, rangeEnd+1, size))
+			storetest.InsertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(video, mediaRangeStart-size, videoSize))
+			storetest.InsertRows(t, dbstore.DB, &storedmediastore.StoredMedia{}, mediaRows(video, mediaRangeStart, videoSize))
+			rows := storetest.RecordStatementRows(t, dbstore.DB, "stored_media")
 
 			deleted, err := storedmediastore.DeleteStoredMediaInRange(context.Background(), image, tc.start, tc.end, mediaBatchSize)
 			if tc.wantMissingKey {
@@ -58,7 +59,7 @@ func TestLiveDeleteStoredMediaInRangeHonorsOpenBounds(t *testing.T) {
 			assert.Equal(t, tc.wantRemaining, storedMediaIds(t, image), "留下的图片")
 			assert.Len(t, storedMediaIds(t, video), 2*videoSize, "其它类型的媒体不受影响")
 			if tc.wantMissingKey {
-				assert.Empty(t, rows.take(), "没有删除范围时不发出任何删除语句")
+				assert.Empty(t, rows.Take(), "没有删除范围时不发出任何删除语句")
 			}
 		})
 	}

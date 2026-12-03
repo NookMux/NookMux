@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	passkeycontroller "github.com/NookMux/NookMux/internal/httpapi/controller/passkey"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -54,8 +55,8 @@ func assertAdminResetPasskeyReportsErrorWhenSessionsAreNotInvalidated(t *testing
 	failed := testsupport.Call(t, passkeycontroller.AdminResetPasskey, adminResetPasskey(adminID, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "failed to bump auth version after admin resetting passkey")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "failed to bump auth version after admin resetting passkey")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assert.Equal(t, int64(1), countPasskeys(t, userID), "事务回滚后凭据保持绑定")
 	assert.Equal(t, 1, testsupport.LoadAuthVersion(t, userID), "既有会话没有被失效时凭证版本号不变")
 	assert.Zero(t, testsupport.CountAuditLogs(t, auditDescription), "既有会话没有被失效时不留审计日志")
@@ -85,8 +86,8 @@ func assertAdminResetPasskeyReportsErrorWhenUserCacheCannotBeInvalidated(t *test
 	failed := testsupport.Call(t, passkeycontroller.AdminResetPasskey, adminResetPasskey(adminID, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "failed to invalidate user cache after admin resetting passkey")
-	assertSysErrorContains(t, logs, testsupport.ClosedRedisClientError)
+	logtest.AssertSysErrorContains(t, logs, "failed to invalidate user cache after admin resetting passkey")
+	logtest.AssertSysErrorContains(t, logs, testsupport.ClosedRedisClientError)
 	assert.Zero(t, countPasskeys(t, userID), "事务已经提交，凭据已被删除")
 	assert.Equal(t, 2, testsupport.LoadAuthVersion(t, userID), "事务已经提交，凭证版本号已加一")
 	assert.Equal(t, int64(1), testsupport.CountAuditLogs(t, "重置用户 Passkey: "+targetUsername), "已经生效的重置留下审计日志")

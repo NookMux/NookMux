@@ -5,6 +5,7 @@ import (
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,10 +41,10 @@ func TestLiveDeleteLogsInRangeHonorsOpenBounds(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			bootLogStore(t)
-			insertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(openBoundsStart-openBoundsSize, openBoundsSize))
-			insertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(openBoundsStart, openBoundsSize))
-			insertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(openBoundsEnd+1, openBoundsSize))
-			rows := recordStatementRows(t, dbstore.LOG_DB, "logs")
+			storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(openBoundsStart-openBoundsSize, openBoundsSize))
+			storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(openBoundsStart, openBoundsSize))
+			storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(openBoundsEnd+1, openBoundsSize))
+			rows := storetest.RecordStatementRows(t, dbstore.LOG_DB, "logs")
 
 			deleted, err := logstore.DeleteLogsInRange(t.Context(), tc.start, tc.end, logBatchSize)
 			if tc.wantMissingKey {
@@ -54,7 +55,7 @@ func TestLiveDeleteLogsInRangeHonorsOpenBounds(t *testing.T) {
 			assert.Equal(t, tc.wantDeleted, deleted, "删除的日志条数")
 			assert.Equal(t, tc.wantRemaining, remainingLogTimes(t), "留下的日志")
 			if tc.wantMissingKey {
-				assert.Empty(t, rows.take(), "没有删除范围时不发出任何删除语句")
+				assert.Empty(t, rows.Take(), "没有删除范围时不发出任何删除语句")
 			}
 		})
 	}

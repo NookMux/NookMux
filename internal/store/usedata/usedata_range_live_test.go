@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -56,10 +57,10 @@ func TestLiveDeleteQuotaDataInRangeHonorsOpenBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bootQuotaDataStore(t)
 			// 三段聚合行的时间依次是区间之前、区间之内、区间之后，用户 ID 依次是 1 起、11 起、21 起。
-			insertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(1, quotaRangeStart-size, size))
-			insertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(size+1, quotaRangeStart, size))
-			insertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(2*size+1, rangeEnd+1, size))
-			rows := recordStatementRows(t, dbstore.DB, "quota_data")
+			storetest.InsertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(1, quotaRangeStart-size, size))
+			storetest.InsertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(size+1, quotaRangeStart, size))
+			storetest.InsertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(2*size+1, rangeEnd+1, size))
+			rows := storetest.RecordStatementRows(t, dbstore.DB, "quota_data")
 
 			deleted, err := usedatastore.DeleteQuotaDataInRange(t.Context(), tc.start, tc.end, quotaBatchSize)
 			if tc.wantMissingKey {
@@ -70,7 +71,7 @@ func TestLiveDeleteQuotaDataInRangeHonorsOpenBounds(t *testing.T) {
 			assert.Equal(t, tc.wantDeleted, deleted, "删除的聚合行数")
 			assert.Equal(t, tc.wantRemaining, quotaUserIds(t), "留下的聚合行")
 			if tc.wantMissingKey {
-				assert.Empty(t, rows.take(), "没有删除范围时不发出任何删除语句")
+				assert.Empty(t, rows.Take(), "没有删除范围时不发出任何删除语句")
 			}
 		})
 	}

@@ -1,14 +1,13 @@
 package passkeycontroller_test
 
 import (
-	"bytes"
 	"encoding/base64"
 	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/config/system"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -85,15 +84,6 @@ func countPasskeys(t *testing.T, userID int) int64 {
 	return count
 }
 
-// assertSysErrorContains 断言 logs 里有 contain 所指的系统错误日志。
-func assertSysErrorContains(t *testing.T, logs *bytes.Buffer, contain string) {
-	t.Helper()
-
-	if !strings.Contains(logs.String(), contain) {
-		t.Errorf("没有留下含 %q 的系统错误日志，日志：%s", contain, logs.String())
-	}
-}
-
 // assertPasskeyRegisterBeginDoesNotSkipVerificationWhenPasskeyLookupFails 仅绑定 Passkey 的用户（未启用 2FA）
 // 发起 Passkey 注册：未经 Passkey 方式的安全验证时被拒；读取 Passkey 出错时返回数据库错误并留下系统错误
 // 日志，不按「没有 Passkey」放行；故障排除后仍须先通过验证，通过后照常开始注册。
@@ -114,7 +104,7 @@ func assertPasskeyRegisterBeginDoesNotSkipVerificationWhenPasskeyLookupFails(t *
 	failed := browser.post(t, passkeyRegisterBeginPath, nil)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get passkey by user id failed")
+	logtest.AssertSysErrorContains(t, logs, "get passkey by user id failed")
 
 	testsupport.AssertAPIFailure(t, browser.post(t, passkeyRegisterBeginPath, nil), i18n.MsgPasskeySecureRequired)
 	browser.signIn(t, userID, true)
@@ -140,7 +130,7 @@ func assertPasskeyRegisterFinishDoesNotSkipVerificationWhenPasskeyLookupFails(t 
 	failed := browser.post(t, passkeyRegisterFinishPath, authenticator.attestation(t, challenge))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get passkey by user id failed")
+	logtest.AssertSysErrorContains(t, logs, "get passkey by user id failed")
 	assert.Equal(t, int64(1), countPasskeys(t, userID), "注册被拒后用户绑定的凭据条数")
 
 	challenge = startRegistration(t, browser)
@@ -193,7 +183,7 @@ func assertPasskeyLoginFinishReportsDatabaseErrorWhenCredentialLookupFails(t *te
 	failed := browser.post(t, passkeyLoginFinishPath, authenticator.assertion(t, challenge, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get passkey by credential id failed")
+	logtest.AssertSysErrorContains(t, logs, "get passkey by credential id failed")
 
 	status := browser.get(t, passkeyStatusPath)
 	if status.Success || status.Status != http.StatusUnauthorized {

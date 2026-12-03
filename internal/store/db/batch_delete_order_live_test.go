@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"gorm.io/gorm"
 )
@@ -72,7 +73,7 @@ func TestLiveDeleteBatchOrderUnscopedAndCancel(t *testing.T) {
 
 	t.Run("Order 决定删哪一批", func(t *testing.T) {
 		reset(t)
-		insertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("ord", 7))
+		storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("ord", 7))
 		if deleted, err := scope().Order("created_at desc").DeleteBatch(3); err != nil || deleted != 3 {
 			t.Fatalf("按 created_at 降序删一批：%d 行, %v, want 3, nil", deleted, err)
 		}
@@ -89,7 +90,7 @@ func TestLiveDeleteBatchOrderUnscopedAndCancel(t *testing.T) {
 
 	t.Run("Unscoped 连软删的行一起硬删", func(t *testing.T) {
 		reset(t)
-		insertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("soft", 6))
+		storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("soft", 6))
 		if err := scope().Where("created_at < ?", 2).Delete(&ticketstore.Ticket{}).Error; err != nil {
 			t.Fatalf("预先软删两行失败: %v", err)
 		}
@@ -116,7 +117,7 @@ func TestLiveDeleteBatchOrderUnscopedAndCancel(t *testing.T) {
 
 	t.Run("上下文在两批之间取消", func(t *testing.T) {
 		reset(t)
-		insertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("cancel", 6))
+		storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("cancel", 6))
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		const callback = "live_test:cancel_after_first_delete"

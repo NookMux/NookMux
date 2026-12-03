@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -54,8 +55,8 @@ func assertEntryReportsErrorWhenSessionsAreNotInvalidated(t *testing.T, tag, fai
 	failed := call(t, userID)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, failureLog)
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, failureLog)
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	unchanged(t, userID)
 	assert.Equal(t, 1, testsupport.LoadAuthVersion(t, userID), "既有会话没有被失效时凭证版本号不变")
 	assert.Zero(t, testsupport.CountUserLogs(t, userID, logContent), "既有会话没有被失效时不留操作日志")
@@ -133,8 +134,8 @@ func assertAdminDisable2FAReportsErrorWhenSessionsAreNotInvalidated(t *testing.T
 	failed := testsupport.Call(t, twofacontroller.AdminDisable2FA, adminDisable2FA(adminID, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "failed to bump auth version after admin disabling 2fa")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "failed to bump auth version after admin disabling 2fa")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assert.Equal(t, int64(1), testsupport.CountEnabledTwoFA(t, userID), "事务回滚后 2FA 保持启用")
 	assert.Equal(t, 1, testsupport.LoadAuthVersion(t, userID), "既有会话没有被失效时凭证版本号不变")
 	assert.Zero(t, testsupport.CountUserLogs(t, userID, operationLog), "既有会话没有被失效时不留管理操作日志")
@@ -169,8 +170,8 @@ func assertAdminDisable2FAReportsErrorWhenUserCacheCannotBeInvalidated(t *testin
 	failed := testsupport.Call(t, twofacontroller.AdminDisable2FA, adminDisable2FA(adminID, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "failed to invalidate user cache after admin disabling 2fa")
-	assertSysErrorContains(t, logs, testsupport.ClosedRedisClientError)
+	logtest.AssertSysErrorContains(t, logs, "failed to invalidate user cache after admin disabling 2fa")
+	logtest.AssertSysErrorContains(t, logs, testsupport.ClosedRedisClientError)
 	assert.Zero(t, testsupport.CountEnabledTwoFA(t, userID), "事务已经提交，2FA 已禁用")
 	assert.Equal(t, 2, testsupport.LoadAuthVersion(t, userID), "事务已经提交，凭证版本号已加一")
 	assert.Equal(t, int64(1), testsupport.CountUserLogs(t, userID, operationLog), "已经生效的禁用留下管理操作日志")

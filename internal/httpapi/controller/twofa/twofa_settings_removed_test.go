@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -82,7 +83,7 @@ func assertTwoFAEntryLeavesRemovedSettingsDeleted(t *testing.T, entry twoFAEntry
 	require.NoError(t, <-removed, "入口读取 2FA 设置之后删除这条设置")
 
 	testsupport.AssertAPIFailure(t, response, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, entry.failureLog)
+	logtest.AssertSysErrorContains(t, logs, entry.failureLog)
 	assert.Zero(t, countTwoFARows(t, userID), "已删除的 2FA 设置不应被重新建出来")
 	if entry.backupCode {
 		assert.Equal(t, 1, countUnusedBackupCodes(t, userID), "2FA 设置已删除，备用码不应被核销")

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	secureverificationcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/secure_verification"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -32,8 +33,8 @@ func assertUniversalVerifySeparatesUserLookupFailureFromMissingUser(t *testing.T
 	failed := callWithSession(t, userID, http.MethodPost, "/verify", body, secureverificationcontroller.UniversalVerify)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "fill user by id failed")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "fill user by id failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 
 	missingID := testsupport.SeedUser(t, "verify-user-missing", nil)
 	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where("id = ?", missingID).Update("deleted_at", time.Now()).Error, "软删除用户")

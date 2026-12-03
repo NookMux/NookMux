@@ -3,6 +3,7 @@ package twofacontroller_test
 import (
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 )
@@ -24,7 +25,7 @@ func assertVerify2FALoginSeparatesMissingUserFromLookupFailure(t *testing.T) {
 	failed := callVerify2FALogin(t, userID, testsupport.TwoFATestBackupCode)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get user by id failed")
+	logtest.AssertSysErrorContains(t, logs, "get user by id failed")
 
 	testsupport.AssertAPIFailure(t, callVerify2FALogin(t, userID+100000, testsupport.TwoFATestBackupCode), i18n.MsgUserNotExists)
 }

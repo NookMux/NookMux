@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	usercontroller "github.com/NookMux/NookMux/internal/httpapi/controller/user"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -91,7 +92,7 @@ func assertAdminUserEntriesReportMissingUser(t *testing.T) {
 			failed := testsupport.Call(t, entry.handler, entry.request(adminID, targetID))
 			stop()
 			testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-			assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+			logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 
 			target, found := testsupport.LoadUser(t, targetID)
 			if !found {

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	secureverificationcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/secure_verification"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -144,7 +145,7 @@ func assertUniversalVerifyReportsDatabaseErrorWhenFailureCountIsNotRecorded(t *t
 	response := verifyBy2FA(t, userID, code.wrong(t))
 	stop()
 	testsupport.AssertAPIFailure(t, response, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "validate 2fa code failed")
+	logtest.AssertSysErrorContains(t, logs, "validate 2fa code failed")
 	assertTwoFAFailureState(t, userID, 0, false, time.Now())
 }
 
@@ -163,7 +164,7 @@ func assertUniversalVerifyReportsDatabaseErrorWhenUsageIsNotRecorded(t *testing.
 	response := verifyBy2FA(t, userID, code.right(t))
 	stop()
 	testsupport.AssertAPIFailure(t, response, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "validate 2fa code failed")
+	logtest.AssertSysErrorContains(t, logs, "validate 2fa code failed")
 	assert.Equal(t, 1, unusedBackupCodes(t, userID), "未使用的备用码数量")
 
 	testsupport.AssertAPISuccess(t, verifyBy2FA(t, userID, code.right(t)))

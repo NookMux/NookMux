@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	usercontroller "github.com/NookMux/NookMux/internal/httpapi/controller/user"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -126,8 +127,8 @@ func assertRegisterRollsBackWhenAnyWriteFails(t *testing.T) {
 			failed := testsupport.Call(t, usercontroller.Register, registerWithInviteCode(username, registerInviteCode))
 			stop()
 			testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-			assertSysErrorContains(t, logs, tc.context)
-			assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+			logtest.AssertSysErrorContains(t, logs, tc.context)
+			logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 
 			if count := testsupport.CountUsers(t, "username", username); count != 0 {
 				t.Errorf("注册失败后仍留下了 %d 个名为 %s 的用户, want 0 个", count, username)

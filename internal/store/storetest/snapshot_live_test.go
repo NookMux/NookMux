@@ -170,7 +170,7 @@ func seedSnapshotChannels(t *testing.T, data *snapshotData) {
 		if channel.tag != "" {
 			values["tag"] = channel.tag
 		}
-		insertRows(t, dbstore.DB, &channelstore.Channel{}, []map[string]any{values})
+		storetest.InsertRows(t, dbstore.DB, &channelstore.Channel{}, []map[string]any{values})
 		data.channels[channel.name] = idOf(t, dbstore.DB, &channelstore.Channel{}, "name = ?", channel.name)
 
 		enabled := channel.status == common.ChannelStatusEnabled
@@ -187,7 +187,7 @@ func seedSnapshotChannels(t *testing.T, data *snapshotData) {
 				if channel.tag != "" {
 					ability["tag"] = channel.tag
 				}
-				insertRows(t, dbstore.DB, &channelstore.Ability{}, []map[string]any{ability})
+				storetest.InsertRows(t, dbstore.DB, &channelstore.Ability{}, []map[string]any{ability})
 			}
 		}
 	}
@@ -271,7 +271,7 @@ func seedSnapshotTokens(t *testing.T, data *snapshotData) {
 	t.Helper()
 	data.users = map[string]int{"snap-owner": seedSnapshotUser(t, "snap-owner", common.RoleCommonUser)}
 	for _, token := range snapshotTokens {
-		insertRows(t, dbstore.DB, &tokenstore.Token{}, []map[string]any{{
+		storetest.InsertRows(t, dbstore.DB, &tokenstore.Token{}, []map[string]any{{
 			"user_id": data.users["snap-owner"],
 			"key":     token.key,
 			"name":    token.name,
@@ -402,7 +402,7 @@ func seedSnapshotLogs(t *testing.T, data *snapshotData) {
 		}
 	}
 	owner, viewer := data.users["snap-owner"], data.users["snap-viewer"]
-	insertRows(t, dbstore.LOG_DB, &logstore.Log{}, []map[string]any{
+	storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, []map[string]any{
 		log("snap-owner", owner, logstore.LogTypeConsume, "gpt-4", "snap-prod_100", "default"),
 		log("snap-owner", owner, logstore.LogTypeConsume, "gpt-4o_mini", "snap-prod_100", "default"),
 		log("snap-owner", owner, logstore.LogTypeConsume, "claude", "snap-prod_100", "default"),
@@ -412,12 +412,12 @@ func seedSnapshotLogs(t *testing.T, data *snapshotData) {
 		log("snap-viewer", viewer, logstore.LogTypeConsume, "gpt-4", "snap-prod_100", "default"),
 	})
 	// 模型元数据里只有 gpt-4，它的图标取自供应商 1。
-	insertRows(t, dbstore.DB, &vendormetastore.Model{}, []map[string]any{{
+	storetest.InsertRows(t, dbstore.DB, &vendormetastore.Model{}, []map[string]any{{
 		"model_name": "gpt-4",
 		"vendor_id":  1,
 		"status":     1,
 	}})
-	insertRows(t, dbstore.DB, &vendormetastore.Vendor{}, []map[string]any{{
+	storetest.InsertRows(t, dbstore.DB, &vendormetastore.Vendor{}, []map[string]any{{
 		"name":   "snap-vendor",
 		"icon":   "snap-icon",
 		"status": 1,
@@ -479,7 +479,7 @@ func seedSnapshotQuotaData(t *testing.T, data *snapshotData) {
 			"fail_count": 0,
 		})
 	}
-	insertRows(t, dbstore.DB, &usedatastore.QuotaData{}, rows)
+	storetest.InsertRows(t, dbstore.DB, &usedatastore.QuotaData{}, rows)
 }
 
 // queryUsageByModel 日志与统计：按模型的用量统计——某用户在时间段内按模型与时间的聚合。
@@ -523,7 +523,7 @@ func seedSnapshotUsers(t *testing.T, data *snapshotData) {
 // seedSnapshotUser 写入一个启用状态的用户，额度 5000、已用 300、请求 12 次，返回它的主键。
 func seedSnapshotUser(t *testing.T, username string, role int) int {
 	t.Helper()
-	insertRows(t, dbstore.DB, &userstore.User{}, []map[string]any{{
+	storetest.InsertRows(t, dbstore.DB, &userstore.User{}, []map[string]any{{
 		"username":      username,
 		"password":      "placeholder",
 		"display_name":  username,
@@ -572,17 +572,6 @@ func queryUserQuota(t *testing.T, data *snapshotData) {
 	}
 	if quota != 5000 || used != 300 {
 		t.Errorf("用户的额度与已用额度 = %d、%d, want 5000、300", quota, used)
-	}
-}
-
-// insertRows 把 rows 逐行以 map 行写入 handle 上 model 所指的表。不用结构体 Create：GORM 会把结构体里带
-// default 标签的零值替换成默认值，写入的数据会失真。
-func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
-	t.Helper()
-	for i, row := range rows {
-		if err := handle.Model(model).Create(row).Error; err != nil {
-			t.Fatalf("写入 %T 第 %d 行失败: %v", model, i+1, err)
-		}
 	}
 }
 

@@ -13,7 +13,7 @@
 | `db/schema/` | `dbschema` | 版本化迁移的执行器：按版本号依次执行迁移、记录已应用版本的系统表 `schema_migrations`、迁移锁（五个网络数据库的会话级咨询锁与 SQLite 的写事务）、脚本的加载核对与校验和清单、守卫函数 `hasTable`、`hasColumn`、`hasIndex`、`columnType`；见下文「版本化迁移的执行器」 |
 | `db/migrate/` | `dbmigrate` | `InitDB`/`InitLogDB` 迁移编排、AutoMigrate、跨类型预迁移与同类型迁移、日志回填；主库模型的结构对账用例与主节点重启时启动迁移所发 DDL 的基线用例；冻结的模型结构（子包 `frozenmodels`，阶段 2 发布时 25 个主库模型的结构副本）与只对存量库执行的对账迁移（两条轨道的版本 2 `reconcile_legacy`，经 `GoVersions()` 向 `db/schema` 登记，尚未接入启动路径）及其存量夹具的真实库用例 |
 | `db/cleanup/` | `dbcleanup` | 启动期清理已下线功能遗留的旧列、旧表与配置行，并把在用配置键的旧写法归到规范键 |
-| `storetest/` | `storetest` | 真实数据库测试底座：按 `NOOKMUX_TEST_KIND` 选定数据库、清空目标库并走生产启动路径；数据层依赖边界的守门测试、SQL 语句快照与语句记录助手（`RecordStatements`）也在这里，只供测试代码导入 |
+| `storetest/` | `storetest` | 真实数据库测试底座：按 `NOOKMUX_TEST_KIND` 选定数据库、清空目标库并走生产启动路径；数据层依赖边界的守门测试、SQL 语句快照与语句记录助手（`RecordStatements`），以及以 map 行写入数据的 `InsertRows` 与按表记录每条语句影响行数的 `RecordStatementRows` / `RecordCreatedRows` 也在这里，只供测试代码导入 |
 | `account/` | `accountstore` | 跨资源包的用户事务编排：在同一个事务里硬删除用户及其全部登录凭据（`HardDeleteUserWithCredentials`）；资源包不得依赖它 |
 | `channel/` | `channelstore` | 渠道配置、ability 模型映射、动态倍率配置持久化 |
 | `user/` | `userstore` | 用户实体、用户缓存、操作动作日志 |

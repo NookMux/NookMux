@@ -114,8 +114,8 @@ func TestLiveRecalculateQuotaDataConcurrentSameRange(t *testing.T) {
 		t.Skipf("当前会话的事务隔离级别是 %s，不是可重复读", isolation)
 	}
 
-	insertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(1, quotaRangeStart, 250))
-	insertRows(t, dbstore.LOG_DB, &logstore.Log{}, quotaLogRows())
+	storetest.InsertRows(t, dbstore.DB, &usedatastore.QuotaData{}, quotaDataRows(1, quotaRangeStart, 250))
+	storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, quotaLogRows())
 
 	// 先到的重算删完第一条删除语句后停在这个回调里，直到放行。
 	paused, selected, release := make(chan struct{}), make(chan struct{}), make(chan struct{})

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/domain/shared"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	usercontroller "github.com/NookMux/NookMux/internal/httpapi/controller/user"
@@ -362,8 +363,8 @@ func assertCacheInvalidationFailureIsReported(t *testing.T, attempt cacheInvalid
 	t.Helper()
 
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, failure)
-	assertSysErrorContains(t, logs, reason)
+	logtest.AssertSysErrorContains(t, logs, failure)
+	logtest.AssertSysErrorContains(t, logs, reason)
 	attempt.applied(t)
 	if attempt.audit != "" {
 		assert.Equal(t, int64(1), testsupport.CountAuditLogs(t, attempt.audit), "失效缓存之前写下的审计日志已记录")

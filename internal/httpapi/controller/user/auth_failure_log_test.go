@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/domain/shared"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	usercontroller "github.com/NookMux/NookMux/internal/httpapi/controller/user"
@@ -74,15 +75,15 @@ func TestLoginLogsWhenSessionCannotBeSaved(t *testing.T) {
 	poison.AtRequestStart()
 	failed := login(t, router, plainUsername, password)
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgUserSessionSaveFailed)
-	assertSysErrorContains(t, logs, "failed to save login session")
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, "failed to save login session")
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 
 	logs.Reset()
 	poison.AtRequestStart()
 	failed = login(t, router, twoFAUsername, password)
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgUserSessionSaveFailed)
-	assertSysErrorContains(t, logs, "failed to save pending 2fa session")
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, "failed to save pending 2fa session")
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 
 	logs.Reset()
 	testsupport.AssertAPISuccess(t, login(t, router, plainUsername, password))
@@ -109,16 +110,16 @@ func TestLoginLogsDatabaseReadFailures(t *testing.T) {
 	failed := login(t, router, "login-read-failure", password)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgUserLoginUnavailable)
-	assertSysErrorContains(t, logs, "Login database error for user login-read-failure")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "Login database error for user login-read-failure")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 
 	logs.Reset()
 	stop = testsupport.FailReads(t, testsupport.TableOf("two_fas"))
 	failed = login(t, router, "login-2fa-read-failure", password)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgUserLoginUnavailable)
-	assertSysErrorContains(t, logs, "Login 2FA status error for user login-2fa-read-failure")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "Login 2FA status error for user login-2fa-read-failure")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 }
 
 // 注册后写入默认令牌失败：注册回应默认令牌生成失败，并留下带原因的系统错误日志。
@@ -139,8 +140,8 @@ func TestRegisterLogsWhenDefaultTokenCannotBeInserted(t *testing.T) {
 	failed := testsupport.Call(t, usercontroller.Register, request)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgUserDefaultTokenFailed)
-	assertSysErrorContains(t, logs, "failed to insert default token")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "failed to insert default token")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	if count := testsupport.CountUsers(t, "username", "register-token"); count != 1 {
 		t.Errorf("默认令牌写入失败后已注册的用户数为 %d, want 1", count)
 	}

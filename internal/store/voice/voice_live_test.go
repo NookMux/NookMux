@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,7 +14,6 @@ import (
 	dbmigrate "github.com/NookMux/NookMux/internal/store/db/migrate"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
-	"gorm.io/gorm"
 )
 
 // voiceDeleteBatchSize 是清理过期试听记录时每条语句删除的行数上限。
@@ -76,7 +74,7 @@ func TestLiveDeleteExpiredVoicePreviewsDeletesInBoundedBatches(t *testing.T) {
 	insertVoiceRow(t, "boundary-preview", voicestore.VoiceTypePreview, cutoff)
 	insertVoiceRow(t, "created-old", voicestore.VoiceTypeCreated, cutoff-1)
 
-	recorded := recordVoiceDeletes(t)
+	recorded := storetest.RecordStatementRows(t, dbstore.DB, "voices")
 
 	deleted, err := voicestore.DeleteExpiredVoicePreviews(cutoff)
 	if err != nil {
@@ -85,7 +83,7 @@ func TestLiveDeleteExpiredVoicePreviewsDeletesInBoundedBatches(t *testing.T) {
 	if deleted != expired {
 		t.Errorf("删除的行数 = %d, want %d", deleted, expired)
 	}
-	if got, want := recorded.take(), []int64{voiceDeleteBatchSize, voiceDeleteBatchSize, 50}; !slices.Equal(got, want) {
+	if got, want := recorded.Take(), []int64{voiceDeleteBatchSize, voiceDeleteBatchSize, 50}; !slices.Equal(got, want) {
 		t.Errorf("各条 DELETE 语句影响的行数 = %v, want %v", got, want)
 	}
 	if got, want := remainingVoiceIds(t), []string{"boundary-preview", "created-old"}; !slices.Equal(got, want) {
@@ -97,44 +95,9 @@ func TestLiveDeleteExpiredVoicePreviewsDeletesInBoundedBatches(t *testing.T) {
 	if err != nil || deleted != 0 {
 		t.Fatalf("再次清理: deleted = %d, err = %v, want 0、无错误", deleted, err)
 	}
-	if got := recorded.take(); len(got) != 0 {
+	if got := recorded.Take(); len(got) != 0 {
 		t.Errorf("再次清理仍发出了 %d 条 DELETE 语句", len(got))
 	}
-}
-
-// statementRows 按执行顺序记录同一张表上每条 DELETE 语句影响的行数。
-type statementRows struct {
-	mu   sync.Mutex
-	rows []int64
-}
-
-// take 返回到目前为止记录到的各行数，并清空记录。
-func (r *statementRows) take() []int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	rows := r.rows
-	r.rows = nil
-	return rows
-}
-
-// recordVoiceDeletes 记录 voices 表上每条 DELETE 语句影响的行数。
-func recordVoiceDeletes(t *testing.T) *statementRows {
-	t.Helper()
-
-	recorded := &statementRows{}
-	err := dbstore.DB.Callback().Delete().After("gorm:delete").Register("voicestore_test:record_voice_deletes", func(tx *gorm.DB) {
-		if tx.Error != nil || tx.Statement.Table != "voices" {
-			return
-		}
-		recorded.mu.Lock()
-		recorded.rows = append(recorded.rows, tx.RowsAffected)
-		recorded.mu.Unlock()
-	})
-	if err != nil {
-		t.Fatalf("注册 DELETE 语句记录回调失败: %v", err)
-	}
-	return recorded
 }
 
 // voiceIdsOf 取出音色记录的对外音色 ID。

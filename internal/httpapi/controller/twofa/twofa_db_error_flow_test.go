@@ -1,13 +1,12 @@
 package twofacontroller_test
 
 import (
-	"bytes"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	secureverificationcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/secure_verification"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
@@ -55,15 +54,6 @@ func seedBackupCode(t *testing.T, userID int) {
 
 	testsupport.SeedTwoFA(t, userID, time.Time{})
 	require.NoError(t, twofastore.CreateBackupCodes(userID, []string{testsupport.TwoFATestBackupCode}), "登记备用码")
-}
-
-// assertSysErrorContains 断言 logs 里有 contain 所指的系统错误日志。
-func assertSysErrorContains(t *testing.T, logs *bytes.Buffer, contain string) {
-	t.Helper()
-
-	if !strings.Contains(logs.String(), contain) {
-		t.Errorf("没有留下含 %q 的系统错误日志，日志：%s", contain, logs.String())
-	}
 }
 
 // assertBackupCodeStaysUnused 断言数据库出错后 2FA 仍处于启用状态，备用码一枚都没有被核销。
@@ -145,7 +135,7 @@ func assertSetup2FAReportsDatabaseErrorWhenPasskeyLookupFails(t *testing.T) {
 	failed := callSetup2FA(t, plainUserID, nil)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get passkey by user id failed")
+	logtest.AssertSysErrorContains(t, logs, "get passkey by user id failed")
 
 	testsupport.AssertAPISuccess(t, callSetup2FA(t, plainUserID, nil))
 
@@ -170,7 +160,7 @@ func assertDisable2FAReportsDatabaseErrorWhenBackupCodeLookupFails(t *testing.T)
 	failed := testsupport.Call(t, twofacontroller.Disable2FA, disableTwoFA(userID, testsupport.TwoFATestBackupCode))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "validate 2fa code failed")
+	logtest.AssertSysErrorContains(t, logs, "validate 2fa code failed")
 	assertBackupCodeStaysUnused(t, userID)
 
 	stop = testsupport.FailUpdates(t, testsupport.TableOf(backupCodeTable))
@@ -202,7 +192,7 @@ func assertVerify2FALoginReportsDatabaseErrorWhenBackupCodeLookupFails(t *testin
 	failed := callVerify2FALogin(t, userID, testsupport.TwoFATestBackupCode)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "validate 2fa code failed")
+	logtest.AssertSysErrorContains(t, logs, "validate 2fa code failed")
 	assertBackupCodeStaysUnused(t, userID)
 
 	stop = testsupport.FailUpdates(t, testsupport.TableOf(backupCodeTable))
@@ -234,7 +224,7 @@ func assertGet2FAStatusReportsDatabaseErrorWhenBackupCodeCountFails(t *testing.T
 	failed := testsupport.Call(t, twofacontroller.Get2FAStatus, twoFAStatusRequest(userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get unused backup code count failed")
+	logtest.AssertSysErrorContains(t, logs, "get unused backup code count failed")
 
 	ok := testsupport.Call(t, twofacontroller.Get2FAStatus, twoFAStatusRequest(userID))
 	testsupport.AssertAPISuccess(t, ok)

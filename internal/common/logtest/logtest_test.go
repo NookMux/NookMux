@@ -26,6 +26,14 @@ func TestCaptureSysWritersSeparatesLevels(t *testing.T) {
 		}
 	})
 
+	t.Run("含有目标文本", func(t *testing.T) {
+		_, failures := logtest.CaptureSysWriters(t)
+
+		common.SysError("failure line")
+
+		logtest.AssertSysErrorContains(t, failures, "failure line")
+	})
+
 	if gin.DefaultWriter != previousWriter || gin.DefaultErrorWriter != previousErrorWriter {
 		t.Errorf("子测试结束后 writer 未复原：DefaultWriter 是原值 %v，DefaultErrorWriter 是原值 %v",
 			gin.DefaultWriter == previousWriter, gin.DefaultErrorWriter == previousErrorWriter)

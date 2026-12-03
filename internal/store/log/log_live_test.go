@@ -1,7 +1,6 @@
 package logstore_test
 
 import (
-	"sync"
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
@@ -10,7 +9,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // logRange 是日志清理用例的时间区间；logBatchSize 是清理时每条语句删除的条数上限。
@@ -30,19 +28,6 @@ func bootLogStore(t *testing.T) {
 	}
 	if err := dbmigrate.InitLogDB(); err != nil {
 		t.Fatalf("InitLogDB 失败: %v", err)
-	}
-}
-
-// insertRows 把 rows 逐行以 map 行写入 model 所指的表。不用结构体 Create：GORM 会把
-// 结构体里带 default 标签的零值替换成默认值，写入的数据会失真。也不走 CreateInBatches：
-// 模型带默认值列、数据库支持 RETURNING 时，它把回填的主键行追加进批次切片，覆盖调用方
-// 切片里下一批的数据。
-func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
-	t.Helper()
-	for i, row := range rows {
-		if err := handle.Model(model).Create(row).Error; err != nil {
-			t.Fatalf("写入 %T 第 %d 行失败: %v", model, i, err)
-		}
 	}
 }
 
@@ -90,16 +75,16 @@ func remainingLogTimes(t *testing.T) []int64 {
 func TestLiveDeleteLogsInRangeDeletesInBoundedBatches(t *testing.T) {
 	bootLogStore(t)
 
-	insertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeStart-25, 25))
-	insertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeStart, 250))
-	insertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeEnd+1, 25))
+	storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeStart-25, 25))
+	storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeStart, 250))
+	storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeEnd+1, 25))
 
-	rows := recordStatementRows(t, dbstore.LOG_DB, "logs")
+	rows := storetest.RecordStatementRows(t, dbstore.LOG_DB, "logs")
 
 	deleted, err := logstore.DeleteLogsInRange(t.Context(), logRangeStart, logRangeEnd, logBatchSize)
 	require.NoError(t, err)
 	assert.Equal(t, int64(250), deleted)
-	assert.Equal(t, []int64{100, 100, 50}, rows.take(), "每条语句最多删除 logBatchSize 条")
+	assert.Equal(t, []int64{100, 100, 50}, rows.Take(), "每条语句最多删除 logBatchSize 条")
 	want := append(timeRange(logRangeStart-25, logRangeStart-1), timeRange(logRangeEnd+1, logRangeEnd+25)...)
 	assert.Equal(t, want, remainingLogTimes(t), "区间外的日志必须原样保留")
 
@@ -107,7 +92,7 @@ func TestLiveDeleteLogsInRangeDeletesInBoundedBatches(t *testing.T) {
 	deleted, err = logstore.DeleteOldLog(t.Context(), logRangeEnd+25, logBatchSize)
 	require.NoError(t, err)
 	assert.Equal(t, int64(50), deleted)
-	assert.Equal(t, []int64{50}, rows.take())
+	assert.Equal(t, []int64{50}, rows.Take())
 	assert.Empty(t, remainingLogTimes(t))
 }
 
@@ -116,51 +101,13 @@ func TestLiveDeleteLogsInRangeDefaultBatchSize(t *testing.T) {
 	bootLogStore(t)
 
 	for _, limit := range []int{0, -1} {
-		insertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeStart, 250))
-		rows := recordStatementRows(t, dbstore.LOG_DB, "logs")
+		storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, logRows(logRangeStart, 250))
+		rows := storetest.RecordStatementRows(t, dbstore.LOG_DB, "logs")
 
 		deleted, err := logstore.DeleteLogsInRange(t.Context(), logRangeStart, logRangeEnd, limit)
 		require.NoError(t, err)
 		assert.Equal(t, int64(250), deleted, "limit=%d", limit)
-		assert.Equal(t, []int64{100, 100, 50}, rows.take(), "limit=%d 时每条语句最多删除 100 条", limit)
+		assert.Equal(t, []int64{100, 100, 50}, rows.Take(), "limit=%d 时每条语句最多删除 100 条", limit)
 		assert.Empty(t, remainingLogTimes(t))
 	}
-}
-
-// statementRows 按执行顺序记录同一张表上每条 DELETE / UPDATE 语句影响的行数。
-type statementRows struct {
-	mu   sync.Mutex
-	rows []int64
-}
-
-// take 返回到目前为止记录到的各行数，并清空记录。
-func (r *statementRows) take() []int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rows := r.rows
-	r.rows = nil
-	return rows
-}
-
-// recordStatementRows 在 handle 上记录针对 table 的每条 DELETE / UPDATE 语句影响的行数，
-// 供断言单条语句影响的行数不超过批大小（软删除模型的删除是一条 UPDATE）。
-func recordStatementRows(t *testing.T, handle *dbstore.Handle, table string) *statementRows {
-	t.Helper()
-	recorded := &statementRows{}
-	record := func(tx *gorm.DB) {
-		if tx.Error != nil || tx.Statement.Table != table {
-			return
-		}
-		recorded.mu.Lock()
-		recorded.rows = append(recorded.rows, tx.RowsAffected)
-		recorded.mu.Unlock()
-	}
-	const callback = "live_test:record_statement_rows"
-	if err := handle.Callback().Delete().After("gorm:delete").Register(callback, record); err != nil {
-		t.Fatalf("注册 DELETE 语句记录回调失败: %v", err)
-	}
-	if err := handle.Callback().Update().After("gorm:update").Register(callback, record); err != nil {
-		t.Fatalf("注册 UPDATE 语句记录回调失败: %v", err)
-	}
-	return recorded
 }

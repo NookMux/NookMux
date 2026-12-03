@@ -6,6 +6,7 @@ import (
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -60,7 +61,7 @@ func adminLogContents(t *testing.T, modelName, ip, ua, xTitle, httpReferer strin
 func assertLogLikeFiltersMatchLiterally(t *testing.T) {
 	t.Helper()
 
-	insertRows(t, dbstore.LOG_DB, &logstore.Log{}, likeFilterLogRows())
+	storetest.InsertRows(t, dbstore.LOG_DB, &logstore.Log{}, likeFilterLogRows())
 	all := []string{"日志-5", "日志-4", "日志-3", "日志-2", "日志-1"}
 
 	assert.Equal(t, all, adminLogContents(t, "", "", "", "", ""), "不带筛选条件时返回全部日志")

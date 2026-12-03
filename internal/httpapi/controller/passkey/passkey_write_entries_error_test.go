@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	passkeycontroller "github.com/NookMux/NookMux/internal/httpapi/controller/passkey"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -180,8 +181,8 @@ func assertPasskeyWriteCaseReportsTheCause(t *testing.T, writeCase passkeyWriteC
 	failed := call()
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, writeCase.failureLog)
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, writeCase.failureLog)
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	unchanged(t)
 
 	testsupport.AssertAPISuccess(t, call())

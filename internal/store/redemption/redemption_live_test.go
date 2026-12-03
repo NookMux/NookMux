@@ -2,7 +2,6 @@ package redemptionstore_test
 
 import (
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // redemptionBatchSize 是清理失效兑换码时每条语句删除的行数上限。
@@ -26,19 +24,6 @@ func bootRedemptionStore(t *testing.T) {
 	storetest.RunAsMaster(t)
 	if err := dbmigrate.InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
-	}
-}
-
-// insertRows 把 rows 逐行以 map 行写入 model 所指的表。不用结构体 Create：GORM 会把
-// 结构体里带 default 标签的零值替换成默认值，写入的数据会失真。也不走 CreateInBatches：
-// 模型带默认值列、数据库支持 RETURNING 时，它把回填的主键行追加进批次切片，覆盖调用方
-// 切片里下一批的数据。
-func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
-	t.Helper()
-	for i, row := range rows {
-		if err := handle.Model(model).Create(row).Error; err != nil {
-			t.Fatalf("写入 %T 第 %d 行失败: %v", model, i, err)
-		}
 	}
 }
 
@@ -80,19 +65,19 @@ func TestLiveDeleteInvalidRedemptionsSoftDeletesInBoundedBatches(t *testing.T) {
 	now := time.Now().Unix()
 	deletedAt := time.Now().Add(-time.Minute)
 	// 序号区间依次是 1–100、101–200、201–250、251–265、266–275、276–300，互不重叠。
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(1, 100, common.RedemptionCodeStatusUsed, 0, nil))
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(101, 100, common.RedemptionCodeStatusDisabled, 0, nil))
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(201, 50, common.RedemptionCodeStatusEnabled, now-3600, nil))
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(251, 15, common.RedemptionCodeStatusEnabled, 0, nil))
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(266, 10, common.RedemptionCodeStatusEnabled, now+3600, nil))
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(276, 25, common.RedemptionCodeStatusUsed, 0, &deletedAt))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(1, 100, common.RedemptionCodeStatusUsed, 0, nil))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(101, 100, common.RedemptionCodeStatusDisabled, 0, nil))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(201, 50, common.RedemptionCodeStatusEnabled, now-3600, nil))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(251, 15, common.RedemptionCodeStatusEnabled, 0, nil))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(266, 10, common.RedemptionCodeStatusEnabled, now+3600, nil))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(276, 25, common.RedemptionCodeStatusUsed, 0, &deletedAt))
 
-	rows := recordStatementRows(t, dbstore.DB, "redemptions")
+	rows := storetest.RecordStatementRows(t, dbstore.DB, "redemptions")
 
 	deleted, err := redemptionstore.DeleteInvalidRedemptions()
 	require.NoError(t, err)
 	assert.Equal(t, int64(250), deleted, "已失效且未软删除的兑换码全部删除")
-	assert.Equal(t, []int64{redemptionBatchSize, redemptionBatchSize, 50}, rows.take(), "每条语句最多软删除 redemptionBatchSize 行")
+	assert.Equal(t, []int64{redemptionBatchSize, redemptionBatchSize, 50}, rows.Take(), "每条语句最多软删除 redemptionBatchSize 行")
 
 	remaining := remainingRedemptionStatuses(t)
 	require.Len(t, remaining, 25, "有效的兑换码必须原样保留")
@@ -109,43 +94,5 @@ func TestLiveDeleteInvalidRedemptionsSoftDeletesInBoundedBatches(t *testing.T) {
 	deleted, err = redemptionstore.DeleteInvalidRedemptions()
 	require.NoError(t, err)
 	assert.Zero(t, deleted)
-	assert.Empty(t, rows.take())
-}
-
-// statementRows 按执行顺序记录同一张表上每条 DELETE / UPDATE 语句影响的行数。
-type statementRows struct {
-	mu   sync.Mutex
-	rows []int64
-}
-
-// take 返回到目前为止记录到的各行数，并清空记录。
-func (r *statementRows) take() []int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rows := r.rows
-	r.rows = nil
-	return rows
-}
-
-// recordStatementRows 在 handle 上记录针对 table 的每条 DELETE / UPDATE 语句影响的行数，
-// 供断言单条语句影响的行数不超过批大小（软删除模型的删除是一条 UPDATE）。
-func recordStatementRows(t *testing.T, handle *dbstore.Handle, table string) *statementRows {
-	t.Helper()
-	recorded := &statementRows{}
-	record := func(tx *gorm.DB) {
-		if tx.Error != nil || tx.Statement.Table != table {
-			return
-		}
-		recorded.mu.Lock()
-		recorded.rows = append(recorded.rows, tx.RowsAffected)
-		recorded.mu.Unlock()
-	}
-	const callback = "live_test:record_statement_rows"
-	if err := handle.Callback().Delete().After("gorm:delete").Register(callback, record); err != nil {
-		t.Fatalf("注册 DELETE 语句记录回调失败: %v", err)
-	}
-	if err := handle.Callback().Update().After("gorm:update").Register(callback, record); err != nil {
-		t.Fatalf("注册 UPDATE 语句记录回调失败: %v", err)
-	}
-	return recorded
+	assert.Empty(t, rows.Take())
 }

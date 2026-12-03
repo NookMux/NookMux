@@ -51,6 +51,15 @@ func AssertKeptOnRegularLog(t testing.TB, regular, failures *bytes.Buffer, wants
 	}
 }
 
+// AssertSysErrorContains 断言系统错误日志 logs 里含有 contain。
+func AssertSysErrorContains(t testing.TB, logs *bytes.Buffer, contain string) {
+	t.Helper()
+
+	if !strings.Contains(logs.String(), contain) {
+		t.Errorf("没有留下含 %q 的系统错误日志，日志：%s", contain, logs.String())
+	}
+}
+
 // hasLineWithAll 报告 logs 里是否有一行同时含 wants 里的每一段。
 func hasLineWithAll(logs string, wants []string) bool {
 	for _, line := range strings.Split(logs, "\n") {

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
@@ -49,8 +50,8 @@ func assertPasskeyRegistrationFinishReturnsErrorWhenSessionCannotBeSaved(t *test
 	}
 	failed := browser.post(t, passkeyRegisterFinishPath, authenticator.attestation(t, challenge))
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeyCreateFailed)
-	assertSysErrorContains(t, logs, failureLog)
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, failureLog)
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 	assert.Equal(t, int64(0), countPasskeys(t, userID), "保存不了会话时凭据不应登记")
 
 	challenge = startNamedRegistration(t, browser, deviceName)
@@ -77,8 +78,8 @@ func assertPasskeyLoginFinishReturnsErrorWhenSessionCannotBeSaved(t *testing.T) 
 	browser.poison.AtRequestStart()
 	failed := browser.post(t, passkeyLoginFinishPath, authenticator.assertion(t, challenge, userID))
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeyStateInvalid)
-	assertSysErrorContains(t, logs, "pop passkey login session failed")
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, "pop passkey login session failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 
 	status := browser.get(t, passkeyStatusPath)
 	if status.Success || status.Status != http.StatusUnauthorized {
@@ -117,8 +118,8 @@ func assertPasskeyVerifyFinishReturnsErrorWhenSessionCannotBeSaved(t *testing.T,
 	}
 	failed := browser.post(t, passkeyVerifyFinishPath, authenticator.assertion(t, challenge, userID))
 	testsupport.AssertAPIFailure(t, failed, failureMessage)
-	assertSysErrorContains(t, logs, failureLog)
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, failureLog)
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 
 	challenge = startPasskeyVerify(t, browser)
 	ok := browser.post(t, passkeyVerifyFinishPath, authenticator.assertion(t, challenge, userID))

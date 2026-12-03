@@ -10,6 +10,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	redemptionstore "github.com/NookMux/NookMux/internal/store/redemption"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
@@ -26,7 +27,7 @@ func assertRedeemReportsLookupFailure(t *testing.T) {
 	t.Helper()
 
 	userID := testsupport.SeedUser(t, "redeem-lookup-failure", nil)
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(1, 1, common.RedemptionCodeStatusEnabled, 0, nil))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(1, 1, common.RedemptionCodeStatusEnabled, 0, nil))
 	const key = "00000000000000000000000000000001"
 	userQuota := func() int {
 		t.Helper()
@@ -68,7 +69,7 @@ func assertRedeemReportsLookupFailure(t *testing.T) {
 func assertRedemptionListsReportQueryFailure(t *testing.T) {
 	t.Helper()
 
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(1, 1, common.RedemptionCodeStatusEnabled, 0, nil))
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, redemptionRows(1, 1, common.RedemptionCodeStatusEnabled, 0, nil))
 
 	lists := []struct {
 		name string

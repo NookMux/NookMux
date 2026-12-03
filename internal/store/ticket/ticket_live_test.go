@@ -41,7 +41,7 @@ func TestLiveChangeTicketStatusBlocksSecondTransaction(t *testing.T) {
 	}
 
 	now := common.GetTimestamp()
-	insertRows(t, dbstore.DB, &ticketstore.Ticket{}, []map[string]any{{
+	storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, []map[string]any{{
 		"user_id":    1,
 		"title":      "行锁验证",
 		"type":       ticketstore.TicketTypeQuestion,
@@ -134,7 +134,7 @@ func TestLiveTicketWritesFollowFixedSequence(t *testing.T) {
 	}
 
 	createdAt := common.GetTimestamp() - 10
-	insertRows(t, dbstore.DB, &ticketstore.Ticket{}, []map[string]any{{
+	storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, []map[string]any{{
 		"user_id":    1,
 		"title":      "写序列验证",
 		"type":       ticketstore.TicketTypeBug,
@@ -230,17 +230,4 @@ func TestLiveTicketListMatchesKeywordLiterally(t *testing.T) {
 	}
 	ids := seedKeywordTickets(t)
 	assertTicketListMatchesKeywordLiterally(t, ids)
-}
-
-// insertRows 把 rows 逐行以 map 行写入 model 所指的表。不用结构体 Create：GORM 会把
-// 结构体里带 default 标签的零值替换成默认值，写入的数据会失真。也不走 CreateInBatches：
-// 模型带默认值列、数据库支持 RETURNING 时，它把回填的主键行追加进批次切片，覆盖调用方
-// 切片里下一批的数据。
-func insertRows(t *testing.T, handle *dbstore.Handle, model any, rows []map[string]any) {
-	t.Helper()
-	for i, row := range rows {
-		if err := handle.Model(model).Create(row).Error; err != nil {
-			t.Fatalf("写入 %T 第 %d 行失败: %v", model, i, err)
-		}
-	}
 }

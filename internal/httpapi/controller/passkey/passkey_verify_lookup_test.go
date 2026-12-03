@@ -3,6 +3,7 @@ package passkeycontroller_test
 import (
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 )
@@ -26,14 +27,14 @@ func assertPasskeyVerifyUsesTheCredentialListReadByTheController(t *testing.T) {
 	failed := browser.post(t, passkeyVerifyBeginPath, nil)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get passkeys failed")
+	logtest.AssertSysErrorContains(t, logs, "get passkeys failed")
 
 	challenge := startPasskeyVerify(t, browser)
 	stop = testsupport.FailReads(t, testsupport.TableOf(passkeyTable))
 	failed = browser.post(t, passkeyVerifyFinishPath, authenticator.assertion(t, challenge, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get passkeys failed")
+	logtest.AssertSysErrorContains(t, logs, "get passkeys failed")
 
 	// 读取正常：验证照常通过
 	challenge = startPasskeyVerify(t, browser)

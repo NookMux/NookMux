@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -211,7 +212,7 @@ func assertReportsDatabaseErrorWhenFailureCountIsNotRecorded(t *testing.T, entry
 	response := entry.call(t, userID, code.make(t))
 	stop()
 	testsupport.AssertAPIFailure(t, response, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, entry.failureLog)
+	logtest.AssertSysErrorContains(t, logs, entry.failureLog)
 	assertTwoFAFailureState(t, userID, 0, false, time.Now())
 }
 
@@ -230,7 +231,7 @@ func assertReportsDatabaseErrorWhenUsageIsNotRecorded(t *testing.T, entry twoFAE
 	response := entry.call(t, userID, code.make(t))
 	stop()
 	testsupport.AssertAPIFailure(t, response, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, entry.failureLog)
+	logtest.AssertSysErrorContains(t, logs, entry.failureLog)
 	assertBackupCodeStaysUnused(t, userID)
 
 	// 故障排除后重试即通过

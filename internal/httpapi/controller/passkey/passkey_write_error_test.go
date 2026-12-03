@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
@@ -29,9 +30,9 @@ func assertPasskeyRegisterFinishReportsTheWriteCause(t *testing.T) {
 	failed := browser.post(t, passkeyRegisterFinishPath, authenticator.attestation(t, challenge))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "create passkey credential failed")
-	assertSysErrorContains(t, logs, "passkey credential")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "create passkey credential failed")
+	logtest.AssertSysErrorContains(t, logs, "passkey credential")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assert.Equal(t, int64(0), countPasskeys(t, userID), "登记失败后用户绑定的凭据条数")
 
 	challenge = startRegistration(t, browser)
@@ -57,8 +58,8 @@ func assertPasskeyLoginFinishReportsTheWriteCause(t *testing.T) {
 	failed := browser.post(t, passkeyLoginFinishPath, authenticator.assertion(t, challenge, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "update passkey credential failed")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "update passkey credential failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 
 	status := browser.get(t, passkeyStatusPath)
 	if status.Success || status.Status != http.StatusUnauthorized {

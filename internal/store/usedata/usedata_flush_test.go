@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -231,7 +232,7 @@ func assertSaveQuotaDataCachePersistsRetriedRowsAfterRecovery(t *testing.T) {
 	t.Helper()
 	resetQuotaDataCache(t)
 	hour := quotaRangeStart
-	insertRows(t, dbstore.DB, &usedatastore.QuotaData{}, []map[string]any{{
+	storetest.InsertRows(t, dbstore.DB, &usedatastore.QuotaData{}, []map[string]any{{
 		"user_id": 421, "username": "user-421", "model_name": "live-model", "platform": "web",
 		"created_at": hour, "token_used": 1, "count": 1, "fail_count": 0, "quota": 2,
 	}})

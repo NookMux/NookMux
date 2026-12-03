@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
@@ -136,8 +137,8 @@ func assertPasskeyLoginFinishSeparatesUserLookupFailureFromSystemFailure(t *test
 	refused := browser.post(t, passkeyLoginFinishPath, authenticator.assertion(t, challenge, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, refused, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "finish passkey login failed")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "finish passkey login failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assertPasskeyNotLoggedIn(t, browser, refused)
 	assertPasskeyUsageUnchanged(t, authenticator)
 

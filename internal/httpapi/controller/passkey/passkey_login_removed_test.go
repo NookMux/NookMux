@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
@@ -72,8 +73,8 @@ func assertPasskeyLoginFinishSeparatesUnknownCredentialFromLookupFailure(t *test
 	failed := browser.post(t, passkeyLoginFinishPath, authenticator.assertion(t, challenge, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "finish passkey login failed")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "finish passkey login failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assert.NotContains(t, logs.String(), testsupport.MessageOf(t, i18n.MsgPasskeyCredentialNotFound), "查找出错不应记成未找到凭据")
 }
 

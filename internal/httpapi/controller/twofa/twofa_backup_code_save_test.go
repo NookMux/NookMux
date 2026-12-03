@@ -3,6 +3,7 @@ package twofacontroller_test
 import (
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -23,8 +24,8 @@ func assertSetup2FAReportsCauseWhenBackupCodesCannotBeSaved(t *testing.T) {
 	failed := callSetup2FA(t, userID, nil)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgTwoFABackupSaveFailed)
-	assertSysErrorContains(t, logs, "保存备用码失败")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "保存备用码失败")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 
 	testsupport.AssertAPISuccess(t, callSetup2FA(t, userID, nil))
 }
@@ -43,8 +44,8 @@ func assertRegenerateBackupCodesReportsCauseWhenBackupCodesCannotBeSaved(t *test
 	failed := testsupport.Call(t, twofacontroller.RegenerateBackupCodes, regenerateBackupCodes(userID, validTOTPCode(t)))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgTwoFABackupSaveFailed)
-	assertSysErrorContains(t, logs, "保存备用码失败")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "保存备用码失败")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assert.Equal(t, 1, countUnusedBackupCodes(t, userID), "新的备用码保存失败时旧的备用码保持可用")
 }
 

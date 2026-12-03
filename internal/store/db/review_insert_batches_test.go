@@ -8,6 +8,7 @@ import (
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
 )
 
@@ -29,14 +30,14 @@ func TestReviewInsertBatchesHonorsDialectBindParams(t *testing.T) {
 	if err := handle.AutoMigrate(&WideRow{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-	recorded := recordCreatedRows(t, handle, "dbstore_wide_rows")
+	recorded := storetest.RecordCreatedRows(t, handle, "dbstore_wide_rows")
 	rows := make([]WideRow, 200)
 	if err := handle.InsertBatches(&rows); err != nil {
 		t.Fatalf("InsertBatches 失败: %v", err)
 	}
 	limit := min(dbstore.MaxInsertRows, handle.Dialect.MaxInsertRows(),
 		min(dbstore.MaxBindParams, handle.Dialect.MaxBindParams())/columns)
-	if got, want := recorded.take(), insertBatchSizes(len(rows), limit); !slices.Equal(got, want) {
+	if got, want := recorded.Take(), insertBatchSizes(len(rows), limit); !slices.Equal(got, want) {
 		t.Errorf("方言 MaxBindParams() = %d 时每条 INSERT 写入的行数 = %v, want %v",
 			handle.Dialect.MaxBindParams(), got, want)
 	}
@@ -49,12 +50,12 @@ func TestReviewInsertBatchesHonorsSessionCreateBatchSize(t *testing.T) {
 	if err := handle.AutoMigrate(&hookRow{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-	recorded := recordCreatedRows(t, handle, "dbstore_hook_rows")
+	recorded := storetest.RecordCreatedRows(t, handle, "dbstore_hook_rows")
 	rows := hookRows(250)
 	if err := handle.Session(&gorm.Session{CreateBatchSize: 40}).InsertBatches(&rows); err != nil {
 		t.Fatalf("InsertBatches 失败: %v", err)
 	}
-	if got, want := recorded.take(), []int64{40, 40, 40, 40, 40, 40, 10}; !slices.Equal(got, want) {
+	if got, want := recorded.Take(), []int64{40, 40, 40, 40, 40, 40, 10}; !slices.Equal(got, want) {
 		t.Errorf("CreateBatchSize = 40 时每条 INSERT 写入的行数 = %v, want %v", got, want)
 	}
 }
@@ -101,7 +102,7 @@ func TestLiveReviewInsertBatchesKingbaseBindParams(t *testing.T) {
 	}
 	const columns = 65
 	handle := openLiveHandle(t, &WideRow{})
-	recorded := recordCreatedRows(t, handle, "dbstore_wide_rows")
+	recorded := storetest.RecordCreatedRows(t, handle, "dbstore_wide_rows")
 	binds := recordInsertBinds(t, handle, "dbstore_wide_rows")
 	rows := make([]WideRow, 200)
 	start := time.Now()
@@ -109,7 +110,7 @@ func TestLiveReviewInsertBatchesKingbaseBindParams(t *testing.T) {
 		t.Fatalf("InsertBatches 失败: %v", err)
 	}
 	elapsed := time.Since(start)
-	sizes, counts := recorded.take(), binds.take()
+	sizes, counts := recorded.Take(), binds.take()
 	t.Logf("200 行插入耗时 %s，每条 INSERT 的行数 %v，绑定的参数个数 %v", elapsed, sizes, counts)
 	bindLimit := min(dbstore.MaxBindParams, handle.Dialect.MaxBindParams())
 	rowLimit := min(dbstore.MaxInsertRows, handle.Dialect.MaxInsertRows(), bindLimit/columns)

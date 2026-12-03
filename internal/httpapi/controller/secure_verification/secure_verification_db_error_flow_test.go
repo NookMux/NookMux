@@ -1,7 +1,6 @@
 package secureverificationcontroller_test
 
 import (
-	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	secureverificationcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/secure_verification"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -56,15 +56,6 @@ func seedBackupCode(t *testing.T, userID int) {
 
 	testsupport.SeedTwoFA(t, userID, time.Time{})
 	require.NoError(t, twofastore.CreateBackupCodes(userID, []string{testsupport.TwoFATestBackupCode}), "登记备用码")
-}
-
-// assertSysErrorContains 断言 logs 里有 contain 所指的系统错误日志。
-func assertSysErrorContains(t *testing.T, logs *bytes.Buffer, contain string) {
-	t.Helper()
-
-	if !strings.Contains(logs.String(), contain) {
-		t.Errorf("没有留下含 %q 的系统错误日志，日志：%s", contain, logs.String())
-	}
 }
 
 // unusedBackupCodes 返回用户 userID 未被核销的备用码数量。
@@ -116,7 +107,7 @@ func assertUniversalVerifyReturnsDatabaseErrorWhenPasskeyLookupFails(t *testing.
 	failed := callWithSession(t, passkeyUserID, http.MethodPost, "/verify", universalVerifyBody("passkey", ""), secureverificationcontroller.UniversalVerify)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get passkey by user id failed")
+	logtest.AssertSysErrorContains(t, logs, "get passkey by user id failed")
 
 	response := callWithSession(t, passkeyUserID, http.MethodPost, "/verify", universalVerifyBody("passkey", ""), secureverificationcontroller.UniversalVerify)
 	testsupport.AssertAPIFailure(t, response, i18n.MsgSecureVerifyPasskeyRequired)
@@ -158,7 +149,7 @@ func assertUniversalVerifyReturnsDatabaseErrorWhenBackupCodeLookupFails(t *testi
 	failed := callWithSession(t, userID, http.MethodPost, "/verify", universalVerifyBody("2fa", testsupport.TwoFATestBackupCode), secureverificationcontroller.UniversalVerify)
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "validate 2fa code failed")
+	logtest.AssertSysErrorContains(t, logs, "validate 2fa code failed")
 	assert.Equal(t, 1, unusedBackupCodes(t, userID), "未使用的备用码数量")
 
 	stop = testsupport.FailUpdates(t, testsupport.TableOf(backupCodeTable))

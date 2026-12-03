@@ -7,6 +7,7 @@ import (
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -58,7 +59,7 @@ func seedKeywordTickets(t *testing.T) map[string]int {
 
 	for i, title := range keywordTicketTitles {
 		createdAt := int64(101 + i)
-		insertRows(t, dbstore.DB, &ticketstore.Ticket{}, []map[string]any{{
+		storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, []map[string]any{{
 			"user_id":    keywordTicketUserId,
 			"title":      title,
 			"type":       ticketstore.TicketTypeBug,

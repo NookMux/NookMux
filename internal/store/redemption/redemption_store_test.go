@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	redemptionstore "github.com/NookMux/NookMux/internal/store/redemption"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -32,7 +33,7 @@ func seedNamedRedemptions(t *testing.T, firstSeq int, names ...string) {
 			"expired_time": 0,
 		})
 	}
-	insertRows(t, dbstore.DB, &redemptionstore.Redemption{}, rows)
+	storetest.InsertRows(t, dbstore.DB, &redemptionstore.Redemption{}, rows)
 }
 
 // searchRedemptionNames 按关键词 keyword 搜索兑换码，返回结果的名称（id 倒序）。

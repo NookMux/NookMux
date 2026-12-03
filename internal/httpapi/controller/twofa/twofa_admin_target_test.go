@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -32,8 +33,8 @@ func assertAdminDisable2FASeparatesMissingUserFromDatabaseError(t *testing.T) {
 	failed := testsupport.Call(t, twofacontroller.AdminDisable2FA, adminDisable2FA(adminID, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "get user by id failed")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "get user by id failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assert.Equal(t, int64(1), testsupport.CountEnabledTwoFA(t, userID), "读取被拒绝后 2FA 保持启用")
 
 	testsupport.AssertAPISuccess(t, testsupport.Call(t, twofacontroller.AdminDisable2FA, adminDisable2FA(adminID, userID)))

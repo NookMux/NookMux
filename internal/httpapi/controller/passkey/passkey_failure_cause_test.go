@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NookMux/NookMux/internal/common/logtest"
 	"github.com/NookMux/NookMux/internal/config/system"
 	passkeycontroller "github.com/NookMux/NookMux/internal/httpapi/controller/passkey"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
@@ -109,22 +110,22 @@ func assertPasskeyLoginBeginReportsConfigAndSessionCauses(t *testing.T) {
 		failed = browser.post(t, passkeyLoginBeginPath, nil)
 	})
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeyConfigInvalid)
-	assertSysErrorContains(t, logs, "build webauthn failed")
-	assertSysErrorContains(t, logs, "RPID")
+	logtest.AssertSysErrorContains(t, logs, "build webauthn failed")
+	logtest.AssertSysErrorContains(t, logs, "RPID")
 
 	withPasskeySetting(t, "Origins", "http://"+passkeyRPID, func() {
 		failed = browser.post(t, passkeyLoginBeginPath, nil)
 	})
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeyConfigInvalid)
-	assertSysErrorContains(t, logs, "build webauthn failed")
-	assertSysErrorContains(t, logs, "Origin")
+	logtest.AssertSysErrorContains(t, logs, "build webauthn failed")
+	logtest.AssertSysErrorContains(t, logs, "Origin")
 
 	logs.Reset()
 	browser.poison.AtRequestStart()
 	failed = browser.post(t, passkeyLoginBeginPath, nil)
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgUserSessionSaveFailed)
-	assertSysErrorContains(t, logs, "save passkey login session failed")
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, "save passkey login session failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 
 	startPasskeyLogin(t, browser)
 }
@@ -148,15 +149,15 @@ func assertPasskeyVerifyBeginReportsConfigAndSessionCauses(t *testing.T) {
 		failed = browser.post(t, passkeyVerifyBeginPath, nil)
 	})
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeyConfigInvalid)
-	assertSysErrorContains(t, logs, "build webauthn failed")
-	assertSysErrorContains(t, logs, "RPID")
+	logtest.AssertSysErrorContains(t, logs, "build webauthn failed")
+	logtest.AssertSysErrorContains(t, logs, "RPID")
 
 	logs.Reset()
 	browser.poison.AtRequestStart()
 	failed = browser.post(t, passkeyVerifyBeginPath, nil)
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgUserSessionSaveFailed)
-	assertSysErrorContains(t, logs, "save passkey verify session failed")
-	assertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
+	logtest.AssertSysErrorContains(t, logs, "save passkey verify session failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.SessionSaveFailure)
 
 	startPasskeyVerify(t, browser)
 }
@@ -177,16 +178,16 @@ func assertPasskeyRegistrationReportsConfigFailure(t *testing.T) {
 		failed = browser.post(t, passkeyRegisterBeginPath, nil)
 	})
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeyConfigInvalid)
-	assertSysErrorContains(t, logs, "build webauthn failed")
-	assertSysErrorContains(t, logs, "Origin")
+	logtest.AssertSysErrorContains(t, logs, "build webauthn failed")
+	logtest.AssertSysErrorContains(t, logs, "Origin")
 
 	logs.Reset()
 	withPasskeySetting(t, "RPID", "192.168.1.1", func() {
 		failed = browser.post(t, passkeyRegisterBeginPath, nil)
 	})
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgPasskeyConfigInvalid)
-	assertSysErrorContains(t, logs, "build webauthn failed")
-	assertSysErrorContains(t, logs, "RPID")
+	logtest.AssertSysErrorContains(t, logs, "build webauthn failed")
+	logtest.AssertSysErrorContains(t, logs, "RPID")
 
 	startRegistration(t, browser)
 }
@@ -218,7 +219,7 @@ func assertPasskeyVerifyFinishSeparatesUnknownCredentialFromRejectedAssertion(t 
 	challenge = startPasskeyVerify(t, browser)
 	refused = browser.post(t, passkeyVerifyFinishPath, forged.assertion(t, challenge, userID))
 	testsupport.AssertAPIFailure(t, refused, i18n.MsgPasskeyVerifyFailed)
-	assertSysErrorContains(t, logs, "finish passkey verification failed")
+	logtest.AssertSysErrorContains(t, logs, "finish passkey verification failed")
 
 	// 针对上一次仪式的 challenge
 	staleChallenge := startPasskeyVerify(t, browser)
@@ -249,7 +250,7 @@ func assertPasskeyLoginFinishReportsMissingUserAfterFindingCredential(t *testing
 	challenge := startPasskeyLogin(t, browser)
 	refused := browser.post(t, passkeyLoginFinishPath, authenticator.assertion(t, challenge, userID))
 	testsupport.AssertAPIFailure(t, refused, i18n.MsgPasskeyUserInfoFailed)
-	assertSysErrorContains(t, logs, "finish passkey login failed")
+	logtest.AssertSysErrorContains(t, logs, "finish passkey login failed")
 	assert.NotContains(t, logs.String(), testsupport.FaultError.Error(), "用户不存在不是数据库错误")
 	assertPasskeyNotLoggedIn(t, browser, refused)
 }
@@ -298,8 +299,8 @@ func assertPasskeyEntriesSeparateSessionUserLookupFailureFromRejection(t *testin
 				t.Fatalf("读取会话里的用户被拒绝时按未登录回应了（响应 %s）", failed.Body)
 			}
 			testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-			assertSysErrorContains(t, logs, "failed to get session user by id")
-			assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+			logtest.AssertSysErrorContains(t, logs, "failed to get session user by id")
+			logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 		})
 	}
 
@@ -353,8 +354,8 @@ func assertPasskeyManagementSeparatesMissingCredentialFromDatabaseError(t *testi
 			failed := callSignedIn(t, userID, entry.verified, entry.request, entry.handler)
 			stop()
 			testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-			assertSysErrorContains(t, logs, "get passkey by id failed")
-			assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+			logtest.AssertSysErrorContains(t, logs, "get passkey by id failed")
+			logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 		})
 	}
 }
@@ -379,8 +380,8 @@ func assertAdminResetPasskeySeparatesMissingUserFromDatabaseError(t *testing.T) 
 	failed := testsupport.Call(t, passkeycontroller.AdminResetPasskey, adminResetPasskey(adminID, userID))
 	stop()
 	testsupport.AssertAPIFailure(t, failed, i18n.MsgDatabaseError)
-	assertSysErrorContains(t, logs, "fill user by id failed")
-	assertSysErrorContains(t, logs, testsupport.FaultError.Error())
+	logtest.AssertSysErrorContains(t, logs, "fill user by id failed")
+	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 	assert.Equal(t, int64(1), countPasskeys(t, userID), "读取被拒绝后凭据保持绑定")
 
 	testsupport.AssertAPISuccess(t, testsupport.Call(t, passkeycontroller.AdminResetPasskey, adminResetPasskey(adminID, userID)))

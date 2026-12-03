@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
 )
 
@@ -51,24 +52,6 @@ type WideRow struct {
 }
 
 func (WideRow) TableName() string { return "dbstore_wide_rows" }
-
-// recordCreatedRows 在 handle 上记录针对 table 的每条 INSERT 语句写入的行数。
-func recordCreatedRows(t *testing.T, handle *dbstore.Handle, table string) *statementRows {
-	t.Helper()
-	recorded := &statementRows{}
-	record := func(tx *gorm.DB) {
-		if tx.Error != nil || tx.Statement.Table != table {
-			return
-		}
-		recorded.mu.Lock()
-		recorded.rows = append(recorded.rows, tx.RowsAffected)
-		recorded.mu.Unlock()
-	}
-	if err := handle.Callback().Create().After("gorm:create").Register("live_test:record_created_rows:"+table, record); err != nil {
-		t.Fatalf("注册 INSERT 语句记录回调失败: %v", err)
-	}
-	return recorded
-}
 
 // insertBatchSizes 给出 total 行按每批 size 行切开之后各批的行数，最后一批可以不满。
 func insertBatchSizes(total, size int) []int64 {
@@ -235,12 +218,12 @@ func TestLiveInsertBatches(t *testing.T) {
 		// hookRow 三个列：批大小是行数上限，即 MaxInsertRows 与方言 MaxInsertRows() 里较小的。
 		rowLimit := min(dbstore.MaxInsertRows, handle.Dialect.MaxInsertRows())
 		clear(t, &hookRow{})
-		recorded := recordCreatedRows(t, handle, "dbstore_hook_rows")
+		recorded := storetest.RecordCreatedRows(t, handle, "dbstore_hook_rows")
 		rows := hookRows(1100)
 		if err := handle.InsertBatches(&rows); err != nil {
 			t.Fatalf("InsertBatches 失败: %v", err)
 		}
-		if got, want := recorded.take(), insertBatchSizes(1100, rowLimit); !slices.Equal(got, want) {
+		if got, want := recorded.Take(), insertBatchSizes(1100, rowLimit); !slices.Equal(got, want) {
 			t.Errorf("每条 INSERT 写入的行数 = %v, want %v", got, want)
 		}
 
@@ -248,12 +231,12 @@ func TestLiveInsertBatches(t *testing.T) {
 		// 较小的：其余五个库是 30000 ÷ 65 = 461 行，金仓是 3000 ÷ 65 = 46 行。
 		wideLimit := min(rowLimit, min(dbstore.MaxBindParams, handle.Dialect.MaxBindParams())/65)
 		clear(t, &WideRow{})
-		recorded = recordCreatedRows(t, handle, "dbstore_wide_rows")
+		recorded = storetest.RecordCreatedRows(t, handle, "dbstore_wide_rows")
 		wide := make([]WideRow, 1000)
 		if err := handle.InsertBatches(&wide); err != nil {
 			t.Fatalf("InsertBatches 失败: %v", err)
 		}
-		if got, want := recorded.take(), insertBatchSizes(1000, wideLimit); !slices.Equal(got, want) {
+		if got, want := recorded.Take(), insertBatchSizes(1000, wideLimit); !slices.Equal(got, want) {
 			t.Errorf("每条 INSERT 写入的行数 = %v, want %v", got, want)
 		}
 		var count int64
@@ -263,12 +246,12 @@ func TestLiveInsertBatches(t *testing.T) {
 
 		// 会话的 CreateBatchSize 更小时取它。
 		clear(t, &hookRow{})
-		recorded = recordCreatedRows(t, handle, "dbstore_hook_rows")
+		recorded = storetest.RecordCreatedRows(t, handle, "dbstore_hook_rows")
 		batched := hookRows(250)
 		if err := handle.Session(&gorm.Session{CreateBatchSize: 100}).InsertBatches(&batched); err != nil {
 			t.Fatalf("InsertBatches 失败: %v", err)
 		}
-		if got, want := recorded.take(), []int64{100, 100, 50}; !slices.Equal(got, want) {
+		if got, want := recorded.Take(), []int64{100, 100, 50}; !slices.Equal(got, want) {
 			t.Errorf("每条 INSERT 写入的行数 = %v, want %v", got, want)
 		}
 	})
