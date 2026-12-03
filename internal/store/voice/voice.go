@@ -248,7 +248,7 @@ func ResolveVoiceForTTS(voiceId string) (found bool, upstreamVoiceId string, all
 
 // GetEnabledMiniMaxChannelForGroup 查找一个启用中的 MiniMax 类型渠道，其所属分组包含指定 group。
 // 用于定制音色流程的上游调用（文件上传、voice_clone）。返回的渠道包含 key 等敏感字段。
-// group 为空时匹配默认分组。
+// group 为空、all 或 null 时不限分组。
 func GetEnabledMiniMaxChannelForGroup(group string) (*channelstore.Channel, error) {
 	return channelstore.GetEnabledChannelByTypeInGroup(channelconstant.ChannelTypeMiniMax, group)
 }
