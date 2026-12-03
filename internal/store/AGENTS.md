@@ -80,7 +80,7 @@
 - 建号与注册赠送：用户行（余额取新用户注册赠送）、邀请码赠送与邀请奖励在同一个事务里写入，任一步失败整体回滚、不留下账号，赠送日志在事务提交之后写入（`RegistrationRewards.RecordLogs`）。密码注册经 `(*User).Insert` 完成；第三方登录建号经 `(*User).InsertWithOAuthBinding` 在同一个事务里写入用户行、第三方账号绑定与注册赠送。
 - 工单：回复与改状态由仓储函数开启事务（`ticketstore.ReplyTicket`、`ticketstore.ChangeTicketStatus`），加锁读出工单后调用调用方给出的回调做写入前的判定，回调通过后才写入条目与工单；新建工单与首条条目由 `ticketstore.CreateTicket` 在同一个事务里写入。
 - 渠道行与能力行在同一事务里写入（新建、编辑、按标签批量编辑、批量设置标签、切换状态、删除渠道），事务由仓储函数开启，提交之后才同步内存渠道缓存。
-- 定价缓存与动态倍率缓存的加载函数（`pricingstore.RefreshPricing`、`channelstore.InitDynamicRatioCache`）返回 error，加载失败时保留原有缓存。启动时加载失败由启动装配层终止启动；此后的到期重载、定时同步与改动后的刷新失败由调用处记系统错误日志。
+- 定价缓存与动态倍率缓存的加载函数（`pricingstore.RefreshPricing`、`channelstore.InitDynamicRatioCache`）返回 error，加载失败时保留原有缓存。启动时加载失败由启动装配层终止启动；此后的到期或缓存为空时的重新加载、定时同步与改动后的刷新失败由调用处记系统错误日志。
 - 数据迁移与清理脚本必须具备严格幂等性，确保可安全重复运行；出错即返回错误，由调用方终止启动。
 
 ## 验证
