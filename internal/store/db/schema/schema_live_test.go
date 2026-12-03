@@ -1,0 +1,1687 @@
+package dbschema
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
+	"github.com/NookMux/NookMux/internal/store/storetest"
+)
+
+// openLive 清空当前测试库并打开它的句柄，测试结束时关闭。
+func openLive(t *testing.T) (*dbstore.Handle, dialect.Kind) {
+	t.Helper()
+	target := storetest.Boot(t)
+	handle, err := dbstore.Open(target.Kind, target.DSN)
+	if err != nil {
+		t.Fatalf("打开 %s 库失败: %v", target.Kind, err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Close(); err != nil {
+			t.Errorf("关闭 %s 库的句柄失败: %v", target.Kind, err)
+		}
+	})
+	return handle, target.Kind
+}
+
+// openNeighbor 打开同一个实例上另一个库（PostgreSQL 系与 MySQL）或另一个模式（达梦）的句柄：database
+// 非空时替换连接串里的库名，schema 非空时替换达梦连接串里的当前模式。测试结束时关闭。
+func openNeighbor(t *testing.T, kind dialect.Kind, database, schema string) *dbstore.Handle {
+	t.Helper()
+	target := storetest.Current(t)
+	u, err := url.Parse(target.DSN)
+	if err != nil {
+		t.Fatalf("解析 %s 库的连接串失败: %v", kind, err)
+	}
+	if database != "" {
+		u.Path = "/" + database
+	}
+	if schema != "" {
+		query := u.Query()
+		query.Set("schema", schema)
+		u.RawQuery = query.Encode()
+	}
+	handle, err := dbstore.Open(kind, u.String())
+	if err != nil {
+		t.Fatalf("打开同一实例上的另一个库或模式失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Close(); err != nil {
+			t.Errorf("关闭句柄失败: %v", err)
+		}
+	})
+	return handle
+}
+
+// livePool 返回 handle 的连接池。
+func livePool(t *testing.T, handle *dbstore.Handle) *sql.DB {
+	t.Helper()
+	pool, err := handle.SQLDB()
+	if err != nil {
+		t.Fatalf("取出连接池失败: %v", err)
+	}
+	return pool
+}
+
+// liveConn 从 pool 取出一条连接，测试结束时归还。
+func liveConn(t *testing.T, pool *sql.DB) *sql.Conn {
+	t.Helper()
+	conn, err := pool.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("取出连接失败: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// liveExec 在连接上执行一条语句。
+func liveExec(t *testing.T, conn *sql.Conn, statement string, args ...any) {
+	t.Helper()
+	if _, err := conn.ExecContext(context.Background(), statement, args...); err != nil {
+		t.Fatalf("执行 %q 失败: %v", statement, err)
+	}
+}
+
+// liveStrings 执行一条只取第一列的查询，返回每一行的第一列。
+func liveStrings(t *testing.T, conn *sql.Conn, query string, args ...any) []string {
+	t.Helper()
+	rows, err := conn.QueryContext(context.Background(), query, args...)
+	if err != nil {
+		t.Fatalf("执行 %q 失败: %v", query, err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			t.Fatalf("读取 %q 的结果失败: %v", query, err)
+		}
+		out = append(out, value)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("读取 %q 的结果失败: %v", query, err)
+	}
+	return out
+}
+
+// liveString 执行一条只返回一个值的查询。
+func liveString(t *testing.T, conn *sql.Conn, query string, args ...any) string {
+	t.Helper()
+	got := liveStrings(t, conn, query, args...)
+	if len(got) != 1 {
+		t.Fatalf("%q 返回了 %d 行, want 1 行", query, len(got))
+	}
+	return got[0]
+}
+
+// lower 把一组名字转成小写。
+func lower(names []string) []string {
+	out := make([]string, len(names))
+	for i, name := range names {
+		out[i] = strings.ToLower(name)
+	}
+	return out
+}
+
+// sampleColumns 返回 sample_tokens 的列名（小写，按定义顺序）。
+func sampleColumns(t *testing.T, conn *sql.Conn, kind dialect.Kind) []string {
+	t.Helper()
+	switch {
+	case isPostgresFamily(kind):
+		return lower(liveStrings(t, conn, "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'sample_tokens' ORDER BY ordinal_position"))
+	case kind == dialect.MySQL:
+		return lower(liveStrings(t, conn, "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'sample_tokens' ORDER BY ordinal_position"))
+	case kind == dialect.Dameng:
+		return lower(liveStrings(t, conn, "SELECT column_name FROM all_tab_columns WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = 'SAMPLE_TOKENS' ORDER BY column_id"))
+	case kind == dialect.SQLite:
+		return lower(liveStrings(t, conn, "SELECT name FROM pragma_table_info('sample_tokens') ORDER BY cid"))
+	}
+	t.Fatalf("没有 %s 上的列名查询", kind)
+	return nil
+}
+
+// sampleIndexes 返回 sample_tokens 上显式建出的索引名（小写），不含数据库为主键或唯一约束自动建的索引。
+func sampleIndexes(t *testing.T, conn *sql.Conn, kind dialect.Kind) []string {
+	t.Helper()
+	switch {
+	case isPostgresFamily(kind):
+		return lower(liveStrings(t, conn, "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'sample_tokens'"))
+	case kind == dialect.MySQL:
+		return lower(liveStrings(t, conn, "SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'sample_tokens'"))
+	case kind == dialect.Dameng:
+		// 达梦为主键自动建的索引名形如 INDEX34070251。
+		return lower(liveStrings(t, conn, "SELECT index_name FROM all_indexes WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = 'SAMPLE_TOKENS' AND index_name NOT LIKE 'INDEX%'"))
+	case kind == dialect.SQLite:
+		return lower(liveStrings(t, conn, "SELECT name FROM pragma_index_list('sample_tokens') WHERE origin = 'c'"))
+	}
+	t.Fatalf("没有 %s 上的索引名查询", kind)
+	return nil
+}
+
+// safeText 给出 rollback_safe 在版本表里的文本：1 或 0。
+func safeText(kind dialect.Kind, safe bool) string {
+	if safe {
+		return "1"
+	}
+	return "0"
+}
+
+// liveRows 返回版本表里的全部版本行，每一行写成 "轨道:版本:名称:rollback_safe"。
+func liveRows(t *testing.T, conn *sql.Conn, kind dialect.Kind) []string {
+	t.Helper()
+	rows, err := conn.QueryContext(context.Background(), "SELECT track, version, name, rollback_safe FROM schema_migrations ORDER BY track, version")
+	if err != nil {
+		t.Fatalf("读取版本行失败: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var (
+			track, name, safe string
+			version           int
+		)
+		if err := rows.Scan(&track, &version, &name, &safe); err != nil {
+			t.Fatalf("读取版本行失败: %v", err)
+		}
+		out = append(out, fmt.Sprintf("%s:%d:%s:%s", track, version, name, truthText(t, safe)))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("读取版本行失败: %v", err)
+	}
+	return out
+}
+
+// truthText 把 rollback_safe 列的取值统一写成 1 或 0：PostgreSQL 系给出 true 或 false，其余数据库给出整数。
+func truthText(t *testing.T, value string) string {
+	t.Helper()
+	switch strings.ToLower(value) {
+	case "true", "t", "1":
+		return "1"
+	case "false", "f", "0":
+		return "0"
+	}
+	t.Fatalf("rollback_safe 列的取值 %q 不是布尔值", value)
+	return ""
+}
+
+// freshRows 给出示例脚本在一个全新的同库上执行之后应当有的版本行。
+func freshRows(kind dialect.Kind) []string {
+	return []string{
+		"log:1:sample_init:" + safeText(kind, true),
+		"main:1:sample_init:" + safeText(kind, true),
+		"main:2:sample_guarded:" + safeText(kind, kind == dialect.SQLite),
+	}
+}
+
+// legacyRows 给出示例脚本在一个存量的同库上执行之后应当有的版本行。
+func legacyRows(kind dialect.Kind) []string {
+	return []string{
+		"log:0:baseline:" + safeText(kind, true),
+		"log:1:sample_init:" + safeText(kind, true),
+		"main:0:baseline:" + safeText(kind, true),
+		"main:1:sample_init:" + safeText(kind, true),
+		"main:2:sample_guarded:" + safeText(kind, kind == dialect.SQLite),
+	}
+}
+
+// nopLogf 丢弃执行器与迁移锁的日志。
+func nopLogf(string, ...any) {}
+
+// liveOptions 给出对 handle 执行示例脚本两条轨道的参数。
+func liveOptions(handle *dbstore.Handle) Options {
+	return Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle, Logf: nopLogf}
+}
+
+// holdVersion 给出一个在迁移锁里停留 hold 这么久的 Go 迁移。
+func holdVersion(track Track, number int, hold time.Duration) GoVersion {
+	return GoVersion{Track: track, Number: number, Name: "hold", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
+		Run: func(Context) error {
+			time.Sleep(hold)
+			return nil
+		}}
+}
+
+// legacySampleStatements 按版本 1 的旧结构建出示例表，模拟旧版本程序留下的、还没有版本表的库。
+func legacySampleStatements(kind dialect.Kind) []string {
+	key := "key"
+	if kind == dialect.MySQL {
+		key = "`key`"
+	} else if kind == dialect.Dameng {
+		key = "\"key\""
+	}
+	integer := "INTEGER"
+	if kind == dialect.MySQL || kind == dialect.Dameng {
+		integer = "INT"
+	}
+	return []string{
+		"CREATE TABLE sample_tokens (id " + integer + " PRIMARY KEY, " + key + " VARCHAR(64) NOT NULL, name VARCHAR(64), reason VARCHAR(32))",
+		"CREATE INDEX sample_tokens_old_idx ON sample_tokens (name)",
+		"CREATE TABLE sample_logs (id " + integer + " PRIMARY KEY, message TEXT)",
+	}
+}
+
+// TestLiveRunSampleScriptsTwice 是示例脚本在一个空库上连续执行两遍：第一遍建出全部结构，第二遍不报错、
+// 不下发任何语句、结构不变。把版本 2 的版本行去掉、强迫它再执行一遍时，处在守卫之内的语句都不下发，
+// 结果不变。
+func TestLiveRunSampleScriptsTwice(t *testing.T) {
+	handle, kind := openLive(t)
+	conn := liveConn(t, livePool(t, handle))
+	plan := samplePlan(t)
+	var first recorder
+	if err := Run(context.Background(), plan, handle, first.options(handle)); err != nil {
+		t.Fatalf("第一遍执行失败: %v", err)
+	}
+	if got, want := liveRows(t, conn, kind), freshRows(kind); !slices.Equal(got, want) {
+		t.Errorf("第一遍之后的版本行 = %v, want %v", got, want)
+	}
+	if got, want := sampleColumns(t, conn, kind), wantSampleColumns(kind); !slices.Equal(got, want) {
+		t.Errorf("第一遍之后 sample_tokens 的列 = %v, want %v", got, want)
+	}
+	indexes := sampleIndexes(t, conn, kind)
+	if !slices.Contains(indexes, "sample_tokens_key_idx") || slices.Contains(indexes, "sample_tokens_old_idx") {
+		t.Errorf("第一遍之后 sample_tokens 的索引 = %v, want 含 sample_tokens_key_idx、不含 sample_tokens_old_idx", indexes)
+	}
+	tables := sampleTables(t, conn, kind)
+	for _, want := range []string{"sample_tokens", "sample_logs", "schema_migrations"} {
+		if !slices.Contains(tables, want) {
+			t.Errorf("第一遍之后库里没有表 %s：%v", want, tables)
+		}
+	}
+
+	var second recorder
+	if err := Run(context.Background(), plan, handle, second.options(handle)); err != nil {
+		t.Fatalf("第二遍执行失败: %v", err)
+	}
+	if len(second.sent) != 0 {
+		t.Errorf("第二遍下发了语句：%q", second.sent)
+	}
+	if got, want := liveRows(t, conn, kind), freshRows(kind); !slices.Equal(got, want) {
+		t.Errorf("第二遍之后的版本行 = %v, want %v", got, want)
+	}
+	assertSampleStructure(t, conn, kind)
+
+	// 第三遍：去掉版本 2 的版本行，强迫版本 2 再执行一遍。
+	liveExec(t, conn, "DELETE FROM schema_migrations WHERE track = 'main' AND version = 2")
+	var third recorder
+	if err := Run(context.Background(), plan, handle, third.options(handle)); err != nil {
+		t.Fatalf("第三遍执行失败: %v", err)
+	}
+	// 带 IF NOT EXISTS 的语句不在守卫之内，每一遍都下发；MySQL 的目录里没有这样的语句。
+	repeatable := 0
+	for _, statement := range third.sent {
+		if !strings.Contains(strings.ToUpper(statement), "IF NOT EXISTS") {
+			t.Errorf("重复执行版本 2 时下发了处在守卫之内的语句：%q", statement)
+		}
+		repeatable++
+	}
+	// MySQL 的目录里没有带 IF NOT EXISTS 的改表与建索引语句，只有一条带它的建表语句。
+	wantRepeatable := map[dialect.Kind]int{dialect.SQLite: 1, dialect.MySQL: 1, dialect.PostgreSQL: 2, dialect.OpenGauss: 2, dialect.Kingbase: 2, dialect.Dameng: 2}[kind]
+	if repeatable != wantRepeatable {
+		t.Errorf("重复执行版本 2 时下发了 %d 条语句, want %d：%q", repeatable, wantRepeatable, third.sent)
+	}
+	if got, want := liveRows(t, conn, kind), freshRows(kind); !slices.Equal(got, want) {
+		t.Errorf("第三遍之后的版本行 = %v, want %v", got, want)
+	}
+	assertSampleStructure(t, conn, kind)
+}
+
+// sampleTables 返回当前库（达梦是当前模式）里的表名，小写。
+func sampleTables(t *testing.T, conn *sql.Conn, kind dialect.Kind) []string {
+	t.Helper()
+	switch {
+	case isPostgresFamily(kind):
+		return lower(liveStrings(t, conn, "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'"))
+	case kind == dialect.MySQL:
+		return lower(liveStrings(t, conn, "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"))
+	case kind == dialect.Dameng:
+		return lower(liveStrings(t, conn, "SELECT table_name FROM all_tables WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"))
+	case kind == dialect.SQLite:
+		return lower(liveStrings(t, conn, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"))
+	}
+	t.Fatalf("没有 %s 上的表名查询", kind)
+	return nil
+}
+
+// wantSampleColumns 给出示例脚本全部执行之后 sample_tokens 的列：加上了 expired_at；reason 列的类型在
+// 其余数据库上从 VARCHAR(32) 改成 VARCHAR(64)，在 SQLite 上不能修改列的类型，改为按旧类型加出一个
+// 配套的列 reason_wide。
+func wantSampleColumns(kind dialect.Kind) []string {
+	if kind == dialect.SQLite {
+		return []string{"id", "key", "name", "reason", "expired_at", "reason_wide"}
+	}
+	return []string{"id", "key", "name", "reason", "expired_at"}
+}
+
+// assertSampleStructure 核对示例脚本全部执行之后的结构：列与 wantSampleColumns 相同，reason 列的类型已经
+// 改变（SQLite 上这一列已经删除），旧索引删除，新索引建出。
+func assertSampleStructure(t *testing.T, conn *sql.Conn, kind dialect.Kind) {
+	t.Helper()
+	if got, want := sampleColumns(t, conn, kind), wantSampleColumns(kind); !slices.Equal(got, want) {
+		t.Errorf("sample_tokens 的列 = %v, want %v", got, want)
+	}
+	if kind != dialect.SQLite {
+		guards, err := newGuards(context.Background(), kind, conn)
+		if err != nil {
+			t.Fatalf("构造守卫失败: %v", err)
+		}
+		wantType := map[dialect.Kind]string{
+			dialect.MySQL: "varchar(64)", dialect.PostgreSQL: "character varying(64)", dialect.OpenGauss: "character varying(64)",
+			dialect.Kingbase: "character varying(64 char)", dialect.Dameng: "varchar(64)",
+		}[kind]
+		if got, err := guards.columnType("sample_tokens", "reason"); err != nil || got != wantType {
+			t.Errorf("reason 列的类型 = %q, %v, want %q", got, err, wantType)
+		}
+	}
+	indexes := sampleIndexes(t, conn, kind)
+	if !slices.Contains(indexes, "sample_tokens_key_idx") || slices.Contains(indexes, "sample_tokens_old_idx") {
+		t.Errorf("sample_tokens 的索引 = %v, want 含 sample_tokens_key_idx、不含 sample_tokens_old_idx", indexes)
+	}
+}
+
+// TestLiveRunLegacyDatabase 是存量的库：不发任何建表改表语句，只写版本表（基线行与版本 1 的行），然后执行
+// 尚未应用的版本 2。
+func TestLiveRunLegacyDatabase(t *testing.T) {
+	handle, kind := openLive(t)
+	conn := liveConn(t, livePool(t, handle))
+	for _, statement := range legacySampleStatements(kind) {
+		liveExec(t, conn, statement)
+	}
+	var re recorder
+	if err := Run(context.Background(), samplePlan(t), handle, re.options(handle)); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
+	}
+	if got, want := liveRows(t, conn, kind), legacyRows(kind); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+	for _, statement := range re.sent {
+		// 存量的库不执行版本 1：示例表与日志表都不是执行器建出来的。
+		if head := strings.ToUpper(squash(statement)); strings.HasPrefix(head, "CREATE TABLE SAMPLE_TOKENS") || strings.HasPrefix(head, "CREATE TABLE SAMPLE_LOGS") {
+			t.Errorf("存量的库上执行了版本 1 的建表语句：%q", statement)
+		}
+	}
+	// 版本 2 的改动全部生效。
+	assertSampleStructure(t, conn, kind)
+	wantStatements := map[dialect.Kind]int{dialect.MySQL: 5}[kind]
+	if wantStatements == 0 {
+		wantStatements = 4
+	}
+	if got := len(re.sent); got != wantStatements {
+		t.Errorf("存量的库上下发了 %d 条语句, want %d：%q", got, wantStatements, re.sent)
+	}
+}
+
+// openRival 打开当前测试库的另一个句柄并返回它的连接池：它与 openLive 打开的句柄各有各的连接池，
+// 相当于另一个进程的连接。
+func openRival(t *testing.T, kind dialect.Kind) *sql.DB {
+	t.Helper()
+	target := storetest.Current(t)
+	handle, err := dbstore.Open(kind, target.DSN)
+	if err != nil {
+		t.Fatalf("打开 %s 库的另一个句柄失败: %v", kind, err)
+	}
+	t.Cleanup(func() {
+		if err := handle.Close(); err != nil {
+			t.Errorf("关闭句柄失败: %v", err)
+		}
+	})
+	return livePool(t, handle)
+}
+
+// TestLiveGuards 是四个守卫函数在真实库上的取值：存在与不存在两种结果，列名按整个名字比较（表里另有以
+// 被查列名结尾的列时不算这一列存在），视图不算表，columnType 按各库的写法给出类型名。
+func TestLiveGuards(t *testing.T) {
+	handle, kind := openLive(t)
+	conn := liveConn(t, livePool(t, handle))
+	liveExec(t, conn, "CREATE TABLE sample_tokens (id INTEGER PRIMARY KEY, reason VARCHAR(32), expired_reason VARCHAR(32))")
+	liveExec(t, conn, "CREATE INDEX sample_tokens_key_idx ON sample_tokens (id)")
+	if kind != dialect.SQLite {
+		liveExec(t, conn, "CREATE VIEW sample_tokens_view AS SELECT * FROM sample_tokens")
+		// MySQL 与达梦上清空库的底座只删表，视图由这个用例自己删除。
+		t.Cleanup(func() { liveExec(t, conn, "DROP VIEW sample_tokens_view") })
+	}
+	guards, err := newGuards(context.Background(), kind, conn)
+	if err != nil {
+		t.Fatalf("构造守卫失败: %v", err)
+	}
+	check := func(name string, got, want bool, err error) {
+		t.Helper()
+		if err != nil || got != want {
+			t.Errorf("%s = %v, %v, want %v", name, got, err, want)
+		}
+	}
+	table, err := guards.HasTable("sample_tokens")
+	check("hasTable sample_tokens", table, true, err)
+	table, err = guards.HasTable("sample_tokens_view")
+	check("hasTable sample_tokens_view", table, false, err)
+	table, err = guards.HasTable("nope")
+	check("hasTable nope", table, false, err)
+
+	// 表里有以 reason 结尾的另一列 expired_reason：hasColumn reason 仍然为 true，被查的列不存在时为 false。
+	column, err := guards.HasColumn("sample_tokens", "reason")
+	check("hasColumn reason", column, true, err)
+	column, err = guards.HasColumn("sample_tokens", "expired_reason")
+	check("hasColumn expired_reason", column, true, err)
+	column, err = guards.HasColumn("sample_tokens", "eason")
+	check("hasColumn eason", column, false, err)
+	column, err = guards.HasColumn("sample_tokens", "nope")
+	check("hasColumn nope", column, false, err)
+	column, err = guards.HasColumn("nope", "reason")
+	check("hasColumn nope.reason", column, false, err)
+
+	index, err := guards.HasIndex("sample_tokens", "sample_tokens_key_idx")
+	check("hasIndex sample_tokens_key_idx", index, true, err)
+	index, err = guards.HasIndex("sample_tokens", "sample_tokens_old_idx")
+	check("hasIndex sample_tokens_old_idx", index, false, err)
+	index, err = guards.HasIndex("nope", "sample_tokens_key_idx")
+	check("hasIndex nope.sample_tokens_key_idx", index, false, err)
+
+	wantType := map[dialect.Kind]string{
+		dialect.SQLite: "varchar(32)", dialect.MySQL: "varchar(32)", dialect.PostgreSQL: "character varying(32)",
+		dialect.OpenGauss: "character varying(32)", dialect.Kingbase: "character varying(32 char)", dialect.Dameng: "varchar(32)",
+	}[kind]
+	for _, c := range []struct{ table, column, want string }{
+		{"sample_tokens", "reason", wantType},
+		{"sample_tokens", "nope", ""},
+		{"nope", "reason", ""},
+	} {
+		if got, err := guards.columnType(c.table, c.column); err != nil || got != c.want {
+			t.Errorf("columnType %s.%s = %q, %v, want %q", c.table, c.column, got, err, c.want)
+		}
+	}
+}
+
+// skipSQLite 让只在网络数据库上运行的用例在 SQLite 上跳过，coveredBy 说明覆盖同一情形的 SQLite 用例。
+func skipSQLite(t *testing.T, kind dialect.Kind, coveredBy string) {
+	t.Helper()
+	if kind == dialect.SQLite {
+		t.Skipf("SQLite 上写事务本身就是迁移锁，这个情形由 %s 覆盖", coveredBy)
+	}
+}
+
+// probeLockSettings 给出真实库用例里取迁移锁用的设置：保活间隔 1 秒，持锁连接的空闲超时 3 秒。
+func probeLockSettings(wait time.Duration) lockSettings {
+	return lockSettings{wait: wait, keepAlive: time.Second, idle: 3 * time.Second, applicationName: "nookmux-migration:test"}
+}
+
+// takeLiveLock 在 pool 上取迁移锁，失败时判测试失败。
+func takeLiveLock(t *testing.T, pool *sql.DB, kind dialect.Kind, settings lockSettings, onLost func(error)) *migrationLock {
+	t.Helper()
+	lock, err := acquireMigrationLock(context.Background(), pool, kind, settings, nopLogf, onLost)
+	if err != nil {
+		t.Fatalf("取迁移锁失败: %v", err)
+	}
+	return lock
+}
+
+// neighborDatabase 给出同一个实例上另一个库的库名（PostgreSQL 系与 MySQL）；达梦按模式区分，返回空串。
+func neighborDatabase(kind dialect.Kind) string {
+	switch kind {
+	case dialect.PostgreSQL, dialect.OpenGauss:
+		return "postgres"
+	case dialect.Kingbase:
+		return "test"
+	case dialect.MySQL:
+		return "information_schema"
+	}
+	return ""
+}
+
+// ownSession 返回 conn 所在会话的标识：PostgreSQL 系是会话号，MySQL 是连接号，达梦是会话标识。
+func ownSession(t *testing.T, conn *sql.Conn, kind dialect.Kind) string {
+	t.Helper()
+	switch {
+	case isPostgresFamily(kind):
+		return liveString(t, conn, "SELECT pg_backend_pid()")
+	case kind == dialect.MySQL:
+		return liveString(t, conn, "SELECT CONNECTION_ID()")
+	case kind == dialect.Dameng:
+		return liveString(t, conn, "SELECT SYS_CONTEXT('USERENV', 'SID') FROM DUAL")
+	}
+	t.Fatalf("%s 上没有会话标识", kind)
+	return ""
+}
+
+// lockSession 从迁移锁的日志行「已取得迁移锁（…）」里取出持锁会话的标识，取不出时返回空串。
+func lockSession(kind dialect.Kind, line string) string {
+	pattern := map[dialect.Kind]string{
+		dialect.PostgreSQL: `会话号 (\d+)`, dialect.OpenGauss: `会话号 (\d+)`, dialect.Kingbase: `会话号 (\d+)`,
+		dialect.MySQL: `连接号 (\d+)`, dialect.Dameng: `会话标识 (\d+)`,
+	}[kind]
+	found := regexp.MustCompile(pattern).FindStringSubmatch(line)
+	if found == nil {
+		return ""
+	}
+	return found[1]
+}
+
+// killSession 从 pool 的一条连接上结束标识为 sessionID 的数据库会话。
+func killSession(t *testing.T, pool *sql.DB, kind dialect.Kind, sessionID string) {
+	t.Helper()
+	if !regexp.MustCompile(`^\d+$`).MatchString(sessionID) {
+		t.Fatalf("会话标识 %q 不是数字", sessionID)
+	}
+	conn := liveConn(t, pool)
+	switch {
+	case isPostgresFamily(kind):
+		liveExec(t, conn, "SELECT pg_terminate_backend("+sessionID+")")
+	case kind == dialect.MySQL:
+		liveExec(t, conn, "KILL "+sessionID)
+	case kind == dialect.Dameng:
+		liveExec(t, conn, "CALL SP_CLOSE_SESSION("+sessionID+")")
+	}
+}
+
+// TestLiveLockScope 是迁移锁的作用范围：同一个库（达梦上是同一个模式）上的另一个会话在等待上限到期时
+// 得到包装 ErrLockHeld 的错误，错误里带着等待时长与持锁会话；同一实例的另一个库或模式不受影响，立即
+// 取到；持锁会话释放之后，等待的会话取到锁。
+func TestLiveLockScope(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	holder := takeLiveLock(t, livePool(t, handle), kind, probeLockSettings(5*time.Second), nil)
+	rival := openRival(t, kind)
+
+	started := time.Now()
+	_, err := acquireMigrationLock(context.Background(), rival, kind, probeLockSettings(2*time.Second), nopLogf, nil)
+	elapsed := time.Since(started)
+	if !errors.Is(err, ErrLockHeld) {
+		t.Fatalf("同一个库上的第二个会话取锁：报错 = %v, want 包装 ErrLockHeld", err)
+	}
+	if elapsed < 2*time.Second || elapsed > 10*time.Second {
+		t.Errorf("等待上限 2 秒，取锁在 %v 之后返回", elapsed)
+	}
+	holderHint := map[dialect.Kind]string{
+		dialect.PostgreSQL: "pid=", dialect.OpenGauss: "pid=", dialect.Kingbase: "pid=",
+		dialect.MySQL: "连接号", dialect.Dameng: "达梦的咨询锁在数据字典里查不到",
+	}[kind]
+	if !strings.Contains(err.Error(), "已等待 2 秒") || !strings.Contains(err.Error(), holderHint) {
+		t.Errorf("ErrLockHeld 的错误里没有等待时长或持锁会话：%v", err)
+	}
+
+	var neighbor *sql.DB
+	if database := neighborDatabase(kind); database != "" {
+		neighbor = livePool(t, openNeighbor(t, kind, database, ""))
+	} else {
+		neighbor = livePool(t, openNeighbor(t, kind, "", "SYSDBA"))
+	}
+	started = time.Now()
+	other, err := acquireMigrationLock(context.Background(), neighbor, kind, probeLockSettings(5*time.Second), nopLogf, nil)
+	if err != nil {
+		t.Fatalf("同一实例的另一个库或模式上取锁失败：%v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Errorf("另一个库或模式上的取锁等了 %v：它受同一个实例上迁移锁的影响", elapsed)
+	}
+	if err := other.Release(); err != nil {
+		t.Errorf("释放另一个库或模式上的迁移锁失败：%v", err)
+	}
+	if err := holder.Release(); err != nil {
+		t.Fatalf("释放迁移锁失败：%v", err)
+	}
+	lock := takeLiveLock(t, rival, kind, probeLockSettings(5*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Errorf("释放迁移锁失败：%v", err)
+	}
+}
+
+// TestLiveLockWaitsUntilReleased 是迁移锁被别的会话持有时一直等待，对方释放之后才取到。
+func TestLiveLockWaitsUntilReleased(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	holder := takeLiveLock(t, livePool(t, handle), kind, probeLockSettings(5*time.Second), nil)
+	rival := openRival(t, kind)
+	released := make(chan time.Time, 1)
+	go func() {
+		time.Sleep(1200 * time.Millisecond)
+		released <- time.Now()
+		if err := holder.Release(); err != nil {
+			t.Errorf("释放迁移锁失败：%v", err)
+		}
+	}()
+	started := time.Now()
+	lock, err := acquireMigrationLock(context.Background(), rival, kind, probeLockSettings(10*time.Second), nopLogf, nil)
+	if err != nil {
+		t.Fatalf("等待中的取锁失败：%v", err)
+	}
+	acquired := time.Now()
+	if err := lock.Release(); err != nil {
+		t.Errorf("释放迁移锁失败：%v", err)
+	}
+	// 取到锁的时刻不早于对方开始释放的时刻，也不早于等待的时长。
+	if acquired.Before(<-released) {
+		t.Errorf("对方释放之前就取到了锁")
+	}
+	if elapsed := acquired.Sub(started); elapsed < 1200*time.Millisecond {
+		t.Errorf("只等了 %v 就取到了锁", elapsed)
+	}
+}
+
+// TestLiveLockKeepAlive 是持锁期间的保活：保活间隔比空闲超时短的持锁连接不会被数据库结束；没有保活的
+// 持锁连接在空闲超时之后被数据库结束，锁随会话释放。达梦没有会话空闲超时，只核对前一半。
+func TestLiveLockKeepAlive(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	pool := livePool(t, handle)
+
+	holder := takeLiveLock(t, pool, kind, probeLockSettings(5*time.Second), nil)
+	time.Sleep(7 * time.Second)
+	if err := holder.Release(); err != nil {
+		t.Fatalf("保活期间持锁连接被结束或者锁丢失：%v", err)
+	}
+	if kind == dialect.Dameng {
+		return
+	}
+
+	// 对照：保活间隔比空闲超时长得多，持锁连接在空闲超时之后被数据库结束。
+	silent := probeLockSettings(5 * time.Second)
+	silent.keepAlive = time.Minute
+	holder = takeLiveLock(t, pool, kind, silent, nil)
+	time.Sleep(6 * time.Second)
+	if err := holder.Release(); !errors.Is(err, ErrLockLost) {
+		t.Fatalf("没有保活的持锁连接被结束之后，Release 的错误 = %v, want 包装 ErrLockLost", err)
+	}
+	// 锁随会话一起释放：另一个会话不必等待就取到锁。
+	lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(3*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Errorf("释放迁移锁失败：%v", err)
+	}
+}
+
+// TestLiveLockSessionKilled 是持锁会话被数据库结束时保活发现锁丢失：onLost 被调用，Release 返回包装
+// ErrLockLost 的错误，另一个会话随后取到锁。
+func TestLiveLockSessionKilled(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	lost := make(chan error, 1)
+	holder := takeLiveLock(t, livePool(t, handle), kind, probeLockSettings(5*time.Second), func(err error) { lost <- err })
+	rival := openRival(t, kind)
+	killSession(t, rival, kind, ownSession(t, holder.conn, kind))
+	select {
+	case <-lost:
+	case <-time.After(6 * time.Second):
+		t.Fatalf("持锁会话被结束 %v 之后保活仍然没有发现锁丢失", 6*time.Second)
+	}
+	if err := holder.Release(); !errors.Is(err, ErrLockLost) {
+		t.Fatalf("保活出错之后 Release 的错误 = %v, want 包装 ErrLockLost", err)
+	}
+	lock := takeLiveLock(t, rival, kind, probeLockSettings(3*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Errorf("释放迁移锁失败：%v", err)
+	}
+}
+
+// TestLiveRunWaitsForLock 是执行器取不到迁移锁时的表现：等待上限到期后以包装 ErrLockHeld 的错误结束，
+// 不在库里做任何事；持锁的一方释放之后再执行成功。
+func TestLiveRunWaitsForLock(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	holder := takeLiveLock(t, livePool(t, handle), kind, probeLockSettings(5*time.Second), nil)
+	target := storetest.Current(t)
+	rivalHandle, err := dbstore.Open(kind, target.DSN)
+	if err != nil {
+		t.Fatalf("打开 %s 库的另一个句柄失败: %v", kind, err)
+	}
+	t.Cleanup(func() {
+		if err := rivalHandle.Close(); err != nil {
+			t.Errorf("关闭句柄失败: %v", err)
+		}
+	})
+
+	opts := liveOptions(rivalHandle)
+	opts.LockWait = 2 * time.Second
+	started := time.Now()
+	err = Run(context.Background(), samplePlan(t), rivalHandle, opts)
+	elapsed := time.Since(started)
+	if !errors.Is(err, ErrLockHeld) {
+		t.Fatalf("取不到迁移锁时报错 = %v, want 包装 ErrLockHeld", err)
+	}
+	if elapsed < 2*time.Second || elapsed > 10*time.Second {
+		t.Errorf("等待上限 2 秒，执行器在 %v 之后返回", elapsed)
+	}
+	if tables := sampleTables(t, liveConn(t, livePool(t, rivalHandle)), kind); slices.Contains(tables, "schema_migrations") {
+		t.Errorf("没有取到迁移锁的执行建了版本表：%v", tables)
+	}
+	if err := holder.Release(); err != nil {
+		t.Fatalf("释放迁移锁失败: %v", err)
+	}
+	if err := Run(context.Background(), samplePlan(t), rivalHandle, liveOptions(rivalHandle)); err != nil {
+		t.Fatalf("持锁的一方释放之后执行迁移失败: %v", err)
+	}
+}
+
+// TestLiveRunAbortsWhenLockLost 是迁移进行期间持锁会话被数据库结束：保活发现锁丢失，执行器取消正在执行的
+// 版本并返回包装 ErrLockLost 的错误，被打断的版本没有版本行。持锁会话在版本 3 开始执行之后才被结束。
+func TestLiveRunAbortsWhenLockLost(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	rival := openRival(t, kind)
+	locked := make(chan string, 1)
+	opts := liveOptions(handle)
+	opts.keepAlive = time.Second
+	opts.Logf = func(format string, args ...any) {
+		line := fmt.Sprintf(format, args...)
+		if strings.HasPrefix(line, "已取得迁移锁") {
+			locked <- lockSession(kind, line)
+		}
+	}
+	aborted := make(chan struct{}, 1)
+	// started 在版本 3 的第一条语句执行之后收到信号。
+	started := make(chan struct{}, 1)
+	slow := GoVersion{Track: TrackMain, Number: 3, Name: "slow", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			// 一直发语句，直到执行器取消这个版本的上下文。
+			deadline := time.Now().Add(30 * time.Second)
+			for time.Now().Before(deadline) {
+				var one int
+				if err := c.DB().Raw("SELECT 1").Scan(&one).Error; err != nil {
+					aborted <- struct{}{}
+					return err
+				}
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			return errors.New("等不到执行器取消这个版本")
+		}}
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), samplePlan(t, slow), handle, opts) }()
+	var sessionID string
+	select {
+	case sessionID = <-locked:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("执行器没有取到迁移锁")
+	}
+	if sessionID == "" {
+		t.Fatalf("日志里没有持锁会话的标识")
+	}
+	// 等版本 3 开始执行：保活发现锁丢失时，执行器取消的必须是正在执行的版本。
+	select {
+	case <-started:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("版本 3 没有开始执行")
+	}
+	killSession(t, rival, kind, sessionID)
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLockLost) {
+			t.Fatalf("持锁会话被结束之后执行器的错误 = %v, want 包装 ErrLockLost", err)
+		}
+		// 执行迁移语句的连接上的设置随连接的关闭消失，收尾不在 ErrLockLost 的错误后面附带复原失败的报错。
+		if strings.Contains(err.Error(), "复原执行迁移语句的连接上的设置") {
+			t.Errorf("ErrLockLost 的错误后面附带了收尾的报错：%v", err)
+		}
+	case <-time.After(40 * time.Second):
+		t.Fatalf("持锁会话被结束之后执行器没有停止")
+	}
+	select {
+	case <-aborted:
+	default:
+		t.Errorf("正在执行的版本没有被取消")
+	}
+	// 主库轨道的版本 1、版本 2 已经完成；被打断的版本 3 没有版本行，后面的日志库轨道没有开始。
+	want := freshRows(kind)[1:]
+	if got := liveRows(t, liveConn(t, livePool(t, handle)), kind); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+}
+
+// sessionSettings 返回一条连接上与迁移有关的会话级设置，用来比较迁移前后连接上的设置。
+func sessionSettings(t *testing.T, conn *sql.Conn, kind dialect.Kind) string {
+	t.Helper()
+	switch {
+	case isPostgresFamily(kind):
+		parts := []string{
+			liveString(t, conn, "SHOW statement_timeout"),
+			liveString(t, conn, "SHOW application_name"),
+		}
+		if kind != dialect.OpenGauss {
+			// openGauss 没有 lock_timeout。
+			parts = append(parts, liveString(t, conn, "SHOW lock_timeout"))
+		}
+		switch kind {
+		case dialect.PostgreSQL:
+			parts = append(parts, liveString(t, conn, "SHOW idle_session_timeout"))
+		case dialect.OpenGauss:
+			parts = append(parts, liveString(t, conn, "SHOW session_timeout"))
+		case dialect.Kingbase:
+			parts = append(parts, liveString(t, conn, "SHOW client_idle_timeout"))
+		}
+		return strings.Join(parts, ",")
+	case kind == dialect.MySQL:
+		return liveString(t, conn, "SELECT concat(@@session.lock_wait_timeout, ',', @@session.innodb_lock_wait_timeout, ',', @@session.wait_timeout)")
+	case kind == dialect.Dameng:
+		return liveString(t, conn, "SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME') FROM DUAL")
+	case kind == dialect.SQLite:
+		return liveString(t, conn, "PRAGMA busy_timeout")
+	}
+	t.Fatalf("没有 %s 上的会话设置查询", kind)
+	return ""
+}
+
+// pooledSettings 同时取出 pool 里的两条连接，返回它们各自的会话设置（排序之后）。
+func pooledSettings(t *testing.T, pool *sql.DB, kind dialect.Kind) []string {
+	t.Helper()
+	first, second := liveConn(t, pool), liveConn(t, pool)
+	settings := []string{sessionSettings(t, first, kind), sessionSettings(t, second, kind)}
+	slices.Sort(settings)
+	_ = first.Close()
+	_ = second.Close()
+	return settings
+}
+
+// TestLiveSettingsRestoredAfterRun 是执行器在连接上设置的会话级参数在迁移结束后全部复原：一次迁移用到
+// 两条连接（取迁移锁的连接与执行迁移语句的连接），迁移前后它们上面的设置相同。
+func TestLiveSettingsRestoredAfterRun(t *testing.T) {
+	handle, kind := openLive(t)
+	pool := livePool(t, handle)
+	pool.SetMaxOpenConns(2)
+	before := pooledSettings(t, pool, kind)
+	if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
+	}
+	after := pooledSettings(t, pool, kind)
+	if !slices.Equal(before, after) {
+		t.Errorf("迁移之后连接上的设置没有复原：迁移前 %q，迁移后 %q", before, after)
+	}
+}
+
+// TestLiveStatementBlocked 是迁移语句被别的会话挡住时的表现：迁移语句在语句等锁上限到期时以包装
+// ErrStatementBlocked 的错误结束，这个版本没有版本行、没有留下结构改动；挡住它的会话仍在时，同一张表上
+// 排在后面的读取在上限到期之后恢复。达梦上读取不排在 DDL 后面。
+func TestLiveStatementBlocked(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("准备一个已经迁移过的库失败: %v", err)
+	}
+	rival := openRival(t, kind)
+	blocker := liveConn(t, rival)
+	addColumn := GoVersion{Track: TrackMain, Number: 3, Name: "add_column", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			return c.DB().Exec("ALTER TABLE sample_tokens ADD COLUMN blocked_col INT").Error
+		}}
+
+	// 挡住迁移语句的会话：一个没有结束的事务，在表上持有与 ALTER TABLE 冲突的锁。
+	var unblock func()
+	if kind == dialect.MySQL {
+		// LOCK TABLES 会挡住一切读取，所以用事务里的 FOR UPDATE：它持有表的元数据共享锁，不挡普通读取。
+		tx, err := blocker.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("开启事务失败: %v", err)
+		}
+		if _, err := tx.ExecContext(context.Background(), "SELECT count(*) FROM sample_tokens FOR UPDATE"); err != nil {
+			t.Fatalf("加锁失败: %v", err)
+		}
+		unblock = func() { _ = tx.Rollback() }
+	} else if kind == dialect.Dameng {
+		tx, err := blocker.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("开启事务失败: %v", err)
+		}
+		if _, err := tx.ExecContext(context.Background(), "INSERT INTO sample_tokens (id, \"key\") VALUES (1, 'k')"); err != nil {
+			t.Fatalf("写入失败: %v", err)
+		}
+		unblock = func() { _ = tx.Rollback() }
+	} else {
+		tx, err := blocker.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("开启事务失败: %v", err)
+		}
+		if _, err := tx.ExecContext(context.Background(), "SELECT count(*) FROM sample_tokens"); err != nil {
+			t.Fatalf("读取失败: %v", err)
+		}
+		unblock = func() { _ = tx.Rollback() }
+	}
+	defer unblock()
+
+	opts := liveOptions(handle)
+	opts.Tracks, opts.LockWait, opts.StatementWait = []Track{TrackMain}, 20*time.Second, 2*time.Second
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), samplePlan(t, addColumn), handle, opts) }()
+	// 让迁移语句先进入等锁，再从另一个会话读同一张表。
+	time.Sleep(700 * time.Millisecond)
+	read := make(chan error, 1)
+	go func() {
+		conn, err := rival.Conn(context.Background())
+		if err != nil {
+			read <- err
+			return
+		}
+		defer conn.Close()
+		var count int64
+		read <- conn.QueryRowContext(context.Background(), "SELECT count(*) FROM sample_tokens").Scan(&count)
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrStatementBlocked) {
+			t.Fatalf("迁移语句被挡住时报错 = %v, want 包装 ErrStatementBlocked", err)
+		}
+		if !strings.Contains(err.Error(), "main 轨道的版本 3（add_column）") || !strings.Contains(err.Error(), "2s") {
+			t.Errorf("ErrStatementBlocked 的错误里没有版本或等锁上限：%v", err)
+		}
+		if isPostgresFamily(kind) {
+			// PostgreSQL 系的错误里带着挡住这条语句的会话：就是上面开着事务的那条连接。
+			if want := "挡住它的会话：pid=" + ownSession(t, blocker, kind) + " "; !strings.Contains(err.Error(), want) {
+				t.Errorf("ErrStatementBlocked 的错误里没有挡住语句的会话 %q：%v", want, err)
+			}
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatalf("迁移语句被挡住之后执行器没有在等锁上限到期时返回")
+	}
+	if err := <-read; err != nil {
+		t.Fatalf("同一张表上的读取没有恢复: %v", err)
+	}
+
+	conn := liveConn(t, livePool(t, handle))
+	if got, want := liveRows(t, conn, kind), freshRows(kind); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+	if columns := sampleColumns(t, conn, kind); slices.Contains(columns, "blocked_col") {
+		t.Errorf("被挡住的迁移语句改动了结构：%v", columns)
+	}
+	unblock()
+	if err := Run(context.Background(), samplePlan(t, addColumn), handle, opts); err != nil {
+		t.Fatalf("挡住它的会话结束之后执行迁移失败: %v", err)
+	}
+	if columns := sampleColumns(t, conn, kind); !slices.Contains(columns, "blocked_col") {
+		t.Errorf("再一次执行之后结构里没有 blocked_col：%v", columns)
+	}
+}
+
+// liveKeyColumn 给出 sample_tokens 里 key 列的写法：MySQL 与达梦上它要带引用符。
+func liveKeyColumn(kind dialect.Kind) string {
+	switch kind {
+	case dialect.MySQL:
+		return "`key`"
+	case dialect.Dameng:
+		return "\"key\""
+	}
+	return "key"
+}
+
+// liveTokenIDs 返回 sample_tokens 里全部行的 id，按从小到大。
+func liveTokenIDs(t *testing.T, conn *sql.Conn) []string {
+	t.Helper()
+	rows, err := conn.QueryContext(context.Background(), "SELECT id FROM sample_tokens ORDER BY id")
+	if err != nil {
+		t.Fatalf("读取 sample_tokens 的行失败: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("读取 sample_tokens 的行失败: %v", err)
+		}
+		out = append(out, strconv.Itoa(id))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("读取 sample_tokens 的行失败: %v", err)
+	}
+	return out
+}
+
+// TestLiveGoMigrationTransactions 是 Go 迁移经上下文拿到的句柄上的事务语义。句柄上返回错误的 Transaction
+// 被回滚；Batch 的函数返回错误时这个批次被回滚，之前的批次保留；Batch 里返回错误的 Transaction 被回滚，
+// Batch 的其余语句随批次提交；单事务的数据版本在最后出错时，它发出的全部语句连同版本行一起回滚。MySQL
+// 上结构版本逐条执行，所以这些语义在 MySQL 上取决于 Go 迁移拿到的句柄是否在真正的 BEGIN 到 COMMIT 里。
+func TestLiveGoMigrationTransactions(t *testing.T) {
+	handle, kind := openLive(t)
+	conn := liveConn(t, livePool(t, handle))
+	abort := errors.New("事务作废")
+	// insert 经句柄 h 往 sample_tokens 里插入一行。
+	insert := func(h *dbstore.Handle, id int) error {
+		return h.Exec("INSERT INTO sample_tokens (id, "+liveKeyColumn(kind)+") VALUES (?, 'k')", id).Error
+	}
+	// failedTransaction 在句柄 h 上执行一个插入一行之后返回 abort 的 Transaction，核对它把 abort 返回给了调用方。
+	failedTransaction := func(h *dbstore.Handle, id int) error {
+		err := h.Transaction(func(tx *dbstore.Handle) error {
+			if err := insert(tx, id); err != nil {
+				return err
+			}
+			return abort
+		})
+		if !errors.Is(err, abort) {
+			return fmt.Errorf("返回错误的 Transaction 的返回值 = %v, want %v", err, abort)
+		}
+		return nil
+	}
+	backfill := GoVersion{Track: TrackMain, Number: 3, Name: "backfill", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			if err := failedTransaction(c.DB(), 1); err != nil {
+				return err
+			}
+			err := c.Batch(func(c Context) error {
+				if err := insert(c.DB(), 2); err != nil {
+					return err
+				}
+				if err := insert(c.DB(), 3); err != nil {
+					return err
+				}
+				return abort
+			})
+			if !errors.Is(err, abort) {
+				return fmt.Errorf("返回错误的 Batch 的返回值 = %v, want %v", err, abort)
+			}
+			if err := c.DB().Transaction(func(tx *dbstore.Handle) error {
+				if err := insert(tx, 4); err != nil {
+					return err
+				}
+				return insert(tx, 5)
+			}); err != nil {
+				return fmt.Errorf("成功的 Transaction 失败: %w", err)
+			}
+			if err := c.Batch(func(c Context) error {
+				if err := insert(c.DB(), 6); err != nil {
+					return err
+				}
+				return failedTransaction(c.DB(), 7)
+			}); err != nil {
+				return fmt.Errorf("带着返回错误的 Transaction 的 Batch 失败: %w", err)
+			}
+			if err := c.Batch(func(c Context) error { return insert(c.DB(), 8) }); err != nil {
+				return fmt.Errorf("成功的 Batch 失败: %w", err)
+			}
+			return nil
+		}}
+	if err := Run(context.Background(), samplePlan(t, backfill), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("执行分批提交的数据版本失败: %v", err)
+	}
+	wantRows := append(slices.Clone(freshRows(kind)), "main:3:backfill:1")
+	if got, want := liveTokenIDs(t, conn), []string{"4", "5", "6", "8"}; !slices.Equal(got, want) {
+		t.Errorf("分批提交的数据版本之后 sample_tokens 的行 = %v, want %v", got, want)
+	}
+	if got := liveRows(t, conn, kind); !slices.Equal(got, wantRows) {
+		t.Errorf("版本行 = %v, want %v", got, wantRows)
+	}
+
+	// 单事务的数据版本：成功的 Transaction 与 Batch 都在版本的事务里，版本在最后出错时全部回滚。
+	tidy := GoVersion{Track: TrackMain, Number: 4, Name: "tidy", Kind: KindDataTx, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			if err := insert(c.DB(), 9); err != nil {
+				return err
+			}
+			if err := c.DB().Transaction(func(tx *dbstore.Handle) error { return insert(tx, 10) }); err != nil {
+				return fmt.Errorf("版本事务里的 Transaction 失败: %w", err)
+			}
+			if err := c.Batch(func(c Context) error { return insert(c.DB(), 11) }); err != nil {
+				return fmt.Errorf("版本事务里的 Batch 失败: %w", err)
+			}
+			return abort
+		}}
+	err := Run(context.Background(), samplePlan(t, backfill, tidy), handle, liveOptions(handle))
+	if !errors.Is(err, abort) || !strings.Contains(err.Error(), "main 轨道的版本 4（tidy）") {
+		t.Fatalf("单事务的数据版本在最后出错时报错 = %v, want 含「main 轨道的版本 4（tidy）」并包装 %v", err, abort)
+	}
+	if got, want := liveTokenIDs(t, conn), []string{"4", "5", "6", "8"}; !slices.Equal(got, want) {
+		t.Errorf("出错的单事务数据版本之后 sample_tokens 的行 = %v, want %v", got, want)
+	}
+	if got := liveRows(t, conn, kind); !slices.Equal(got, wantRows) {
+		t.Errorf("版本行 = %v, want %v", got, wantRows)
+	}
+}
+
+// TestLiveRunNeedsTwoConnections 是目标库的连接池最多只允许一条连接时，执行器不等迁移锁、不下发语句，立即
+// 以说明原因的错误结束，迁移锁没有被持有；连接池的上限放开之后照常执行。
+func TestLiveRunNeedsTwoConnections(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind == dialect.SQLite {
+		t.Skip("SQLite 上整个迁移只使用持有写锁的一条连接")
+	}
+	pool := livePool(t, handle)
+	pool.SetMaxOpenConns(1)
+	var re recorder
+	started := time.Now()
+	err := Run(context.Background(), samplePlan(t), handle, re.options(handle))
+	if err == nil || !strings.Contains(err.Error(), "两条连接") {
+		t.Fatalf("连接池上限为 1 时报错 = %v, want 含「两条连接」", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("连接池上限为 1 时执行器在 %v 之后才返回，want 立即返回", elapsed)
+	}
+	if len(re.sent) != 0 {
+		t.Errorf("连接池上限为 1 时仍然下发了语句：%q", re.sent)
+	}
+	if tables := sampleTables(t, liveConn(t, pool), kind); slices.Contains(tables, "schema_migrations") {
+		t.Errorf("连接池上限为 1 时执行建了版本表：%v", tables)
+	}
+	lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(2*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Fatalf("连接池上限为 1 的执行结束之后迁移锁仍然被持有，或者释放它失败：%v", err)
+	}
+
+	pool.SetMaxOpenConns(0)
+	if err := Run(context.Background(), samplePlan(t), handle, re.options(handle)); err != nil {
+		t.Fatalf("连接池的上限放开之后执行迁移失败: %v", err)
+	}
+	if got, want := liveRows(t, liveConn(t, pool), kind), freshRows(kind); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+}
+
+// TestLiveMySQLRowLockWait 是 MySQL 上执行迁移语句的连接上的两个等锁上限：等元数据锁的上限是 StatementWait，
+// 等行锁的上限是较长的 mysqlRowLockWait。数据语句被别的会话的行锁挡住的时间超过 StatementWait 之后仍然
+// 等下去，对方提交之后继续执行并提交。
+func TestLiveMySQLRowLockWait(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind != dialect.MySQL {
+		t.Skip("等行锁的上限只在 MySQL 上单独设置，这个用例只在 MySQL 上执行")
+	}
+	conn := liveConn(t, livePool(t, handle))
+	if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("准备一个已经迁移过的库失败: %v", err)
+	}
+	liveExec(t, conn, "INSERT INTO sample_tokens (id, `key`) VALUES (1, 'k')")
+
+	// 挡住迁移语句的会话：一个改了这一行、还没有提交的事务，它持有这一行的行锁。
+	rival := openRival(t, kind)
+	blocker, err := rival.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("开启事务失败: %v", err)
+	}
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.ExecContext(context.Background(), "UPDATE sample_tokens SET name = 'blocker' WHERE id = 1"); err != nil {
+		t.Fatalf("改这一行失败: %v", err)
+	}
+
+	entered := make(chan string, 1)
+	rename := GoVersion{Track: TrackMain, Number: 3, Name: "rename", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			var waits string
+			if err := c.DB().Raw("SELECT concat(@@session.lock_wait_timeout, ',', @@session.innodb_lock_wait_timeout)").Scan(&waits).Error; err != nil {
+				return fmt.Errorf("读取执行迁移语句的连接上的等锁上限失败: %w", err)
+			}
+			entered <- waits
+			return c.DB().Exec("UPDATE sample_tokens SET name = 'migrated' WHERE id = 1").Error
+		}}
+	opts := liveOptions(handle)
+	opts.Tracks, opts.StatementWait = []Track{TrackMain}, time.Second
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), samplePlan(t, rename), handle, opts) }()
+	var waits string
+	select {
+	case waits = <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("迁移没有开始执行")
+	}
+	if want := fmt.Sprintf("1,%d", int64(mysqlRowLockWait.Seconds())); waits != want {
+		t.Errorf("执行迁移语句的连接上的等锁上限（等元数据锁,等行锁）= %q, want %q", waits, want)
+	}
+	// 等过等元数据锁的上限之后再让挡住它的会话提交：等行锁的语句不被这个较短的上限打断。
+	time.Sleep(2500 * time.Millisecond)
+	if err := blocker.Commit(); err != nil {
+		t.Fatalf("提交挡住迁移语句的事务失败: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("等行锁的时间超过等元数据锁的上限之后迁移报错: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("挡住它的会话提交之后迁移没有结束")
+	}
+	if got, want := liveString(t, conn, "SELECT name FROM sample_tokens WHERE id = 1"), "migrated"; got != want {
+		t.Errorf("sample_tokens 里这一行的 name = %q, want %q", got, want)
+	}
+	wantRows := append(slices.Clone(freshRows(kind)), "main:3:rename:1")
+	if got := liveRows(t, conn, kind); !slices.Equal(got, wantRows) {
+		t.Errorf("版本行 = %v, want %v", got, wantRows)
+	}
+}
+
+// TestLiveSQLiteLockHelperProcess 是 TestLiveSQLiteLockBetweenProcesses 起出的子进程的入口：对环境变量
+// DBSCHEMA_HELPER_DB 指向的 SQLite 库执行一次示例脚本的迁移，其中版本 3 的 Go 迁移在写事务里停留
+// DBSCHEMA_HELPER_HOLD 毫秒。第一条脚本语句下发时向标准输出打印一行 HELD，父进程看到它才开始自己的
+// 迁移。
+func TestLiveSQLiteLockHelperProcess(t *testing.T) {
+	if os.Getenv("DBSCHEMA_HELPER") != "1" {
+		t.Skip("这个用例只由 TestLiveSQLiteLockBetweenProcesses 起出的子进程执行")
+	}
+	hold, err := strconv.Atoi(os.Getenv("DBSCHEMA_HELPER_HOLD"))
+	if err != nil {
+		fmt.Println("HELPER-FAILED 无法解析停留时长: " + err.Error())
+		os.Exit(2)
+	}
+	handle, err := dbstore.Open(dialect.SQLite, os.Getenv("DBSCHEMA_HELPER_DB"))
+	if err != nil {
+		fmt.Println("HELPER-FAILED 打开 SQLite 库失败: " + err.Error())
+		os.Exit(2)
+	}
+	defer handle.Close()
+	opts := liveOptions(handle)
+	opts.statementHook = func(string) { fmt.Println("HELD") }
+	if err := Run(context.Background(), samplePlan(t, holdVersion(TrackMain, 3, time.Duration(hold)*time.Millisecond)), handle, opts); err != nil {
+		fmt.Println("HELPER-FAILED " + err.Error())
+		os.Exit(3)
+	}
+	os.Exit(0)
+}
+
+// TestLiveSQLiteLockBetweenProcesses 是两个进程同时迁移同一个 SQLite 库：一个进程在写事务里执行迁移期间，
+// 另一个进程的执行器在取锁等待上限到期后以包装 ErrLockHeld 的错误结束，在库里什么都不做；前者提交之后
+// 后者再执行成功。
+func TestLiveSQLiteLockBetweenProcesses(t *testing.T) {
+	kind := storetest.Current(t).Kind
+	if kind != dialect.SQLite {
+		t.Skip("SQLite 的迁移锁是库文件上的写锁，这个用例只在 SQLite 上执行")
+	}
+	path := filepath.Join(t.TempDir(), "shared.db")
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("读取当前目录失败: %v", err)
+	}
+	child := osexec.Command(os.Args[0], "-test.run=^TestLiveSQLiteLockHelperProcess$")
+	child.Dir = dir
+	child.Env = append(os.Environ(), "DBSCHEMA_HELPER=1", "DBSCHEMA_HELPER_DB="+path, "DBSCHEMA_HELPER_HOLD=6000")
+	output, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatalf("取出子进程的输出失败: %v", err)
+	}
+	child.Stderr = child.Stdout
+	if err := child.Start(); err != nil {
+		t.Fatalf("起出子进程失败: %v", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- child.Wait() }()
+
+	// 等子进程的迁移开始下发语句：从这一刻起它的写事务一直持有库文件上的写锁。
+	lines := make(chan string, 64)
+	go func() {
+		scanner := bufio.NewScanner(output)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+	}()
+	for {
+		select {
+		case line := <-lines:
+			if line == "HELD" {
+				goto held
+			}
+			if strings.HasPrefix(line, "HELPER-FAILED") {
+				t.Fatalf("子进程的迁移失败：%s", line)
+			}
+		case err := <-exited:
+			t.Fatalf("子进程提前结束：%v", err)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("子进程没有开始迁移")
+		}
+	}
+held:
+	handle, err := dbstore.Open(dialect.SQLite, path)
+	if err != nil {
+		t.Fatalf("打开共享的 SQLite 库失败: %v", err)
+	}
+	defer handle.Close()
+	plan := samplePlan(t, holdVersion(TrackMain, 3, 0))
+	opts := liveOptions(handle)
+	opts.LockWait = 1500 * time.Millisecond
+	started := time.Now()
+	err = Run(context.Background(), plan, handle, opts)
+	elapsed := time.Since(started)
+	if !errors.Is(err, ErrLockHeld) {
+		t.Fatalf("另一个进程正在迁移时报错 = %v, want 包装 ErrLockHeld", err)
+	}
+	if elapsed < 1500*time.Millisecond || elapsed > 15*time.Second {
+		t.Errorf("取锁等待上限 1.5 秒，执行器在 %v 之后返回", elapsed)
+	}
+	if !strings.Contains(err.Error(), "另一个进程正在迁移这个库") {
+		t.Errorf("ErrLockHeld 的错误里没有原因：%v", err)
+	}
+	// 子进程的事务还没有提交：父进程看到的库里既没有版本表，也没有示例表。
+	conn := liveConn(t, livePool(t, handle))
+	if got, want := sampleTables(t, conn, dialect.SQLite), 0; len(got) != want {
+		t.Errorf("子进程提交之前库里的表 = %v, want 空", got)
+	}
+
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("子进程的迁移失败: %v", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatalf("子进程没有结束")
+	}
+	opts.LockWait = 30 * time.Second
+	if err := Run(context.Background(), plan, handle, opts); err != nil {
+		t.Fatalf("子进程结束之后执行迁移失败: %v", err)
+	}
+	want := append(slices.Clone(freshRows(dialect.SQLite)), "main:3:hold:1")
+	if got := liveRows(t, conn, dialect.SQLite); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+	assertSampleStructure(t, conn, dialect.SQLite)
+}
+
+// migrationSetting 给出读取等锁上限的查询，以及 StatementWait 取 7 秒（SQLite 上 LockWait 取 7123 毫秒）时这个上限在
+// 执行迁移语句的连接上的取值。连接池里其余的连接不经过执行器的设置，读到的是数据库的默认值。
+func migrationSetting(t *testing.T, kind dialect.Kind) (query, want string) {
+	t.Helper()
+	switch {
+	case kind == dialect.OpenGauss:
+		return "SHOW statement_timeout", "7s"
+	case isPostgresFamily(kind):
+		return "SHOW lock_timeout", "7s"
+	case kind == dialect.MySQL:
+		return "SELECT @@session.lock_wait_timeout", "7"
+	case kind == dialect.Dameng:
+		return "SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME') FROM DUAL", "7"
+	case kind == dialect.SQLite:
+		return "PRAGMA busy_timeout", "7123"
+	}
+	t.Fatalf("没有 %s 上的等锁上限查询", kind)
+	return "", ""
+}
+
+// TestLiveGoMigrationHandleTakesNoConnection 是迁移专用的句柄不能另取连接。连接池的上限设为 2（迁移锁与执行迁移
+// 语句各占一条连接），句柄只要另取连接就取不到。结构 Go 版本、分批提交的数据版本（Batch 里与 Batch 之外）、单事务
+// 的数据版本里拿到的句柄上，以及这些句柄上的 Transaction 的回调里的句柄上，SQLDB 与 Connection 立即返回说明原因的
+// 错误，经句柄派生的会话仍在执行迁移语句的连接上执行。MySQL 迁移器的 DropTable 在内部另取一条连接，在这些句柄上
+// 都立即失败、表还在，MySQL 上删表用句柄的 Exec；其余数据库上它在句柄上执行并删掉表。提交单元之外的句柄上的
+// Transaction 是真正的 BEGIN 到 COMMIT：提交的 Transaction 里的语句在返回之后可见，返回错误的 Transaction 里的语句
+// 被回滚。迁移结束后迁移锁已经释放。
+func TestLiveGoMigrationHandleTakesNoConnection(t *testing.T) {
+	handle, kind := openLive(t)
+	if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("准备一个已经迁移过的库失败: %v", err)
+	}
+	const schemaTable, batchTable, callbackTable, txTable = "sample_drop_schema", "sample_drop_batch", "sample_drop_callback", "sample_drop_tx"
+	pool := livePool(t, handle)
+	plain, err := pool.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("取出连接失败: %v", err)
+	}
+	// 连接池里连接上的等锁上限是数据库的默认值，与执行器设在执行迁移语句的连接上的值不同。
+	setting, want := migrationSetting(t, kind)
+	if got := liveString(t, plain, setting); got == want {
+		t.Fatalf("连接池里连接上的等锁上限 %q 与执行器设在执行迁移语句的连接上的值相同，分不出语句落在哪条连接上", got)
+	}
+	for _, table := range []string{schemaTable, batchTable, callbackTable, txTable} {
+		liveExec(t, plain, "CREATE TABLE "+table+" (id INT PRIMARY KEY)")
+	}
+	if err := plain.Close(); err != nil {
+		t.Fatalf("归还连接失败: %v", err)
+	}
+	pool.SetMaxOpenConns(2)
+	// migratorDrop 经迁移器删掉 table。MySQL 迁移器的 DropTable 在内部调用 Connection 另取一条连接，在迁移专用的
+	// 句柄上立即失败。
+	migratorDrop := func(db *dbstore.Handle, table string) error {
+		err := db.Migrator().DropTable(table)
+		switch {
+		case kind == dialect.MySQL:
+			if !errors.Is(err, errNoConnectionPool) {
+				return fmt.Errorf("MySQL 上迁移器的 DropTable = %v, want 包装 errNoConnectionPool 的错误", err)
+			}
+		case err != nil:
+			return fmt.Errorf("迁移器的 DropTable = %v, want nil", err)
+		}
+		return nil
+	}
+	abort := errors.New("事务作废")
+	// insert 经句柄 h 往 sample_tokens 里插入一行。
+	insert := func(h *dbstore.Handle, id int) error {
+		return h.Exec("INSERT INTO sample_tokens (id, "+liveKeyColumn(kind)+") VALUES (?, 'k')", id).Error
+	}
+	schema := GoVersion{Track: TrackMain, Number: 3, Name: "schema_handle", Kind: KindSchemaGo, RollbackSafe: RollbackSafeNo,
+		Run: func(c Context) error {
+			checkMigrationHandle(t, c.DB(), setting, want)
+			if err := migratorDrop(c.DB(), schemaTable); err != nil {
+				return err
+			}
+			// MySQL 上删表用句柄的 Exec：它落在执行迁移语句的连接上。
+			if err := c.DB().Exec("DROP TABLE IF EXISTS " + schemaTable).Error; err != nil {
+				return err
+			}
+			// 句柄上的 Transaction 的回调里的句柄同样不能另取连接。
+			return c.DB().Transaction(func(tx *dbstore.Handle) error {
+				checkMigrationHandle(t, tx, setting, want)
+				return migratorDrop(tx, callbackTable)
+			})
+		}}
+	batch := GoVersion{Track: TrackMain, Number: 4, Name: "batch_handle", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			checkMigrationHandle(t, c.DB(), setting, want)
+			if err := c.Batch(func(c Context) error {
+				checkMigrationHandle(t, c.DB(), setting, want)
+				return migratorDrop(c.DB(), batchTable)
+			}); err != nil {
+				return err
+			}
+			// Batch 之外，句柄上的 Transaction 是执行迁移语句的连接上真正的 BEGIN 到 COMMIT，回调里的句柄同样不能另取连接。
+			if err := c.DB().Transaction(func(tx *dbstore.Handle) error {
+				checkMigrationHandle(t, tx, setting, want)
+				return insert(tx, 31)
+			}); err != nil {
+				return err
+			}
+			err := c.DB().Transaction(func(tx *dbstore.Handle) error {
+				checkMigrationHandle(t, tx, setting, want)
+				if err := insert(tx, 32); err != nil {
+					return err
+				}
+				return abort
+			})
+			if !errors.Is(err, abort) {
+				return fmt.Errorf("返回错误的 Transaction 的返回值 = %v, want %v", err, abort)
+			}
+			return nil
+		}}
+	single := GoVersion{Track: TrackMain, Number: 5, Name: "tx_handle", Kind: KindDataTx, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			checkMigrationHandle(t, c.DB(), setting, want)
+			// 版本事务里的 Transaction 是保存点，回调里拿到的句柄同样不能另取连接。
+			if err := c.DB().Transaction(func(tx *dbstore.Handle) error {
+				checkMigrationHandle(t, tx, setting, want)
+				return nil
+			}); err != nil {
+				return err
+			}
+			return migratorDrop(c.DB(), txTable)
+		}}
+	opts := liveOptions(handle)
+	opts.Tracks, opts.StatementWait, opts.LockWait = []Track{TrackMain}, 7*time.Second, 7123*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	started := time.Now()
+	if err := Run(ctx, samplePlan(t, schema, batch, single), handle, opts); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 20*time.Second {
+		t.Errorf("执行器在 %v 之后才结束：有语句在等连接池里的另一条连接", elapsed)
+	}
+	pool.SetMaxOpenConns(0)
+	observer := liveConn(t, pool)
+	remaining := sampleTables(t, observer, kind)
+	// 经句柄的 Exec 删掉的表在六个数据库上都不在了；迁移器的 DropTable 只在 MySQL 之外删掉它所在的版本里的表。
+	var wantRemaining []string
+	if kind == dialect.MySQL {
+		wantRemaining = []string{batchTable, callbackTable, txTable}
+	}
+	var gotRemaining []string
+	for _, table := range []string{schemaTable, batchTable, callbackTable, txTable} {
+		if slices.Contains(remaining, table) {
+			gotRemaining = append(gotRemaining, table)
+		}
+	}
+	if !slices.Equal(gotRemaining, wantRemaining) {
+		t.Errorf("迁移之后还在的表 = %v, want %v", gotRemaining, wantRemaining)
+	}
+	wantRows := append(slices.Clone(freshRows(kind)), "main:3:schema_handle:0", "main:4:batch_handle:1", "main:5:tx_handle:1")
+	if got := liveRows(t, observer, kind); !slices.Equal(got, wantRows) {
+		t.Errorf("版本行 = %v, want %v", got, wantRows)
+	}
+	// 提交的 Transaction 里的语句已经生效，返回错误的 Transaction 里的语句被回滚。
+	if got := liveTokenIDs(t, observer); !slices.Contains(got, "31") || slices.Contains(got, "32") {
+		t.Errorf("分批提交的数据版本里句柄上的 Transaction 之后 sample_tokens 的行 = %v, want 含 31、不含 32", got)
+	}
+	if kind == dialect.SQLite {
+		// SQLite 上迁移结束后写锁已经释放：另一条连接可以写入。
+		liveExec(t, liveConn(t, pool), "INSERT INTO sample_tokens (id, key) VALUES (1, 'k')")
+		return
+	}
+	lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(3*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Errorf("迁移结束之后迁移锁仍然被持有，或者释放它失败：%v", err)
+	}
+}
+
+// TestLiveGoMigrationMainDBOnSameDatabase 是日志库与主库在同一个库上时 Go 迁移经 Context 的 MainDB 读主库：MainDB 与 DB
+// 是同一个句柄，读主库落在执行迁移语句的那条连接上，不另取连接。全新的库上，主库轨道的版本 1 在这次迁移里才建出
+// sample_tokens，主库轨道的 Go 版本往里写入行；日志库轨道的结构 Go 版本、分批提交的数据版本（Batch 之外与 Batch 的
+// 函数里）与单事务的数据版本经 MainDB 读到这张表与这些行，连同它们自己刚写入的行；MainDB 取不到连接池，它上面的等锁
+// 上限是执行器设在执行迁移语句的连接上的值。网络数据库上目标库连接池的上限设为 2（迁移锁与执行迁移语句各占一条
+// 连接），读主库另取连接就取不到。迁移结束后迁移锁已经释放。
+func TestLiveGoMigrationMainDBOnSameDatabase(t *testing.T) {
+	handle, kind := openLive(t)
+	pool := livePool(t, handle)
+	if kind != dialect.SQLite {
+		pool.SetMaxOpenConns(2)
+	}
+	setting, want := migrationSetting(t, kind)
+	// tokenIDs 经句柄 h 读出 sample_tokens 里全部行的 id，按从小到大。
+	tokenIDs := func(h *dbstore.Handle) ([]int, error) {
+		var ids []int
+		err := h.Raw("SELECT id FROM sample_tokens ORDER BY id").Scan(&ids).Error
+		return ids, err
+	}
+	// insert 经句柄 h 往 sample_tokens 里插入一行。
+	insert := func(h *dbstore.Handle, id int) error {
+		return h.Exec("INSERT INTO sample_tokens (id, "+liveKeyColumn(kind)+") VALUES (?, 'k')", id).Error
+	}
+	// reads 按先后记下日志库轨道的迁移里每一处经 MainDB 读到的行。
+	var reads []string
+	// readMain 经 c 的 MainDB 读出 sample_tokens 的全部行：MainDB 与 DB 是同一个句柄，取不到连接池，语句落在执行迁移语句
+	// 的连接上。where 说明读的位置。
+	readMain := func(c Context, where string) error {
+		mainDB := c.MainDB()
+		if mainDB == nil || mainDB != c.DB() {
+			return fmt.Errorf("%s：MainDB 与 DB 不是同一个句柄（MainDB 为 nil = %v）", where, mainDB == nil)
+		}
+		checkMigrationHandle(t, mainDB, setting, want)
+		ids, err := tokenIDs(mainDB)
+		if err != nil {
+			return fmt.Errorf("%s：经 MainDB 读取 sample_tokens 失败: %w", where, err)
+		}
+		text := make([]string, len(ids))
+		for i, id := range ids {
+			text[i] = strconv.Itoa(id)
+		}
+		reads = append(reads, strings.Join(text, ","))
+		return nil
+	}
+	seed := GoVersion{Track: TrackMain, Number: 3, Name: "seed", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			if err := insert(c.DB(), 1); err != nil {
+				return err
+			}
+			return c.Batch(func(c Context) error { return insert(c.DB(), 2) })
+		}}
+	schemaRead := GoVersion{Track: TrackLog, Number: 2, Name: "read_schema", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			if err := readMain(c, "结构 Go 版本里"); err != nil {
+				return err
+			}
+			// 日志库轨道的迁移经 DB 写入主库轨道的表之后，经 MainDB 读得到这一行。
+			return insert(c.DB(), 3)
+		}}
+	batchRead := GoVersion{Track: TrackLog, Number: 3, Name: "read_batch", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			if err := readMain(c, "分批提交的数据版本里、Batch 之外"); err != nil {
+				return err
+			}
+			return c.Batch(func(c Context) error {
+				if err := insert(c.DB(), 4); err != nil {
+					return err
+				}
+				// Batch 的函数里 MainDB 是这个提交单元的句柄：读得到这一批写入、还没有提交的行。
+				return readMain(c, "分批提交的数据版本里、Batch 的函数里")
+			})
+		}}
+	txRead := GoVersion{Track: TrackLog, Number: 4, Name: "read_tx", Kind: KindDataTx, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			if err := insert(c.DB(), 5); err != nil {
+				return err
+			}
+			// 单事务的数据版本里 MainDB 是版本事务的句柄：读得到这个事务里写入、还没有提交的行。
+			return readMain(c, "单事务的数据版本里")
+		}}
+	plan := samplePlan(t, seed, schemaRead, batchRead, txRead)
+	opts := liveOptions(handle)
+	opts.StatementWait, opts.LockWait = 7*time.Second, 7123*time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), plan, handle, opts) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("执行迁移失败: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("执行器在 30 秒之内没有返回：经 MainDB 读主库另取了连接，连接池上限为 2 时取不到")
+	}
+	if got, want := reads, []string{"1,2", "1,2,3", "1,2,3,4", "1,2,3,4,5"}; !slices.Equal(got, want) {
+		t.Errorf("日志库轨道的迁移里经 MainDB 读到的 sample_tokens 的行 = %q, want %q", got, want)
+	}
+	if kind != dialect.SQLite {
+		pool.SetMaxOpenConns(0)
+	}
+	observer := liveConn(t, pool)
+	if got, want := liveTokenIDs(t, observer), []string{"1", "2", "3", "4", "5"}; !slices.Equal(got, want) {
+		t.Errorf("迁移之后 sample_tokens 的行 = %v, want %v", got, want)
+	}
+	wantRows := []string{
+		freshRows(kind)[0], "log:2:read_schema:1", "log:3:read_batch:1", "log:4:read_tx:1",
+		freshRows(kind)[1], freshRows(kind)[2], "main:3:seed:1",
+	}
+	if got := liveRows(t, observer, kind); !slices.Equal(got, wantRows) {
+		t.Errorf("版本行 = %v, want %v", got, wantRows)
+	}
+	if kind == dialect.SQLite {
+		return
+	}
+	lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(3*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Errorf("迁移结束之后迁移锁仍然被持有，或者释放它失败：%v", err)
+	}
+}
+
+// TestLiveDamengLockHeldByOwnSession 是达梦上取锁的连接所在的会话已经持有这把迁移锁（DBMS_LOCK.REQUEST 返回 4）：
+// 取锁以说明原因的错误结束，这条连接被丢弃，错误后面不附带收尾的报错；锁随连接的关闭而释放，另一个会话随后取到它。
+func TestLiveDamengLockHeldByOwnSession(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind != dialect.Dameng {
+		t.Skip("只有达梦的 DBMS_LOCK.REQUEST 会报告本会话已经持有这把锁，这个用例只在达梦上执行")
+	}
+	pool := livePool(t, handle)
+	pool.SetMaxOpenConns(1)
+	holder := takeLiveLock(t, pool, kind, probeLockSettings(2*time.Second), nil)
+	// 持有迁移锁的连接没有释放锁就回到了连接池：咨询锁是会话级的，这个会话仍然持有它。
+	if err := holder.conn.Close(); err != nil {
+		t.Fatalf("归还持有迁移锁的连接失败: %v", err)
+	}
+	_, err := acquireMigrationLock(context.Background(), pool, kind, probeLockSettings(2*time.Second), nopLogf, nil)
+	if err == nil || !strings.Contains(err.Error(), "本会话已经持有这把迁移锁") {
+		t.Fatalf("本会话已经持有迁移锁时取锁的报错 = %v, want 含「本会话已经持有这把迁移锁」", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Errorf("取锁的报错后面附带了收尾的报错：%v", err)
+	}
+	lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(3*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Errorf("带着迁移锁的连接被丢弃之后，另一个会话取锁或者释放它失败：%v", err)
+	}
+}

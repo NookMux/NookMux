@@ -195,6 +195,7 @@
 
 ### Added
 
+- **版本化迁移的执行器**：`internal/store/db/schema`（包名 `dbschema`）提供按版本号依次执行迁移的执行器——用系统表 `schema_migrations` 记录已应用的版本（主库与日志库两条轨道共用），迁移期间持有迁移锁（五个网络数据库用会话级咨询锁，SQLite 用显式的写事务），保活持锁连接并在结束后复原连接上的设置；SQL 脚本从调用方传入的文件系统读取，加载时核对脚本序列、模板写法的白名单与版本 2 起语句的可重复执行，脚本里的守卫函数 `hasTable`、`hasColumn`、`hasIndex`、`columnType` 按当前库或当前模式的元数据求值。全新库从版本 1 起执行，存量库只写版本表后执行其余版本，校验和、名称或版本号对不上时拒绝执行。执行器暂未接入启动路径。
 - **数据层依赖边界的守门测试**：`internal/store/storetest/boundary_test.go` 检查全仓的非测试代码——`internal/store` 之外不导入 GORM 与数据库驱动、不直接引用数据层句柄，资源包只经句柄访问数据库、SQL 只写六库通用的部分；每条规则配有合规与违规两组样例，`.golangci.yml` 的 depguard 是导入限制的第二道防线。
 - **主库模型的结构对账用例**：`internal/store/db/migrate/schema_reconcile_test.go` 不连数据库，核对主库自动建表清单与跨库拷贝步骤一一对应，长文本与 JSON 列、字符串列的长度声明、`type` 标签取值与模型现状一致；`TestLiveInitDBColumnsMatchModels` 在六个数据库上核对启动迁移之后每个模型的每个字段都在库里对应一列。
 - **SQL 语句快照测试**：`TestLiveSQLSnapshot` 把渠道选择、令牌鉴权、渠道列表、日志统计、用户与额度五组常用查询在当前数据库上发出的语句，与 `internal/store/storetest/testdata/snapshot/` 下按数据库存放的基线逐条比对，语句的条数、先后或文本变化时失败并给出逐行差异；有意改变查询之后设置 `NOOKMUX_TEST_RECORD_BASELINE=1` 重新录制基线。

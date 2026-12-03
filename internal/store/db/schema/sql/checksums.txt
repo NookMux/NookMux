@@ -1,0 +1,3 @@
+# internal/store/db/schema/sql 下全部脚本的 SHA-256，每行与 sha256sum 的输出格式相同：<SHA-256>、两个空格、
+# 相对脚本目录的路径。清单只增不改：脚本入库之后不再修改，结构变更一律新增版本；新增脚本时在这里追加它的一行。
+# 执行 `cd internal/store/db/schema/sql && sha256sum <脚本路径> >> checksums.txt`。

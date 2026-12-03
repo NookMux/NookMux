@@ -13,6 +13,13 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// ConnPool 是句柄底层连接池的类型，等同 GORM 的连接池接口：准备语句、执行语句、查询。句柄上的每条语句都经
+// 它的连接池执行。要把语句固定在一条连接上执行的包不必导入 GORM：自己声明的类型实现这个接口，再交给句柄的
+// 连接池即可；需要句柄上的 Transaction 能用的时候，同一个类型再声明
+// BeginTx(context.Context, *sql.TxOptions) (ConnPool, error)，GORM 据它在句柄的 Transaction 里开始事务，并把
+// BeginTx 返回的连接池交给事务回调里的句柄。
+type ConnPool = gorm.ConnPool
+
 // Handle 是一个数据库句柄：连接与它的方言绑在一起。主库与日志库各有一个。
 //
 // 句柄上的链式方法与 GORM 的同名方法签名相同、语义相同，返回的仍是带同一方言的句柄；
