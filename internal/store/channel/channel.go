@@ -422,7 +422,7 @@ func buildSearchChannelsQuery(keyword string, group string, model string, idFilt
 
 	// 独立过滤条件（AND 叠加），支持字段级服务端过滤
 	if idFilter > 0 {
-		baseQuery = baseQuery.Where("id = ?", idFilter)
+		baseQuery = baseQuery.Where(clause.Eq{Column: clause.PrimaryColumn, Value: idFilter})
 	}
 	if nameFilter != "" {
 		baseQuery = baseQuery.Where(dbstore.Contains(clause.Column{Name: "name"}, nameFilter))
@@ -517,9 +517,9 @@ func getChannelById(handle *dbstore.Handle, id int, selectAll bool) (*Channel, e
 	channel := &Channel{Id: id}
 	var err error
 	if selectAll {
-		err = handle.First(channel, "id = ?", id).Error
+		err = handle.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(channel).Error
 	} else {
-		err = handle.Omit("key").First(channel, "id = ?", id).Error
+		err = handle.Omit("key").Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(channel).Error
 	}
 	if err != nil {
 		return nil, err
@@ -658,7 +658,7 @@ func (channel *Channel) Update() error {
 			return err
 		}
 		// 读回落库后的渠道：重建能力所依据的字段以数据库里的值为准
-		if err := tx.Model(channel).First(channel, "id = ?", channel.Id).Error; err != nil {
+		if err := tx.Model(channel).Where(clause.Eq{Column: clause.PrimaryColumn, Value: channel.Id}).First(channel).Error; err != nil {
 			return fmt.Errorf("failed to reload channel %d: %w", channel.Id, err)
 		}
 		return channel.updateAbilitiesTx(tx)

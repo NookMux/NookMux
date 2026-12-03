@@ -112,7 +112,7 @@ func (g *PrefillGroup) Update() error {
 // GetPrefillGroupByID 根据 ID 获取组，组不存在或已软删除时返回 dbstore.ErrNotFound。
 func GetPrefillGroupByID(id int) (*PrefillGroup, error) {
 	var group PrefillGroup
-	if err := dbstore.DB.Where("id = ?", id).First(&group).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&group).Error; err != nil {
 		return nil, err
 	}
 	return &group, nil

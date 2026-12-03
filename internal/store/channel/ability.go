@@ -216,7 +216,7 @@ func getChannelWithRelayFormat(group string, model string, priorityIndex int, pr
 			return nil, nil
 		}
 	}
-	err = dbstore.DB.First(&channel, "id = ?", channel.Id).Error
+	err = dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: channel.Id}).First(&channel).Error
 	return &channel, err
 }
 

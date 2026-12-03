@@ -349,7 +349,7 @@ func (t *TwoFA) updateColumns(tx *dbstore.Handle, columns map[string]interface{}
 // 返回包裹 dbstore.ErrNotFound 的错误。
 func (t *TwoFA) requireStored(tx *dbstore.Handle) error {
 	var count int64
-	if err := tx.Model(&TwoFA{}).Where("id = ?", t.Id).Count(&count).Error; err != nil {
+	if err := tx.Model(&TwoFA{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: t.Id}).Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {

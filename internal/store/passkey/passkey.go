@@ -181,7 +181,7 @@ func GetPasskeyByID(id int) (*PasskeyCredential, error) {
 		return nil, fmt.Errorf("无效的 Passkey ID")
 	}
 	var credential PasskeyCredential
-	if err := dbstore.DB.Where("id = ?", id).First(&credential).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&credential).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, ErrPasskeyNotFound
 		}
@@ -275,7 +275,7 @@ func UpdatePasskeyCredential(credential *PasskeyCredential) error {
 // 复查出错时返回带原因的数据库错误。
 func requirePasskeyStored(id int) error {
 	var count int64
-	if err := dbstore.DB.Model(&PasskeyCredential{}).Where("id = ?", id).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&PasskeyCredential{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Count(&count).Error; err != nil {
 		return fmt.Errorf("update passkey credential %d: %w", id, err)
 	}
 	if count == 0 {
@@ -289,7 +289,7 @@ func DeletePasskeyByID(id int) error {
 	if id == 0 {
 		return errors.New("无效的 Passkey ID")
 	}
-	if err := dbstore.DB.Unscoped().Where("id = ?", id).Delete(&PasskeyCredential{}).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Delete(&PasskeyCredential{}).Error; err != nil {
 		return fmt.Errorf("delete passkey credential %d: %w", id, err)
 	}
 	return nil

@@ -82,7 +82,7 @@ func GetRedemptionById(id int) (*Redemption, error) {
 		return nil, errors.New("id 为空！")
 	}
 	redemption := Redemption{Id: id}
-	err := dbstore.DB.First(&redemption, "id = ?", id).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&redemption).Error
 	return &redemption, err
 }
 

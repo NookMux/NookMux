@@ -230,9 +230,9 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	user := User{Id: id}
 	var err error
 	if selectAll {
-		err = dbstore.DB.First(&user, "id = ?", id).Error
+		err = dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&user).Error
 	} else {
-		err = dbstore.DB.Omit("password", "access_token").First(&user, "id = ?", id).Error
+		err = dbstore.DB.Omit("password", "access_token").Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&user).Error
 	}
 	return &user, err
 }
@@ -248,7 +248,7 @@ func GetUserByIdUnscoped(id int) (User, error) {
 // GetUserStatusById 按主键读出未软删除用户的状态。用户不存在时返回 dbstore.ErrNotFound，其余数据库错误原样返回。
 func GetUserStatusById(id int) (int, error) {
 	var user User
-	if err := dbstore.DB.Select("id", "status").Where("id = ?", id).First(&user).Error; err != nil {
+	if err := dbstore.DB.Select("id", "status").Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&user).Error; err != nil {
 		return 0, err
 	}
 	return user.Status, nil
@@ -270,7 +270,7 @@ func HardDeleteUserByIdTx(tx *dbstore.Handle, id int) error {
 	if id == 0 {
 		return errors.New("id 为空！")
 	}
-	return tx.Unscoped().Delete(&User{}, "id = ?", id).Error
+	return tx.Unscoped().Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Delete(&User{}).Error
 }
 
 // inviteUserTx 在 tx 内给邀请人记一次邀请并发放邀请奖励：邀请计数加一，奖励额度记入邀请人的
@@ -925,7 +925,7 @@ func GetUserQuota(id int, fromDB bool) (quota int, err error) {
 		// Don't return error - fall through to DB
 	}
 	fromDB = true
-	err = dbstore.DB.Model(&User{}).Where("id = ?", id).Select("quota").Find(&quota).Error
+	err = dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Select("quota").Find(&quota).Error
 	if err != nil {
 		return 0, err
 	}
@@ -934,12 +934,12 @@ func GetUserQuota(id int, fromDB bool) (quota int, err error) {
 }
 
 func GetUserUsedQuota(id int) (quota int, err error) {
-	err = dbstore.DB.Model(&User{}).Where("id = ?", id).Select("used_quota").Find(&quota).Error
+	err = dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Select("used_quota").Find(&quota).Error
 	return quota, err
 }
 
 func GetUserEmail(id int) (email string, err error) {
-	err = dbstore.DB.Model(&User{}).Where("id = ?", id).Select("email").Find(&email).Error
+	err = dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Select("email").Find(&email).Error
 	return email, err
 }
 
@@ -964,7 +964,7 @@ func GetUserGroup(id int, fromDB bool) (group string, err error) {
 		// Don't return error - fall through to DB
 	}
 	fromDB = true
-	err = dbstore.DB.Model(&User{}).Where("id = ?", id).
+	err = dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).
 		Clauses(clause.Select{Columns: []clause.Column{{Name: "group"}}}).Find(&group).Error
 	if err != nil {
 		return "", err
@@ -995,7 +995,7 @@ func GetUserSetting(id int, fromDB bool) (settingMap shared.UserSetting, err err
 		// Don't return error - fall through to DB
 	}
 	fromDB = true
-	err = dbstore.DB.Model(&User{}).Where("id = ?", id).Select("setting").Find(&setting).Error
+	err = dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Select("setting").Find(&setting).Error
 	if err != nil {
 		return settingMap, err
 	}
@@ -1197,7 +1197,7 @@ func GetUsernameById(id int, fromDB bool) (username string, err error) {
 		// Don't return error - fall through to DB
 	}
 	fromDB = true
-	err = dbstore.DB.Model(&User{}).Where("id = ?", id).Select("username").Find(&username).Error
+	err = dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Select("username").Find(&username).Error
 	if err != nil {
 		return "", err
 	}

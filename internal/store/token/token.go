@@ -390,7 +390,7 @@ func GetTokenByIds(id int, userId int) (*Token, error) {
 		return nil, errors.New("id 或 userId 为空！")
 	}
 	token := Token{Id: id, UserId: userId}
-	err := dbstore.DB.First(&token, "id = ? and user_id = ?", id, userId).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Where("user_id = ?", userId).First(&token).Error
 	return &token, err
 }
 
@@ -399,7 +399,7 @@ func GetTokenById(id int) (*Token, error) {
 		return nil, errors.New("id 为空！")
 	}
 	token := Token{Id: id}
-	err := dbstore.DB.First(&token, "id = ?", id).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&token).Error
 	if dbstore.ShouldUpdateRedis(true, err) {
 		// 读库成功后以数据库快照冷初始化或修复缓存是尽力而为的缓存维护：返回给调用方的令牌
 		// 取自数据库，维护失败只意味着下一次读取继续回源，只记普通日志。
@@ -870,7 +870,7 @@ func ResetTokenKey(id int, userId int) (newKey string, err error) {
 
 	// 先通过 id+userId 查询，验证令牌归属
 	token := Token{Id: id, UserId: userId}
-	err = dbstore.DB.First(&token, "id = ? and user_id = ?", id, userId).Error
+	err = dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Where("user_id = ?", userId).First(&token).Error
 	if err != nil {
 		return "", err
 	}

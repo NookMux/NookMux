@@ -6,6 +6,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/samber/lo"
+	"gorm.io/gorm/clause"
 	"strings"
 )
 
@@ -196,7 +197,7 @@ func getStoredMedia(ctx context.Context, id string, metaOnly bool) (*StoredMedia
 		query = query.Select("id", "user_id", "media_type", "channel_id", "created_at", "mime_type", "size_bytes", "sha256")
 	}
 	var m StoredMedia
-	if err := query.Where("id = ?", id).First(&m).Error; err != nil {
+	if err := query.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&m).Error; err != nil {
 		return nil, err
 	}
 	return &m, nil

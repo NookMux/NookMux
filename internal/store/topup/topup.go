@@ -58,7 +58,7 @@ func (topUp *TopUp) Update() error {
 // GetTopUpById 按主键查询充值订单；订单不存在时返回未找到错误，其余数据库错误原样返回。
 func GetTopUpById(id int) (*TopUp, error) {
 	var topUp *TopUp
-	if err := dbstore.DB.Where("id = ?", id).First(&topUp).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&topUp).Error; err != nil {
 		return nil, err
 	}
 	return topUp, nil

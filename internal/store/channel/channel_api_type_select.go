@@ -240,7 +240,7 @@ func getChannelByAPITypeDBWithModelName(q channelByAPITypeDBQuery) (*Channel, er
 	}
 
 	var ch Channel
-	err = dbstore.DB.First(&ch, "id = ?", channelID).Error
+	err = dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: channelID}).First(&ch).Error
 	if err != nil {
 		return nil, err
 	}

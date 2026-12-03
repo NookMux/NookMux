@@ -6,6 +6,7 @@ import (
 	"github.com/NookMux/NookMux/internal/config/ratio"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 	"math"
 	"sort"
 	"strings"
@@ -94,7 +95,7 @@ func GetDynamicRatioRules() ([]*DynamicRatioRule, error) {
 // GetDynamicRatioRuleById 按 ID 获取规则
 func GetDynamicRatioRuleById(id int64) (*DynamicRatioRule, error) {
 	var rule DynamicRatioRule
-	err := dbstore.DB.Where("id = ?", id).First(&rule).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&rule).Error
 	return &rule, err
 }
 
@@ -115,7 +116,7 @@ func UpdateDynamicRatioRule(rule *DynamicRatioRule) error {
 
 // DeleteDynamicRatioRule 删除规则
 func DeleteDynamicRatioRule(id int64) error {
-	return dbstore.DB.Where("id = ?", id).Delete(&DynamicRatioRule{}).Error
+	return dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Delete(&DynamicRatioRule{}).Error
 }
 
 // ReorderDynamicRatioRules 重排优先级

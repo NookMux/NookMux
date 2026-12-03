@@ -90,7 +90,7 @@ func GetVoiceByVoiceId(voiceId string) (*Voice, error) {
 // GetVoiceById 按主键查询。
 func GetVoiceById(id int64) (*Voice, error) {
 	var voice Voice
-	if err := dbstore.DB.First(&voice, "id = ?", id).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&voice).Error; err != nil {
 		return nil, err
 	}
 	return &voice, nil
@@ -127,7 +127,7 @@ func ConfirmVoice(id int64, operatorId int, quotaCost int) (bool, error) {
 
 // DeleteVoiceById 按主键删除。
 func DeleteVoiceById(id int64) error {
-	return dbstore.DB.Delete(&Voice{}, "id = ?", id).Error
+	return dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Delete(&Voice{}).Error
 }
 
 // DeleteExpiredVoicePreviews 删除“试听中”且创建时间早于 cutoff 的记录，返回删除的行数。
