@@ -1,0 +1,31 @@
+-- @rollback_safe true
+-- @statement
+CREATE TABLE `logs` (`id` integer PRIMARY KEY AUTOINCREMENT,`user_id` integer,`created_at` integer,`type` integer,`content` text,`username` text DEFAULT "",`token_name` text DEFAULT "",`model_name` text DEFAULT "",`quota` integer DEFAULT 0,`prompt_tokens` integer DEFAULT 0,`completion_tokens` integer DEFAULT 0,`use_time` integer DEFAULT 0,`is_stream` numeric,`channel_id` integer,`channel_name` text DEFAULT "",`token_id` integer DEFAULT 0,`group` text,`ip` text DEFAULT "",`ua` text,`x_title` text,`http_referer` text,`platform` varchar(32) DEFAULT "",`request_id` varchar(64) DEFAULT "",`upstream_request_id` varchar(128) DEFAULT "",`other` text)
+-- @statement
+CREATE INDEX `idx_logs_upstream_request_id` ON `logs`(`upstream_request_id`)
+-- @statement
+CREATE INDEX `idx_logs_request_id` ON `logs`(`request_id`)
+-- @statement
+CREATE INDEX `idx_logs_ip` ON `logs`(`ip`)
+-- @statement
+CREATE INDEX `idx_logs_group` ON `logs`(`group`)
+-- @statement
+CREATE INDEX `idx_logs_token_id` ON `logs`(`token_id`)
+-- @statement
+CREATE INDEX `idx_logs_channel_id` ON `logs`(`channel_id`)
+-- @statement
+CREATE INDEX `idx_logs_model_name` ON `logs`(`model_name`)
+-- @statement
+CREATE INDEX `idx_logs_token_name` ON `logs`(`token_name`)
+-- @statement
+CREATE INDEX `index_username_model_name` ON `logs`(`model_name`,`username`)
+-- @statement
+CREATE INDEX `idx_logs_username` ON `logs`(`username`)
+-- @statement
+CREATE INDEX `idx_created_at_type` ON `logs`(`created_at`,`type`)
+-- @statement
+CREATE INDEX `idx_logs_user_id` ON `logs`(`user_id`)
+-- @statement
+CREATE INDEX `idx_user_id_id` ON `logs`(`user_id`,`id`)
+-- @statement
+CREATE INDEX `idx_created_at_id` ON `logs`(`id`,`created_at`)

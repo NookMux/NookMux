@@ -1,3 +1,12 @@
 # internal/store/db/schema/sql 下全部脚本的 SHA-256，每行与 sha256sum 的输出格式相同：<SHA-256>、两个空格、
 # 相对脚本目录的路径。清单只增不改：脚本入库之后不再修改，结构变更一律新增版本；新增脚本时在这里追加它的一行。
 # 执行 `cd internal/store/db/schema/sql && sha256sum <脚本路径> >> checksums.txt`。
+8175e1d7ea45983b32761904383df483c703ba623f0ebad4a7db35cf9628e0ec  dameng/log/0001_init.sql
+1ff2d06f3a6a2717f98c74cdfb7448344480049050f144de1937e8a7fa5184f1  dameng/main/0001_init.sql
+aff95873c04216446bc17fd56cbc61ae89779f8b5f624b335b249c96709e943c  kingbase/main/0001_init.sql
+0b65a2833d58b02ca4ddf258d54408e39f275603d5f14a34b3a4bad67d6ac266  mysql/log/0001_init.sql
+59c9e8c24e3356911f29d98358e4acf253e07b538237aae04fab480f431a4496  mysql/main/0001_init.sql
+85dac907f257382b5103cba93dc65d1fc98128f3be165cf859d45bfe145877d8  postgres/log/0001_init.sql
+692d61b53b214398ca4feb172f83ac169bd9d13624d32c05177163e057ac0cf9  postgres/main/0001_init.sql
+a92fcd831540097c9c0191fb1a8a15cbf44cfca11530e84fe9cfe4f1d6e53feb  sqlite/log/0001_init.sql
+4c27bf3dea716541283983736cb98e7f44812a82c2d4e6fd66030d94551c6902  sqlite/main/0001_init.sql
