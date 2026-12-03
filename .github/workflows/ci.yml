@@ -130,9 +130,115 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+  # 真实数据库测试：SQLite、MySQL 8.4、PostgreSQL 17 各起一个 go test 进程（scripts/live-db-test.sh），
+  # 跑 ./internal/... 里依赖真实库的测试。三种数据库是矩阵里的三个并行作业。openGauss、金仓、达梦在
+  # 本机实例上运行，跑法见 internal/store/AGENTS.md。
+  go-live-db:
+    name: Go live DB tests (${{ matrix.kind }})
+    needs: web-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [sqlite, mysql, postgres]
+        include:
+          # 竞争检测只在 SQLite 上开：它让一轮测试的耗时成倍增加，并发缺陷的检出与数据库种类无关。
+          - kind: sqlite
+            race: -race
+    env:
+      # 测试账号的口令：CI 一次性容器里的口令，不是密钥；只含字母与连字符，写进 DSN 不需要转义。
+      TEST_DB_PASSWORD: ci-db-password
+    # 健康检查经 TCP 探测：两个镜像初始化数据目录时都先起一个只监听套接字的临时服务，
+    # 走套接字的探测会在正式服务启动之前判成就绪。
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      # 服务容器通过健康检查后才开始执行步骤；这里再确认发布到宿主机的两个端口可连，
+      # 连不上时在这一步报错，不留到测试里以连接失败出现。
+      - name: Check database ports
+        run: |
+          for port in 3306 5432; do
+            if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+              echo "::error::127.0.0.1:$port 无法连接"
+              exit 1
+            fi
+            echo "127.0.0.1:$port 可连接"
+          done
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # web/embed.go 的 //go:embed dist 要求产物真实存在，httpapi 的真实库测试要用到它。
+      - name: Download dist artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      # 授权依据：真实库测试只在 nmlx_test 里建表、改表、建索引、删表与读写数据（查询 information_schema 不需要额外权限）。
+      - name: Create MySQL database and account
+        run: |
+          # root 的口令取自容器自身的环境变量
+          docker exec -i "${{ job.services.mysql.id }}" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot' <<SQL
+          CREATE DATABASE nmlx_test;
+          CREATE USER 'nmlx'@'%' IDENTIFIED BY '${TEST_DB_PASSWORD}';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER ON nmlx_test.* TO 'nmlx'@'%';
+          SQL
+
+      # 授权依据：真实库测试只在 nmlx_test 的 public schema 里建表、改表、建索引、删表与读写数据，不建 schema。
+      - name: Create PostgreSQL database and account
+        run: |
+          docker exec -i "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -d postgres <<SQL
+          CREATE ROLE nmlx LOGIN PASSWORD '${TEST_DB_PASSWORD}';
+          CREATE DATABASE nmlx_test;
+          SQL
+          docker exec -i "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -d nmlx_test <<SQL
+          GRANT USAGE, CREATE ON SCHEMA public TO nmlx;
+          SQL
+
+      # scripts/live-db-test.sh 按 NOOKMUX_TEST_DSN_<KIND> 取连接串。两个都导出：「主库与日志库不同种类」
+      # 的测试从其余库的连接串里挑日志库。
+      - name: Export live DB DSNs
+        run: |
+          {
+            echo "NOOKMUX_TEST_DSN_MYSQL=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_POSTGRES=postgres://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:5432/nmlx_test?sslmode=disable"
+          } >> "$GITHUB_ENV"
+
+      # 带 -race 时单包最长约 19 分钟（本机实测），超过 go test 默认的单包超时（10 分钟），因此每个包给 60 分钟。
+      - name: Live DB tests (${{ matrix.kind }})
+        run: scripts/live-db-test.sh ${{ matrix.kind }} ${{ matrix.race }} -timeout 60m ./internal/...
+
   trigger-docker:
     name: Trigger docker publish
-    needs: [web-checks, web-build, go-checks]
+    needs: [web-checks, web-build, go-checks, go-live-db]
     # 仅发布分支与标签在 CI 全绿后派发 Docker 发布；其余分支只做检查。
     if: >-
       github.event_name == 'push' && (
@@ -185,7 +291,7 @@ jobs:
   #   Secrets → FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_USER_ID
   notify_feishu:
     name: Notify Feishu
-    needs: [web-checks, web-build, go-checks]
+    needs: [web-checks, web-build, go-checks, go-live-db]
     # 被取消的 run（concurrency 抢占）不打扰。
     if: ${{ always() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     continue-on-error: true
