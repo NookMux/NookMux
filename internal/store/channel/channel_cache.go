@@ -52,6 +52,10 @@ func InitChannelCache() error {
 		}
 		groups := strings.Split(channel.Group, ",")
 		for _, group := range groups {
+			// 能力表里没有这个分组的行时，这里先建出它的映射，渠道所属的分组不以能力表为准。
+			if newGroup2model2channels[group] == nil {
+				newGroup2model2channels[group] = make(map[string][]int)
+			}
 			models := strings.Split(channel.Models, ",")
 			for _, model := range models {
 				if _, ok := newGroup2model2channels[group][model]; !ok {

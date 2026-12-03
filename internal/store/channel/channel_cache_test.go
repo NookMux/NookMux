@@ -187,6 +187,30 @@ func TestApplyChannelGroupFilterNormalizesAllAndNull(t *testing.T) {
 	}
 }
 
+// TestInitChannelCacheIncludesChannelWithoutAbilityRows 渠道所属的分组在能力表里一行都没有时，
+// 重建缓存不崩溃，这个渠道仍然按它的分组与模型进入缓存。
+func TestInitChannelCacheIncludesChannelWithoutAbilityRows(t *testing.T) {
+	setupChannelCacheTestDB(t)
+	channel := createChannelCacheTestChannel(t, Channel{Group: "solo", Models: "m1,m2"})
+	if err := dbstore.DB.Where("1 = 1").Delete(&Ability{}).Error; err != nil {
+		t.Fatalf("delete abilities: %v", err)
+	}
+
+	if err := InitChannelCache(); err != nil {
+		t.Fatalf("InitChannelCache: %v", err)
+	}
+
+	model2channels := group2model2channels["solo"]
+	if model2channels == nil {
+		t.Fatalf("分组 solo 不在缓存里")
+	}
+	for _, model := range []string{"m1", "m2"} {
+		if got := model2channels[model]; len(got) != 1 || got[0] != channel.Id {
+			t.Fatalf("分组 solo 下模型 %s 的渠道 = %v，want [%d]", model, got, channel.Id)
+		}
+	}
+}
+
 func TestCacheUpdateChannelStatusReaddsEnabledChannel(t *testing.T) {
 	setupChannelCacheTestDB(t)
 	channel := createChannelCacheTestChannel(t, Channel{})
