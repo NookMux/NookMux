@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
@@ -16,29 +15,12 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// reviewImpactFlags 是一份主库与日志库类型旗标的快照。
-type reviewImpactFlags struct {
-	sqlite, mysql, postgres, openGauss, kingbase, dameng bool
-	logSQLType                                           string
-}
-
-// reviewImpactGlobals 把主库与日志库句柄、类型旗标换成一份新建表的 SQLite 库，测试结束复原。
+// reviewImpactGlobals 把主库与日志库句柄换成一份新建表的 SQLite 库，测试结束复原。
 func reviewImpactGlobals(t *testing.T) *dbstore.Handle {
 	t.Helper()
 	oldDB, oldLogDB := dbstore.DB, dbstore.LOG_DB
-	oldFlags := reviewImpactFlags{
-		infradb.UsingSQLite, infradb.UsingMySQL, infradb.UsingPostgreSQL,
-		infradb.UsingOpenGauss, infradb.UsingKingbase, infradb.UsingDM, infradb.LogSqlType,
-	}
-	t.Setenv("LOG_SQL_DSN", "")
 	t.Cleanup(func() {
 		dbstore.DB, dbstore.LOG_DB = oldDB, oldLogDB
-		infradb.UsingSQLite, infradb.UsingMySQL, infradb.UsingPostgreSQL = oldFlags.sqlite, oldFlags.mysql, oldFlags.postgres
-		infradb.UsingOpenGauss, infradb.UsingKingbase, infradb.UsingDM = oldFlags.openGauss, oldFlags.kingbase, oldFlags.dameng
-		infradb.LogSqlType = oldFlags.logSQLType
-		if err := dbstore.InitCol(); err != nil {
-			t.Errorf("复原类型旗标后重算保留字列的引用形式失败: %v", err)
-		}
 	})
 
 	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "review-impact.db")), &gorm.Config{Logger: gormlogger.Discard})
@@ -53,12 +35,6 @@ func reviewImpactGlobals(t *testing.T) *dbstore.Handle {
 	})
 	if err := gdb.AutoMigrate(&usedatastore.QuotaData{}, &logstore.Log{}, &perfmetricsstore.PerfMetric{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
-	}
-	infradb.UsingSQLite, infradb.UsingMySQL, infradb.UsingPostgreSQL = true, false, false
-	infradb.UsingOpenGauss, infradb.UsingKingbase, infradb.UsingDM = false, false, false
-	infradb.LogSqlType = infradb.DatabaseTypeSQLite
-	if err := dbstore.InitCol(); err != nil {
-		t.Fatalf("计算保留字列的引用形式失败: %v", err)
 	}
 	dbstore.DB, dbstore.LOG_DB = handle, handle
 	return handle

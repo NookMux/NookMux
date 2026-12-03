@@ -116,7 +116,7 @@ func CleanupRemovedOptions() error {
 
 	// 只取键不取值，避免把模型倍率这类大 JSON 配置整表读进内存。
 	var storedKeys []string
-	if err := dbstore.DB.Model(&optionstore.Option{}).Pluck(dbstore.CommonKeyCol, &storedKeys).Error; err != nil {
+	if err := dbstore.DB.Model(&optionstore.Option{}).Pluck("key", &storedKeys).Error; err != nil {
 		return fmt.Errorf("list option keys failed: %w", err)
 	}
 

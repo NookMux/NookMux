@@ -8,6 +8,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/token"
+	"gorm.io/gorm/clause"
 )
 
 // tokenKeyPrefixMigrationMarker 是一次性数据迁移标记，存储在主库 options 表。
@@ -44,9 +45,11 @@ func migrateTokenKeyPrefixes() error {
 			Key string `gorm:"column:key"`
 		}
 		var rows []tokenKeyRow
+		// key 是保留字列，经 clause.Column 交由主库句柄的方言引用。
+		keyColumn := clause.Column{Name: "key"}
 		err := dbstore.DB.Model(&tokenstore.Token{}).
-			Select("id, "+dbstore.CommonKeyCol).
-			Where("id > ? AND "+dbstore.CommonKeyCol+" NOT LIKE ?", maxId, "%-%").
+			Select("id, ?", keyColumn).
+			Where("id > ? AND ? NOT LIKE ?", maxId, keyColumn, "%-%").
 			Order("id asc").
 			Limit(batchSize).
 			Find(&rows).Error
@@ -60,7 +63,7 @@ func migrateTokenKeyPrefixes() error {
 		for _, row := range rows {
 			if err := dbstore.DB.Model(&tokenstore.Token{}).
 				Where("id = ?", row.Id).
-				Update(dbstore.CommonKeyCol, operation.DefaultTokenKeyPrefix+row.Key).Error; err != nil {
+				Update("key", operation.DefaultTokenKeyPrefix+row.Key).Error; err != nil {
 				return fmt.Errorf("migrateTokenKeyPrefixes: update id=%d failed: %w", row.Id, err)
 			}
 			updated++

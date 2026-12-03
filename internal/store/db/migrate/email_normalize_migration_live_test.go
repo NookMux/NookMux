@@ -11,6 +11,7 @@ import (
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // TestLiveEmailNormalizationBackfill 邮箱归一化回填在各库上把存量邮箱归一为「去首尾
@@ -122,7 +123,7 @@ func TestLiveEmailNormalizationBackfill(t *testing.T) {
 func setEmailNormalizeMarker(t *testing.T, marker string, present bool) {
 	t.Helper()
 	if !present {
-		result := dbstore.DB.Where(dbstore.CommonKeyCol+" = ?", marker).Delete(&optionstore.Option{})
+		result := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: marker}).Delete(&optionstore.Option{})
 		if result.Error != nil {
 			t.Fatalf("删除标记 %s 失败: %v", marker, result.Error)
 		}

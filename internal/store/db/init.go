@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,48 +14,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
-
-// CommonGroupCol / CommonKeyCol 是 group/key 保留字列在当前主库方言下的引用
-// 形式，供需要拼 raw SQL 片段的查询使用（由 InitCol 按数据库类型初始化）。
-var CommonGroupCol string
-var CommonKeyCol string
-
-// LogGroupCol 是日志库（LOG_DB）方言下 group 列的引用形式。
-var LogGroupCol string
-
-func init() {
-	if err := InitCol(); err != nil {
-		panic(err)
-	}
-}
-
-// InitCol 按数据库类型设置保留字列的引用形式：主库的 group、key 列由主库的
-// 类型旗标决定；LOG_SQL_DSN 去掉首尾空白后为空时日志库与主库同库（与
-// InitLogDB 的判空口径相同），LogGroupCol 等于 CommonGroupCol，否则只由日志库
-// 类型 LogSqlType 决定。LOG_SQL_DSN 已设置而日志库尚未打开时 LogSqlType 停在
-// 初值 SQLite，此时取 SQLite 的引用形式，日志库打开后 ChooseDB 会重新计算。
-// 日志库类型未登记时返回错误，三个变量保持调用前的取值。
-func InitCol() error {
-	// DM 标识符引用与 PostgreSQL 同为双引号（Oracle 风格），大小写敏感
-	// 内核下反引号列名无法识别。
-	groupCol, keyCol := "`group`", "`key`"
-	if db.UsingPostgreSQL || db.UsingDM {
-		groupCol, keyCol = `"group"`, `"key"`
-	}
-	logGroupCol := groupCol
-	if strings.TrimSpace(os.Getenv("LOG_SQL_DSN")) != "" {
-		switch db.LogSqlType {
-		case db.DatabaseTypePostgreSQL, db.DatabaseTypeOpenGauss, db.DatabaseTypeDM, db.DatabaseTypeKingbase:
-			logGroupCol = `"group"`
-		case db.DatabaseTypeMySQL, db.DatabaseTypeSQLite:
-			logGroupCol = "`group`"
-		default:
-			return fmt.Errorf("未登记的日志库类型: %s", db.LogSqlType)
-		}
-	}
-	CommonGroupCol, CommonKeyCol, LogGroupCol = groupCol, keyCol, logGroupCol
-	return nil
-}
 
 // DefaultSQLMaxIdleConns 是连接池 idle 连接数的保守默认值（可被 SQL_MAX_IDLE_CONNS 覆盖），
 // 供主库与日志库初始化共用；保持保守以控制低流量/待机场景的常驻内存。

@@ -10,8 +10,8 @@ import (
 // autoMigrateTargetMainSchema 按目标库句柄的方言准备迁移目标主库的表结构。
 func autoMigrateTargetMainSchema(target *dbstore.Handle) error {
 	// 同 cleanupLegacyUniqueIndexes 的说明，pre-migrate 路径也需要清理：target 是迁移目标库的
-	// 句柄，清理清单按它自己的方言取舍，而不是当前源库的全局旗标（openGauss 目标复用 postgres
-	// 方言，方言名同为 postgres）。任何一张表清理出错都终止迁移，不带着旧约束执行 AutoMigrate。
+	// 句柄，清理清单按它自己的方言名取舍（openGauss 复用 postgres 方言，方言名同为 postgres）。
+	// 任何一张表清理出错都终止迁移，不带着旧约束执行 AutoMigrate。
 	if err := dropLegacyUniqueConstraints(target.DB, legacyUniqueConstraintsFor(target.Dialector.Name())); err != nil {
 		return err
 	}

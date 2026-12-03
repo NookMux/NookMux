@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/option"
@@ -135,7 +134,7 @@ func TestLiveMigrateDBStopsWhenChannelColumnAlterFails(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	if !infradb.UsingPostgreSQL {
+	if !isPostgreSQLFamily(dbstore.DB) {
 		t.Skip("启动迁移里把渠道的 JSON-like 列改回 TEXT 只在 PostgreSQL 系执行")
 	}
 
@@ -203,7 +202,7 @@ func TestLiveMigrateDBStopsWhenTokenModelLimitsAlterFails(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	if !infradb.UsingPostgreSQL {
+	if !isPostgreSQLFamily(dbstore.DB) {
 		t.Skip("启动迁移里把 tokens.model_limits 改成 text 只在 PostgreSQL 系执行")
 	}
 

@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
@@ -38,7 +37,7 @@ func TestLiveMigrateDBStopsWhenLegacyUniqueCleanupFails(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	if !infradb.UsingPostgreSQL {
+	if !isPostgreSQLFamily(dbstore.DB) {
 		t.Skip("本用例以 ADD CONSTRAINT 造出旧版唯一约束、经 information_schema 断言它已删除，只在 PostgreSQL 系执行")
 	}
 

@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/token"
@@ -122,7 +121,6 @@ func runLegacyUpgrade(t *testing.T, dsn, flavor string) {
 
 	t.Setenv("SQL_DSN", dsn)
 	oldDB, oldMaster := dbstore.DB, common.IsMasterNode
-	oldUsingMySQL, oldUsingPG, oldUsingSQLite := infradb.UsingMySQL, infradb.UsingPostgreSQL, infradb.UsingSQLite
 	oldRedisEnabled := redis.RedisEnabled
 	common.IsMasterNode = true
 	// 测试进程不走 app 启动的 InitRedisClient，RedisEnabled 保持默认 true 会
@@ -130,7 +128,6 @@ func runLegacyUpgrade(t *testing.T, dsn, flavor string) {
 	redis.RedisEnabled = false
 	t.Cleanup(func() {
 		dbstore.DB, common.IsMasterNode = oldDB, oldMaster
-		infradb.UsingMySQL, infradb.UsingPostgreSQL, infradb.UsingSQLite = oldUsingMySQL, oldUsingPG, oldUsingSQLite
 		redis.RedisEnabled = oldRedisEnabled
 	})
 	if err := InitDB(); err != nil {
@@ -193,13 +190,11 @@ func runFreshInstall(t *testing.T, dsn, flavor string) {
 
 	t.Setenv("SQL_DSN", dsn)
 	oldDB, oldMaster := dbstore.DB, common.IsMasterNode
-	oldUsingMySQL, oldUsingPG, oldUsingSQLite := infradb.UsingMySQL, infradb.UsingPostgreSQL, infradb.UsingSQLite
 	oldRedisEnabled := redis.RedisEnabled
 	common.IsMasterNode = true
 	redis.RedisEnabled = false
 	t.Cleanup(func() {
 		dbstore.DB, common.IsMasterNode = oldDB, oldMaster
-		infradb.UsingMySQL, infradb.UsingPostgreSQL, infradb.UsingSQLite = oldUsingMySQL, oldUsingPG, oldUsingSQLite
 		redis.RedisEnabled = oldRedisEnabled
 	})
 	if err := InitDB(); err != nil {
@@ -298,13 +293,11 @@ func runVoiceRollbackMerge(t *testing.T, dsn, flavor string) {
 
 	t.Setenv("SQL_DSN", dsn)
 	oldDB, oldMaster := dbstore.DB, common.IsMasterNode
-	oldUsingMySQL, oldUsingPG, oldUsingSQLite := infradb.UsingMySQL, infradb.UsingPostgreSQL, infradb.UsingSQLite
 	oldRedisEnabled := redis.RedisEnabled
 	common.IsMasterNode = true
 	redis.RedisEnabled = false
 	t.Cleanup(func() {
 		dbstore.DB, common.IsMasterNode = oldDB, oldMaster
-		infradb.UsingMySQL, infradb.UsingPostgreSQL, infradb.UsingSQLite = oldUsingMySQL, oldUsingPG, oldUsingSQLite
 		redis.RedisEnabled = oldRedisEnabled
 	})
 	if err := InitDB(); err != nil {

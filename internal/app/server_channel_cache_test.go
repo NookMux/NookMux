@@ -10,7 +10,6 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/domain/channel/constant"
-	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
@@ -24,13 +23,12 @@ const warmModel = "warm-model"
 // errChannelCacheReadFailed 是故障注入让渠道缓存重建时的读取失败时返回的错误。
 var errChannelCacheReadFailed = errors.New("注入的渠道缓存读取错误")
 
-// openAppTestDB 用临时文件上的 SQLite 库替换主库与日志库句柄并标记库种类为 SQLite，按 models
-// 建表；测试结束时关闭连接并复原句柄与库种类标记。
+// openAppTestDB 用临时文件上的 SQLite 句柄替换主库与日志库句柄，按 models 建表；测试结束时
+// 关闭连接并复原句柄。
 func openAppTestDB(t *testing.T, models ...any) {
 	t.Helper()
 
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
-	previousUsingSQLite := infradb.UsingSQLite
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "app.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开 SQLite 测试库失败: %v", err)
@@ -40,14 +38,12 @@ func openAppTestDB(t *testing.T, models ...any) {
 	}
 	handle := dbstore.NewHandle(db, dialect.SQLite)
 	dbstore.DB, dbstore.LOG_DB = handle, handle
-	infradb.UsingSQLite = true
 
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 		dbstore.DB, dbstore.LOG_DB = previousDB, previousLogDB
-		infradb.UsingSQLite = previousUsingSQLite
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // removedOptionRows 是旧版本留在 options 表里的废弃配置行：每个已下线的功能取一到两个
@@ -127,7 +128,7 @@ func seedRemovedOptionsLegacyRows(t *testing.T, kind storetest.Kind) {
 	// 库是否把仅大小写不同的两个键视作同一个键，由库自己对 key 列的等值比较给出。
 	var aliased int64
 	if err := handle.Model(&optionstore.Option{}).
-		Where(dbstore.CommonKeyCol+" = ?", "MODELPRICE").Count(&aliased).Error; err != nil {
+		Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: "MODELPRICE"}).Count(&aliased).Error; err != nil {
 		t.Fatalf("统计 key = MODELPRICE 的行失败: %v", err)
 	}
 	if aliased == 1 {

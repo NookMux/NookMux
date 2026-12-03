@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实库上验证带一次性迁移标记的清理在标记出错时的行为，共用 marker_failure_test.go 的
@@ -272,7 +273,7 @@ func optionKeyMatchesCaseInsensitively(t *testing.T, handle *gorm.DB) bool {
 	createOptionRow(t, handle, stored)
 	var matched int64
 	if err := handle.Model(&optionstore.Option{}).
-		Where(dbstore.CommonKeyCol+" = ?", "CASEPROBE.ROW").Count(&matched).Error; err != nil {
+		Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: "CASEPROBE.ROW"}).Count(&matched).Error; err != nil {
 		t.Fatalf("统计只差大小写的配置键失败: %v", err)
 	}
 	if _, err := optionstore.DeleteOptions([]string{stored}); err != nil {

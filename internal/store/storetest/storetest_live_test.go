@@ -1,6 +1,8 @@
 package storetest
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,38 +21,6 @@ type storetestProbe struct {
 }
 
 func (storetestProbe) TableName() string { return "storetest_probes" }
-
-// bootedState 是 Boot 之后各库对应的进程级状态，即 dbstore.ChooseDB 置位的结果；
-// Boot 让日志库与主库同库，日志库类型停在初值。
-var bootedState = map[Kind]processState{
-	KindSQLite:    {usingSQLite: true, logSqlType: infradb.DatabaseTypeSQLite},
-	KindMySQL:     {usingMySQL: true, logSqlType: infradb.DatabaseTypeSQLite},
-	KindPostgres:  {usingPostgreSQL: true, logSqlType: infradb.DatabaseTypeSQLite},
-	KindOpenGauss: {usingPostgreSQL: true, usingOpenGauss: true, logSqlType: infradb.DatabaseTypeSQLite},
-	KindKingbase:  {usingPostgreSQL: true, usingKingbase: true, logSqlType: infradb.DatabaseTypeSQLite},
-	KindDameng:    {usingDM: true, logSqlType: infradb.DatabaseTypeSQLite},
-}
-
-// quoted 给出给定进程级状态下保留字列的引用形式，口径同 dbstore.InitCol。
-func quoted(state processState, column string) string {
-	if state.usingPostgreSQL || state.usingDM {
-		return "\"" + column + "\""
-	}
-	return "`" + column + "`"
-}
-
-// withFlagsOf 在 base 之上置上 another 的数据库类型旗标：ChooseDB 只置位、不复位。
-func withFlagsOf(base, another processState) processState {
-	return processState{
-		usingSQLite:     base.usingSQLite || another.usingSQLite,
-		usingMySQL:      base.usingMySQL || another.usingMySQL,
-		usingPostgreSQL: base.usingPostgreSQL || another.usingPostgreSQL,
-		usingOpenGauss:  base.usingOpenGauss || another.usingOpenGauss,
-		usingKingbase:   base.usingKingbase || another.usingKingbase,
-		usingDM:         base.usingDM || another.usingDM,
-		logSqlType:      another.logSqlType,
-	}
-}
 
 // openMain 按生产方式打开当前注入的主库（SQL_DSN），测试结束时关闭。
 func openMain(t *testing.T) *dbstore.Handle {
@@ -178,44 +148,48 @@ func TestLiveBootClosesPreviousHandles(t *testing.T) {
 	}
 }
 
-// TestLiveBootRestoresProcessState Boot 之后的进程级状态与目标库对应，测试结束后
-// 回到测试之前的取值，保留字列的引用形式随之复原，同一进程里的其它测试不受影响。
+// TestLiveBootRestoresProcessState Boot 把目标库注入进程：SQL_DSN 取目标库的 DSN、LOG_SQL_DSN 置空，
+// 目标是 SQLite 时 SQL_DSN 为空串、库文件路径写进 infradb.SQLitePath。测试结束后这三项回到测试之前的
+// 取值，dbstore.DB / dbstore.LOG_DB 清空，同一进程里的其它测试不受影响。
 func TestLiveBootRestoresProcessState(t *testing.T) {
-	target := Current(t)
+	// 未设置 NOOKMUX_TEST_KIND 时整个测试跳过。
+	Current(t)
 
 	// 把测试之前的状态拨成目标库不会选中的样子，确认复原回到的是它。
-	original := saveProcessState()
-	t.Cleanup(func() {
-		if err := original.restore(); err != nil {
-			t.Errorf("storetest: 复原进程级状态失败: %v", err)
-		}
-	})
-	prior := processState{logSqlType: infradb.DatabaseTypeMySQL}
-	if target.Kind == KindSQLite {
-		prior.usingPostgreSQL = true
-	} else {
-		prior.usingSQLite = true
-	}
-	if err := prior.restore(); err != nil {
-		t.Fatalf("storetest: 拨动进程级状态失败: %v", err)
-	}
+	const (
+		beforeSQLDsn = "before-boot-sql-dsn"
+		beforeLogDsn = "before-boot-log-dsn"
+	)
+	beforePath := filepath.Join(t.TempDir(), "before-boot.db")
+	t.Setenv("SQL_DSN", beforeSQLDsn)
+	t.Setenv("LOG_SQL_DSN", beforeLogDsn)
+	originalPath := infradb.SQLitePath
+	infradb.SQLitePath = beforePath
+	t.Cleanup(func() { infradb.SQLitePath = originalPath })
 
 	t.Run("Boot", func(t *testing.T) {
-		Boot(t)
-		want := withFlagsOf(prior, bootedState[target.Kind])
-		if got := saveProcessState(); got != want {
-			t.Fatalf("Boot 之后进程级状态 = %+v, want %+v", got, want)
+		booted := Boot(t)
+		wantSQLDsn := booted.DSN
+		if booted.Kind == KindSQLite {
+			wantSQLDsn = ""
+			if got := infradb.SQLitePath; got != booted.DSN {
+				t.Errorf("Boot 之后 infradb.SQLitePath = %q, want 目标库文件 %q", got, booted.DSN)
+			}
 		}
-		if dbstore.CommonKeyCol != quoted(want, "key") || dbstore.LogGroupCol != quoted(want, "group") {
-			t.Errorf("Boot 之后 key/group 列的引用形式 = %q / %q, want %q / %q", dbstore.CommonKeyCol, dbstore.LogGroupCol, quoted(want, "key"), quoted(want, "group"))
+		if got := os.Getenv("SQL_DSN"); got != wantSQLDsn {
+			t.Errorf("Boot 之后 SQL_DSN = %q, want %q", got, wantSQLDsn)
+		}
+		if got := os.Getenv("LOG_SQL_DSN"); got != "" {
+			t.Errorf("Boot 之后 LOG_SQL_DSN = %q, want 空串（日志库与主库同库）", got)
 		}
 	})
 
-	if got := saveProcessState(); got != prior {
-		t.Fatalf("测试结束后进程级状态 = %+v, want 回到 %+v", got, prior)
+	// 子测试结束时的清理已经把 Boot 改动的状态复原。
+	if gotSQL, gotLog := os.Getenv("SQL_DSN"), os.Getenv("LOG_SQL_DSN"); gotSQL != beforeSQLDsn || gotLog != beforeLogDsn {
+		t.Errorf("测试结束后 SQL_DSN / LOG_SQL_DSN = %q / %q, want 回到 %q / %q", gotSQL, gotLog, beforeSQLDsn, beforeLogDsn)
 	}
-	if dbstore.CommonKeyCol != quoted(prior, "key") || dbstore.LogGroupCol != quoted(prior, "group") {
-		t.Errorf("测试结束后 key/group 列的引用形式 = %q / %q, want %q / %q", dbstore.CommonKeyCol, dbstore.LogGroupCol, quoted(prior, "key"), quoted(prior, "group"))
+	if got := infradb.SQLitePath; got != beforePath {
+		t.Errorf("测试结束后 infradb.SQLitePath = %q, want 回到 %q", got, beforePath)
 	}
 	if dbstore.DB != nil || dbstore.LOG_DB != nil {
 		t.Errorf("测试结束后 dbstore.DB / dbstore.LOG_DB = %p / %p, want 均为 nil", dbstore.DB, dbstore.LOG_DB)

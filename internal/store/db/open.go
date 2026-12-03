@@ -86,25 +86,17 @@ func kindFromDBType(dbType string) (dialect.Kind, error) {
 	return "", fmt.Errorf("未登记的数据库类型: %s", dbType)
 }
 
-// ChooseDB 读取环境变量 envName 里的 DSN 并打开数据库，同时设置对应的数据库类型标记。
-// 迁移编排（AutoMigrate 等）由 dbmigrate 包负责，本包只承载连接与句柄。
+// ChooseDB 读取环境变量 envName 里的 DSN 并打开数据库，返回带方言的句柄。迁移编排
+// （AutoMigrate 等）由 dbmigrate 包负责，本包只承载连接与句柄。
 //
 // DSN 为空时只有主库（isLog 为 false）退回 SQLite：日志库与主库同库时不打开独立的日志库。
-// 每次打开连接后都按最新的数据库类型重算保留字列的引用形式；重算出错（日志库类型
-// 未登记）时作为本函数的错误返回，启动流程随之失败。
-func ChooseDB(envName string, isLog bool) (handle *Handle, err error) {
-	defer func() {
-		if colErr := InitCol(); err == nil {
-			err = colErr
-		}
-	}()
+func ChooseDB(envName string, isLog bool) (*Handle, error) {
 	dsn := strings.TrimSpace(os.Getenv(envName))
 	if dsn == "" {
 		if isLog {
 			return nil, fmt.Errorf("%s 为空：日志库与主库同库时不打开独立的日志库", envName)
 		}
 		common.SysLog("SQL_DSN not set, using SQLite as database")
-		infradb.UsingSQLite = true
 		return Open(dialect.SQLite, infradb.SQLitePath)
 	}
 	dbType, err := infradb.ParseDBTypeFromDSN(dsn)
@@ -118,51 +110,16 @@ func ChooseDB(envName string, isLog bool) (handle *Handle, err error) {
 	switch kind {
 	case dialect.PostgreSQL:
 		common.SysLog("using PostgreSQL as database")
-		if !isLog {
-			infradb.UsingPostgreSQL = true
-		} else {
-			infradb.LogSqlType = infradb.DatabaseTypePostgreSQL
-		}
 	case dialect.OpenGauss:
 		common.SysLog("using openGauss as database")
 		logStmtCacheHint("openGauss")
-		if !isLog {
-			// openGauss 为 PG 兼容内核，方言行为归入 PostgreSQL 家族；
-			// 需要区分具体产品处使用 UsingOpenGauss 判断。
-			infradb.UsingPostgreSQL = true
-			infradb.UsingOpenGauss = true
-		} else {
-			infradb.LogSqlType = infradb.DatabaseTypeOpenGauss
-		}
 	case dialect.MySQL:
 		common.SysLog("using MySQL as database")
-		// DSN 的转换在设置类型标记之前完成：转换出错时标记保持原值，与其余数据库的顺序一致。
-		if _, err := mysqlDriverDSN(dsn); err != nil {
-			return nil, err
-		}
-		if !isLog {
-			infradb.UsingMySQL = true
-		} else {
-			infradb.LogSqlType = infradb.DatabaseTypeMySQL
-		}
 	case dialect.Dameng:
 		common.SysLog("using DM (达梦) as database")
-		if !isLog {
-			infradb.UsingDM = true
-		} else {
-			infradb.LogSqlType = infradb.DatabaseTypeDM
-		}
 	case dialect.Kingbase:
 		common.SysLog("using KingbaseES (金仓) as database")
 		logStmtCacheHint("KingbaseES")
-		if !isLog {
-			// 金仓 KingbaseES 为 PG 兼容内核，方言行为归入 PostgreSQL 家族；
-			// 需要区分具体产品处使用 UsingKingbase 判断。
-			infradb.UsingPostgreSQL = true
-			infradb.UsingKingbase = true
-		} else {
-			infradb.LogSqlType = infradb.DatabaseTypeKingbase
-		}
 	default:
 		return nil, fmt.Errorf("未登记的数据库种类: %s", kind)
 	}
@@ -208,7 +165,7 @@ func openMySQL(dsn string) (*gorm.DB, error) {
 }
 
 // mysqlDriverDSN 把 mysql:// 形态的 DSN 换成驱动的 DSN，连接参数（parseTime、clientFoundRows）由
-// NormalizeMySQLDsn 固定。ChooseDB 与 openMySQL 共用它。
+// NormalizeMySQLDsn 固定。
 func mysqlDriverDSN(dsn string) (string, error) {
 	driverDSN, err := infradb.MySQLDsnFromURL(dsn)
 	if err != nil {

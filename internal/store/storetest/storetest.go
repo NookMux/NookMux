@@ -29,9 +29,8 @@
 //
 // # 一个进程只连一种主库
 //
-// dbstore.ChooseDB 只把 infradb.Using* 旗标置 true、从不复位；Boot 在测试结束时把
-// 它们复原，但进程里还有随主库类型定型的状态（例如达梦下归一过布尔默认值的模型
-// schema 缓存），所以与生产进程一样，一个测试进程只对应一种主库。运行脚本为每种
+// 进程里有随主库类型定型的状态（例如达梦下归一过布尔默认值的模型 schema 缓存），
+// Boot 不复原它们，所以与生产进程一样，一个测试进程只对应一种主库。运行脚本为每种
 // 库各起一个 go test 进程，设置 NOOKMUX_TEST_KIND 与 NOOKMUX_TEST_DSN，并把其余
 // 可用的库以 NOOKMUX_TEST_DSN_<KIND 大写> 传入进程，供 Peers / PickLogPeer 选用。
 //
@@ -303,19 +302,11 @@ func PickLogPeer(t testing.TB) (Target, bool) {
 // 同库）。返回值就是已注入的主库。
 //
 // 测试结束时关闭本次 InitDB / InitLogDB 留在 dbstore.DB / dbstore.LOG_DB 里的
-// 连接，并把 Boot 改动过的数据库类型旗标、日志库类型与保留字列的引用形式复原到
-// 测试之前，同一进程里的其它测试不受影响；SQLite 的临时库文件也得以随测试目录
-// 一起清理。
+// 连接，并把 Boot 改动过的环境变量与 infradb.SQLitePath 复原到测试之前，同一进程
+// 里的其它测试不受影响；SQLite 的临时库文件也得以随测试目录一起清理。
 func Boot(t testing.TB) Target {
 	t.Helper()
 	target := Current(t)
-	// 清理按后登记先执行：进程级状态留到环境变量与连接都处理完之后再复原。
-	previous := saveProcessState()
-	t.Cleanup(func() {
-		if err := previous.restore(); err != nil {
-			t.Errorf("storetest: 复原进程级状态失败: %v", err)
-		}
-	})
 	if err := releaseGlobals(); err != nil {
 		t.Fatalf("storetest: 关闭上一个测试留下的数据库连接失败: %v", err)
 	}
@@ -327,8 +318,6 @@ func Boot(t testing.TB) Target {
 
 	target.Apply(t, "SQL_DSN")
 	t.Setenv("LOG_SQL_DSN", "")
-	// 日志库与主库同库，日志库类型回到进程初值；ChooseDB 打开独立日志库时才会改写它。
-	infradb.LogSqlType = infradb.DatabaseTypeSQLite
 
 	handle, err := dbstore.ChooseDB("SQL_DSN", false)
 	if err != nil {
@@ -393,43 +382,6 @@ func DropAllTables(t testing.TB, db *gorm.DB) {
 	if len(left) > 0 {
 		t.Fatalf("storetest: 删除后仍剩数据表: %s（是否有其它进程正在同一库上运行测试？同一库上的测试必须串行，go test 需带 -p 1）", strings.Join(left, ", "))
 	}
-}
-
-// processState 是 dbstore.ChooseDB 打开连接时改写的进程级状态。
-type processState struct {
-	usingSQLite     bool
-	usingMySQL      bool
-	usingPostgreSQL bool
-	usingOpenGauss  bool
-	usingKingbase   bool
-	usingDM         bool
-	logSqlType      string
-}
-
-// saveProcessState 读取当前的进程级状态。
-func saveProcessState() processState {
-	return processState{
-		usingSQLite:     infradb.UsingSQLite,
-		usingMySQL:      infradb.UsingMySQL,
-		usingPostgreSQL: infradb.UsingPostgreSQL,
-		usingOpenGauss:  infradb.UsingOpenGauss,
-		usingKingbase:   infradb.UsingKingbase,
-		usingDM:         infradb.UsingDM,
-		logSqlType:      infradb.LogSqlType,
-	}
-}
-
-// restore 写回进程级状态。保留字列的引用形式由数据库类型旗标与 LOG_SQL_DSN 决定
-// （dbstore.InitCol），在此一并重算，因此须在环境变量复原之后调用。
-func (s processState) restore() error {
-	infradb.UsingSQLite = s.usingSQLite
-	infradb.UsingMySQL = s.usingMySQL
-	infradb.UsingPostgreSQL = s.usingPostgreSQL
-	infradb.UsingOpenGauss = s.usingOpenGauss
-	infradb.UsingKingbase = s.usingKingbase
-	infradb.UsingDM = s.usingDM
-	infradb.LogSqlType = s.logSqlType
-	return dbstore.InitCol()
 }
 
 // closeHandle 关闭一个句柄的连接池，nil 句柄不做任何事。

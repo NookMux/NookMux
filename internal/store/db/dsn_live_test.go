@@ -130,7 +130,7 @@ func TestLiveDecreaseTokenQuotaByZeroSucceeds(t *testing.T) {
 		t.Fatalf("写入令牌失败: %v", err)
 	}
 	var id int
-	if err := dbstore.DB.Model(&tokenstore.Token{}).Select("id").Where(dbstore.CommonKeyCol+" = ?", key).
+	if err := dbstore.DB.Model(&tokenstore.Token{}).Select("id").Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: key}).
 		Row().Scan(&id); err != nil {
 		t.Fatalf("读回令牌主键失败: %v", err)
 	}

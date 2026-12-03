@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实库上验证一次性迁移标记出错即停，共用 marker_failure_test.go 的故障注入：
@@ -51,8 +52,8 @@ func liveTokenKey(t *testing.T) string {
 
 	var keys []string
 	if err := dbstore.DB.Model(&tokenstore.Token{}).
-		Where(dbstore.CommonKeyCol+" IN ?", []string{liveLegacyTokenKey, "sk-" + liveLegacyTokenKey}).
-		Pluck(dbstore.CommonKeyCol, &keys).Error; err != nil {
+		Where(clause.IN{Column: clause.Column{Name: "key"}, Values: []any{liveLegacyTokenKey, "sk-" + liveLegacyTokenKey}}).
+		Pluck("key", &keys).Error; err != nil {
 		t.Fatalf("读回令牌 key 失败: %v", err)
 	}
 	if len(keys) != 1 {

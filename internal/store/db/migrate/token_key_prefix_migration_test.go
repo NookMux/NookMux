@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // setupTokenKeyPrefixTestDB 建立带 tokens/options 表的内存 SQLite 库，
@@ -98,7 +99,7 @@ func TestMigrateTokenKeyPrefixesIdempotentWithoutMarker(t *testing.T) {
 	}
 
 	// 模拟 marker 丢失后重跑。
-	if err := dbstore.DB.Where(dbstore.CommonKeyCol+" = ?", tokenKeyPrefixMigrationMarker).
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: tokenKeyPrefixMigrationMarker}).
 		Delete(&optionstore.Option{}).Error; err != nil {
 		t.Fatalf("delete marker: %v", err)
 	}

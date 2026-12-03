@@ -58,8 +58,7 @@ func TestLiveBoot(t *testing.T) {
 	}
 }
 
-// TestLiveBootBlankLogDSN LOG_SQL_DSN 只含空白时按未设置处理：日志库与主库同库，保留字列在日志库上的
-// 引用形式与主库的相同。
+// TestLiveBootBlankLogDSN LOG_SQL_DSN 只含空白时按未设置处理：日志库与主库同库。
 func TestLiveBootBlankLogDSN(t *testing.T) {
 	storetest.Boot(t)
 	t.Setenv("LOG_SQL_DSN", "   ")
@@ -73,9 +72,6 @@ func TestLiveBootBlankLogDSN(t *testing.T) {
 	}
 	if dbstore.LOG_DB != dbstore.DB {
 		t.Fatal("LOG_SQL_DSN 只含空白时日志库应与主库同库")
-	}
-	if dbstore.LogGroupCol != dbstore.CommonGroupCol {
-		t.Errorf("日志库与主库同库时 LogGroupCol = %q, want 等于 CommonGroupCol %q", dbstore.LogGroupCol, dbstore.CommonGroupCol)
 	}
 }
 

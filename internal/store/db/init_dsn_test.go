@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
 // TestChooseDBRejectsUnknownDSNPrefix 验证非法前缀的 DSN 在建立连接前
@@ -28,29 +29,6 @@ func TestChooseDBRejectsUnknownDSNPrefix(t *testing.T) {
 				t.Fatalf("ChooseDB(SQL_DSN=%q) 期望报错，实际成功", tt.dsn)
 			}
 		})
-	}
-}
-
-// TestChooseDBKeepsFlagsWhenMySQLDSNIsInvalid MySQL 的 DSN 形态不合法时 ChooseDB 返回错误，数据库类型
-// 标记保持调用前的取值：DSN 的转换在设置类型标记之前完成。主库与日志库各核对一遍。
-func TestChooseDBKeepsFlagsWhenMySQLDSNIsInvalid(t *testing.T) {
-	// mysql:// 串没有数据库名。
-	const invalid = "mysql://user:password@127.0.0.1:3306"
-	setDBTypeState(t, flagsPostgres, infradb.DatabaseTypePostgreSQL)
-	t.Setenv("SQL_DSN", invalid)
-	t.Setenv("LOG_SQL_DSN", invalid)
-
-	if _, err := ChooseDB("SQL_DSN", false); err == nil {
-		t.Fatal("主库的 DSN 形态不合法时 ChooseDB 没有报错")
-	}
-	if infradb.UsingMySQL || !infradb.UsingPostgreSQL {
-		t.Errorf("主库 DSN 转换失败之后 UsingMySQL = %v、UsingPostgreSQL = %v, want false、true", infradb.UsingMySQL, infradb.UsingPostgreSQL)
-	}
-	if _, err := ChooseDB("LOG_SQL_DSN", true); err == nil {
-		t.Fatal("日志库的 DSN 形态不合法时 ChooseDB 没有报错")
-	}
-	if infradb.LogSqlType != infradb.DatabaseTypePostgreSQL {
-		t.Errorf("日志库 DSN 转换失败之后 LogSqlType = %q, want 保持 %q", infradb.LogSqlType, infradb.DatabaseTypePostgreSQL)
 	}
 }
 
@@ -85,17 +63,16 @@ func TestChooseDBSQLiteAppliesConnectionParams(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("SQL_DSN", "")
 			t.Setenv("LOG_SQL_DSN", "")
-			previousPath, previousFlag := infradb.SQLitePath, infradb.UsingSQLite
+			previousPath := infradb.SQLitePath
 			infradb.SQLitePath = filepath.Join(t.TempDir(), "test.db") + tt.query
-			infradb.UsingSQLite = false
-			t.Cleanup(func() { infradb.SQLitePath, infradb.UsingSQLite = previousPath, previousFlag })
+			t.Cleanup(func() { infradb.SQLitePath = previousPath })
 
 			handle, err := ChooseDB("SQL_DSN", false)
 			if err != nil {
 				t.Fatalf("ChooseDB 打开 SQLite 主库失败: %v", err)
 			}
-			if !infradb.UsingSQLite {
-				t.Error("ChooseDB 打开 SQLite 主库后没有置位 UsingSQLite")
+			if kind := handle.Kind(); kind != dialect.SQLite {
+				t.Errorf("ChooseDB 打开 SQLite 主库得到的句柄种类 = %q, want %q", kind, dialect.SQLite)
 			}
 			sqlDB, err := handle.SQLDB()
 			if err != nil {
@@ -130,10 +107,9 @@ func TestChooseDBSQLiteAppliesConnectionParams(t *testing.T) {
 func TestChooseDBSQLiteRejectsTimeFormat(t *testing.T) {
 	t.Setenv("SQL_DSN", "")
 	t.Setenv("LOG_SQL_DSN", "")
-	previousPath, previousFlag := infradb.SQLitePath, infradb.UsingSQLite
+	previousPath := infradb.SQLitePath
 	infradb.SQLitePath = filepath.Join(t.TempDir(), "test.db") + "?_time_format=sqlite"
-	infradb.UsingSQLite = false
-	t.Cleanup(func() { infradb.SQLitePath, infradb.UsingSQLite = previousPath, previousFlag })
+	t.Cleanup(func() { infradb.SQLitePath = previousPath })
 
 	handle, err := ChooseDB("SQL_DSN", false)
 	if err == nil {

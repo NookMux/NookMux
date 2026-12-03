@@ -469,7 +469,7 @@ func forgetStartupOptionRows(t *testing.T, handle *gorm.DB, keys ...string) {
 	for _, key := range keys {
 		values = append(values, key)
 	}
-	if err := handle.Where(clause.IN{Column: clause.Column{Name: dbstore.CommonKeyCol}, Values: values}).
+	if err := handle.Where(clause.IN{Column: clause.Column{Name: "key"}, Values: values}).
 		Delete(&optionstore.Option{}).Error; err != nil {
 		t.Fatalf("删除配置行 %v 失败: %v", keys, err)
 	}
@@ -589,8 +589,8 @@ func startupTokenKey(t *testing.T, handle *gorm.DB) string {
 
 	var stored []string
 	if err := handle.Model(&tokenstore.Token{}).
-		Where(dbstore.CommonKeyCol+" IN ?", []string{startupLegacyTokenKey, "sk-" + startupLegacyTokenKey}).
-		Pluck(dbstore.CommonKeyCol, &stored).Error; err != nil {
+		Where(clause.IN{Column: clause.Column{Name: "key"}, Values: []any{startupLegacyTokenKey, "sk-" + startupLegacyTokenKey}}).
+		Pluck("key", &stored).Error; err != nil {
 		t.Fatalf("读回令牌 key 失败: %v", err)
 	}
 	if len(stored) != 1 {
@@ -605,7 +605,7 @@ func storedOptionKeys(t *testing.T, handle *gorm.DB) map[string]bool {
 	t.Helper()
 
 	var stored []string
-	if err := handle.Model(&optionstore.Option{}).Pluck(dbstore.CommonKeyCol, &stored).Error; err != nil {
+	if err := handle.Model(&optionstore.Option{}).Pluck("key", &stored).Error; err != nil {
 		t.Fatalf("读回 options 表的键名失败: %v", err)
 	}
 	present := make(map[string]bool, len(stored))
