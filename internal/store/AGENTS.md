@@ -9,7 +9,8 @@
 | 目录 | 包名 | 核心职责 |
 |---|---|---|
 | `dialect/` | `dialect` | 数据库方言：`Dialect` 接口与六个实现（每种数据库一个文件），承载六库写法不同的能力——标识符引用、按唯一键写入或更新（`Upsert`）、只插入（`InsertIgnore`）、清表、单条语句的行数与绑定参数上限；`Kind` 标识数据库种类，`Family` 归并方言家族。方言层的六库契约测试也在这里 |
-| `db/` | `dbstore` | 数据层句柄：主库与日志库句柄 `DB`/`LOG_DB`（`*Handle`，连接与方言绑定）与打开连接的 `Open`/`ChooseDB`；句柄上的事务与写入原语（`Transaction`、`InsertBatches`、`CreateExact`/`CreateExactWithNulls`、`Upsert`/`InsertIgnore`、`DeleteBatch`/`DeleteInBatches`、`Truncate`）；通用查询助手（`Expr`、`Contains`/`EscapeLike`、`TimeBucket`、`NullsLast`）与 IN 列表长度等上限常量；批量聚合更新器；统一的错误判定（`ErrNotFound`、`RecordExist`、`IsUniqueViolation`） |
+| `db/` | `dbstore` | 数据层句柄：主库与日志库句柄 `DB`/`LOG_DB`（`*Handle`，连接与方言绑定）与打开连接的 `Open`/`ChooseDB`；句柄底层连接池的类型 `ConnPool`（等同 GORM 的连接池接口，要把语句固定在一条连接上执行的包不必导入 GORM 就能实现它）；句柄上的事务与写入原语（`Transaction`、`InsertBatches`、`CreateExact`/`CreateExactWithNulls`、`Upsert`/`InsertIgnore`、`DeleteBatch`/`DeleteInBatches`、`Truncate`）；通用查询助手（`Expr`、`Contains`/`EscapeLike`、`TimeBucket`、`NullsLast`）与 IN 列表长度等上限常量；批量聚合更新器；统一的错误判定（`ErrNotFound`、`RecordExist`、`IsUniqueViolation`、`IsLockWaitTimeout`） |
+| `db/schema/` | `dbschema` | 版本化迁移的执行器：按版本号依次执行迁移、记录已应用版本的系统表 `schema_migrations`、迁移锁（五个网络数据库的会话级咨询锁与 SQLite 的写事务）、脚本的加载核对与校验和清单、守卫函数 `hasTable`、`hasColumn`、`hasIndex`、`columnType`；见下文「版本化迁移的执行器」 |
 | `db/migrate/` | `dbmigrate` | `InitDB`/`InitLogDB` 迁移编排、AutoMigrate、跨类型预迁移与同类型迁移、日志回填；主库模型的结构对账用例与主节点重启时启动迁移所发 DDL 的基线用例 |
 | `db/cleanup/` | `dbcleanup` | 启动期清理已下线功能遗留的旧列、旧表与配置行，并把在用配置键的旧写法归到规范键 |
 | `storetest/` | `storetest` | 真实数据库测试底座：按 `NOOKMUX_TEST_KIND` 选定数据库、清空目标库并走生产启动路径；数据层依赖边界的守门测试、SQL 语句快照与语句记录助手（`RecordStatements`）也在这里，只供测试代码导入 |
@@ -23,7 +24,7 @@
 | `perfmetrics/` | `perfmetricsstore` | 模型性能指标聚合桶：内存热桶按（模型 × 分组 × 时间桶）累加，后台定时以六库兼容模式增量落库，查询时合并数据库行与内存热桶 |
 | 其他单资源目录 | `<资源>store` | redemption/ticket/topup/checkin/usedata/audit/twofa/passkey/voice/missing_models/prefill_group/stored_media/loginkey/vendor_meta |
 
-`vendormetastore`（`vendor_meta/`）持有 `Model`/`Vendor` 元数据，是跨资源包的公共基础依赖。依赖方向是资源包 → `dbstore` → `dialect`，`dbstore` 与 `dialect` 都不依赖任何资源包。
+`vendormetastore`（`vendor_meta/`）持有 `Model`/`Vendor` 元数据，是跨资源包的公共基础依赖。依赖方向是资源包 → `dbstore` → `dialect`，`dbstore` 与 `dialect` 都不依赖任何资源包；`db/schema`（`dbschema`）只依赖 `dbstore`、`dialect` 与标准库。
 
 ## 分层与依赖方向
 
@@ -35,6 +36,34 @@
 - **迁移集中调度**：`InitDB`/`InitLogDB` 与自动迁移集中在 `dbmigrate` 编排，由启动装配层统一调用。启动期的迁移、回填与清理任一步出错都返回错误，由启动装配层终止启动；不得只记日志后带着未完成的状态继续启动。一次性迁移标记的读取或写入失败同样返回错误：读取失败不代表这项迁移没有做过，写入失败不代表它已经记下。
 - **批量更新机制**：批量聚合机制（stores/locks/定时 flush）统一收口在 `dbstore`，各资源包在 `init()` 中通过 `dbstore.RegisterBatchFlushers` 注册落盘函数（注册与实体同包，保证 flusher 存在；nil 时显式报错，严禁静默丢弃）。
 - **解耦动作日志**：用户管理操作日志（`RecordLog`/`RecordLogWithAdminInfo`）收口在 `userstore`，`logstore` 专注承载请求消费与错误日志查询，消除双向循环依赖。
+
+## 版本化迁移的执行器（db/schema）
+
+`db/schema`（包名 `dbschema`）是版本化迁移的执行器：按版本号依次执行迁移、用系统表 `schema_migrations` 记录已应用的版本、在迁移期间持有迁移锁、加载并核对脚本、提供脚本里的守卫函数。它只依赖 `dbstore`、`dialect` 与标准库，不导入任何资源包，也不导入 `dbmigrate`；Go 迁移由 `dbmigrate` 实现并向它登记。
+
+- **对外接口**：`NewPlan(scripts fs.FS, goVersions []GoVersion)` 读取脚本、完成加载核对并登记 Go 迁移，得到计划；`Run(ctx, plan, target, Options)` 对一个库执行一次迁移。迁移分 `TrackMain` 与 `TrackLog` 两条轨道，两条轨道的版本行记在同一张系统表里，用 `track` 列区分。登记 Go 迁移（`GoVersion`）时轨道、版本号、名称、种类、`RollbackSafe` 与 `Run` 都是必填：种类取 `KindSchemaGo`、`KindDataTx` 或 `KindDataBatch`，`RollbackSafe` 取 `RollbackSafeYes` 或 `RollbackSafeNo`（零值在构造计划时报错）；只对存量库执行的版本设 `LegacyOnly`，带旧标记的数据版本写 `LegacyMarker`。`Run` 收到的 `Context` 提供 `DB()`、`Batch(fn)`、`MainDB()` 与 `Kind()`：迁移里的语句一律经这个上下文取句柄，不使用全局句柄，不自己开事务，并且可以重复执行。`DB()` 返回的句柄都绑定在执行器的专用连接上，取不到连接池（句柄上的 `SQLDB` 与 `Connection` 返回说明原因的错误，句柄上的 `Transaction` 的回调里的句柄也一样）：迁移里不调用 `Connection`、不取连接池，MySQL 上不用迁移器的 `DropTable`（它在内部另取一条连接），删表用句柄的 `Exec("DROP TABLE …")`。`MainDB()` 供日志库轨道的迁移读主库，迁移只经它读取：日志库与主库在同一个库上时（`Options.Tracks` 含 `TrackMain`）它与 `DB()` 是同一个句柄，读主库不另取连接，读得到主库轨道在这次迁移里建出的表与写入的行；日志库独立部署时它是 `Options.MainDB` 给出的主库句柄，语句在主库的连接池上执行。同一个 `Context` 与它返回的句柄只在一个 goroutine 里顺序使用；`Batch` 不能嵌套调用，也不能并发调用，否则返回包装 `ErrBatchReentered` 的错误。达梦上的一个事务里最多有 512 个保存点，句柄上成功的 `Transaction` 不释放自己的保存点，所以在达梦的单事务数据版本里，句柄上的 `Transaction` 不能超过 512 次；调用次数更多的处理写成分批提交的数据版本。
+- **执行规则**：一个轨道还没有版本行时，按 `Options.AppTables` 判定全新库还是存量库：清单里的表一张都不存在就是全新库，从版本 1 起执行；否则是存量库，只写版本表（版本 0 的基线行、版本 1 的行与旧标记对应的数据版本的行），再执行其余尚未应用的版本。库里多出程序不认识的版本时，只有它们全部声明为 rollback_safe 才继续。校验和、名称或版本号对不上都是错误，执行器不做任何自动修复。结构 SQL 版本在 PostgreSQL、openGauss、金仓与 SQLite 上在一个事务里执行，在 MySQL 与达梦上逐条执行，因此这两个库上的每条语句都必须可以重复执行。
+- **迁移锁**：五个网络数据库用会话级咨询锁（PostgreSQL 系是 `pg_advisory_lock`，MySQL 是带当前库名的 `GET_LOCK`，达梦是按当前模式名推导键的 `DBMS_LOCK.REQUEST`），SQLite 用显式的 `BEGIN IMMEDIATE`。`Options.LockWait` 是等迁移锁的上限，`Options.StatementWait` 是迁移语句等元数据锁的上限（MySQL 上数据语句等行锁另取 10 分钟的上限）；等锁到期的错误分别包装 `ErrLockHeld` 与 `ErrStatementBlocked`，迁移期间锁丢失的错误包装 `ErrLockLost`。`ErrStatementBlocked` 的错误里带出版本号与语句，并尽量带出挡住迁移语句的会话：PostgreSQL 系上查 `pg_locks` 与 `pg_stat_activity` 总能查到；MySQL 上查 `performance_schema` 的锁视图（等元数据锁与等行锁的会话），账号拥有它的 SELECT 权限时才查得到，查不到时只给版本号与语句（账号只有 PROCESS 权限时，MySQL 8.0 及以前还能查出等行锁的会话）。迁移需要两条连接，一条持有迁移锁、另一条执行迁移语句：目标库的连接池最多只允许一条连接时，执行器在取锁之前报错。迁移期间持锁连接每 30 秒保活一次，持锁连接的空闲超时设为保活间隔的 3 倍；释放迁移锁与复原连接设置的语句最多执行 30 秒，持锁连接失联时不会一直等待。
+- **脚本格式**：脚本放在 `<数据库种类>/<轨道>/<四位版本号>_<名称>.sql`，数据库种类目录取 `sqlite`、`mysql`、`postgres`、`opengauss`、`kingbase`、`dameng`，轨道目录取 `main` 与 `log`；种类目录里没有的脚本取 `postgres` 目录里的那一份（PostgreSQL、openGauss、金仓共用）。文件一律 LF 换行。文件开头用 `-- @rollback_safe true` 或 `-- @rollback_safe false` 声明这个版本应用之后只认识更早版本的程序能否对这个库启动，只能声明一次。每条语句以顶格、单独一行的 `-- @statement` 开始，到下一条标记或文件末尾结束；一条语句整体执行，不带末尾分号；行注释 `--` 的后面必须跟空白。每个语句块是一个 Go 的 text/template，只允许 `if`、`else`、`end` 与四个守卫函数 `hasTable`、`hasColumn`、`hasIndex`、`columnType`，守卫在每条语句执行之前求值，同一个脚本里前面的语句对后面的守卫可见：
+
+  ```
+  -- @rollback_safe true
+
+  -- 给表 tokens 加列：MySQL 没有 ADD COLUMN IF NOT EXISTS 写法，用守卫判断。
+  -- @statement
+  {{- if not (hasColumn "tokens" "expired_reason")}}
+  ALTER TABLE tokens ADD COLUMN expired_reason varchar(255)
+  {{- end }}
+  ```
+
+  金仓的脚本依赖会话参数 `ora_input_emptystr_isnull=off`（`dbstore` 打开连接时设置），手工在金仓上执行脚本前先执行 `SET ora_input_emptystr_isnull = off`。
+
+- **加载核对**（`NewPlan` 构造计划时进行，任何一项不成立都是错误，错误里写明脚本与位置）：
+  - 路径与文件名、回车字符、UTF-8 编码与 `rollback_safe` 声明；同一个版本号在各个数据库上的名称相同；SQL 与 Go 合并之后，每个数据库、每条轨道上的版本号从 1 起连续、没有重复，每个版本恰有一种实现。
+  - 模板写法的白名单（对全部版本生效）：按语法树核对，语句块里只出现 `if`、`else`、`end` 与四个守卫函数，条件可以带 `not`、外面可以带括号，实参都是字符串字面量，`columnType` 只出现在与字符串字面量的 `eq`、`ne` 比较里，语句正文里不出现模板写法。
+  - 版本 2 起的每个语句块必须可以重复执行：语句带有 `IF NOT EXISTS` 或 `IF EXISTS`，或者整条语句处在守卫之内；守卫之内有语句时，守卫之外不得再出现语句。一个语句块渲染之后只能有一条语句，因为一次执行只放一条语句：两条语句分写在两个语句块里，或者分别放进同一个 `if` 的两个分支。加载核对只认识建表、删表、加列、删列、改列类型、建索引、删索引这几种语句，首词只能是 CREATE、ALTER、DROP，一条语句只带一个子句；建索引语句可以在表名后面用 `USING <访问方法>` 指定访问方法（PostgreSQL 系的 gin、gist、brin 等）。处在守卫之内的语句，守卫必须判断它操作的对象，方向与语句一致：加列、建索引、建表用否定形式，删列、删索引、删表用肯定形式，改列类型用 `columnType` 比较；守卫里的表名必须与语句里的表名相同。`mysql` 目录里的 ALTER、CREATE INDEX、DROP INDEX 语句必须处在守卫之内，`dameng` 目录里不写 `ALTER TABLE … DROP INDEX`。版本 1 不参加这项核对。
+- **校验和清单**：`internal/store/db/schema/sql/checksums.txt` 登记脚本目录里全部脚本的 SHA-256（每行与 `sha256sum` 的输出格式相同），只增不改；`TestOfficialScriptsMatchManifest` 比对脚本与清单。脚本入库之后被改写时，实例启动也会因校验和不一致而拒绝启动。
+- **怎样新增脚本**：在相应的数据库种类目录（或 `postgres` 目录）的轨道目录下新增一个版本号连续的脚本，写好 `rollback_safe` 声明，再在校验和清单末尾追加它的一行（`cd internal/store/db/schema/sql && sha256sum <脚本路径> >> checksums.txt`）。结构变更一律新增版本。只供测试的示例脚本在 `internal/store/db/schema/testdata/scripts/`。
 
 ## 数据库多库兼容性规范
 
@@ -90,6 +119,7 @@
 - 依赖边界的守门测试：`internal/store/storetest/boundary_test.go`（`TestBoundaryRepo`），规则与例外清单见「分层与依赖方向」；它只读取仓库源码，随 `go test ./internal/store/storetest/` 运行。
 - 涉及 SQL 或模型迁移变动时，必须验证 SQLite 路径；有条件时运行 MySQL/PostgreSQL/openGauss/DM/KingbaseES 验证。
 - 依赖真实数据库的测试以 `TestLive` 开头、放在 `*_live_test.go`，开头调用 `storetest.Boot(t)`（需要主节点身份时再调用 `storetest.RunAsMaster(t)`），随后走生产启动路径（`dbmigrate.InitDB` / `dbmigrate.InitLogDB`）并断言。真实库用例分布在 `./internal/...` 下依赖数据库的各个包（存储层的资源包、`dbstore`、方言层、迁移、控制器、中间件、领域服务与启动装配），控制器的真实库用例经 `testsupport.BootLive` 走同一条路径。进程未设置 `NOOKMUX_TEST_KIND` 时这些测试直接跳过，`go test ./...` 不触达任何数据库。
+- 版本化迁移执行器的用例在 `internal/store/db/schema`：不连库的用例覆盖脚本切分与渲染、加载核对、计划合并、校验和清单、迁移锁取锁与释放语句返回值的处理、查挡住迁移语句的会话、提交单元之外的句柄上的 `Transaction`（`TestWorkPoolTransactionKeepsCallbackOnConnection`）、收尾时复原执行迁移语句的连接上的设置（`TestReleaseWorkConn`），以及执行器在临时 SQLite 库上的执行，其中包括 Go 迁移的上下文（`TestGoMigrationContext`）与同库、独立日志库两种部署下 `MainDB()` 给出的句柄（`TestGoMigrationMainDB`）；真实库用例（`schema_live_test.go`）覆盖迁移锁（作用范围、等待、保活、持锁会话被结束、连接上的设置复原）、Go 迁移拿到的句柄上的事务语义（`TestLiveGoMigrationTransactions`）、不能另取连接（`TestLiveGoMigrationHandleTakesNoConnection`）与同库时经 `MainDB()` 读主库（`TestLiveGoMigrationMainDBOnSameDatabase`，网络数据库上连接池上限为 2）、连接池上限、守卫函数、示例脚本重复执行、迁移语句被挡住与 MySQL 上等行锁的上限，其中 `TestLiveSQLiteLockBetweenProcesses` 用两个进程验证 SQLite 库文件上的写锁。
 - 六库用 `scripts/live-db-test.sh <kind|all> [go test 参数...]` 运行，kind 取 `sqlite`、`mysql`、`postgres`、`opengauss`、`kingbase`、`dameng`：每种库各起一个 `go test` 进程，连接串取自 `NOOKMUX_TEST_DSN_<KIND>`；脚本默认追加 `-count=1` 与 `-p 1`，直接运行 `go test` 时须自行带上这两项（数据库状态不在缓存键里，同库的包并发运行会互相清表）。`storetest.Boot` 会删除目标库当前 schema 里的全部数据表，`NOOKMUX_TEST_DSN` 必须指向专用测试库。会往当前库之外的数据库写入的迁移用例由 `NOOKMUX_TEST_CROSS_KINDS=1` 打开；`dbmigrate` 包的 live 用例在 openGauss 上较慢，整包运行要显式带 `-timeout`。
 - CI 的 `go-live-db` 作业（`.github/workflows/ci.yml`）在 MySQL 8.4 与 PostgreSQL 17 的服务容器上运行 `./internal/...` 的真实库用例：SQLite、MySQL、PostgreSQL 各是一个并行的作业，命令是 `scripts/live-db-test.sh <kind> -timeout 60m ./internal/...`，竞争检测只在 SQLite 上开启。openGauss、金仓、达梦在 CI 里不运行，在本机实例上运行。
 - SQL 语句快照：`internal/store/storetest/snapshot_live_test.go` 的 `TestLiveSQLSnapshot` 把渠道选择、令牌鉴权、渠道列表、日志与统计、用户与额度五组热查询在当前库上发出的语句，与 `internal/store/storetest/testdata/snapshot/<库>/<用例>.sql` 里的基线逐条比对（一条语句一行，按发出的先后排列），条数、先后或文本不同即失败，并输出逐行差异（基线里去掉的行与本次多出的行各带所在一侧的行号）。仓储查询有意变化之后基线会失败，确认变化无误后重新录制：删掉受影响的基线文件（同一次改动通常涉及六个库的文件），设置 `NOOKMUX_TEST_RECORD_BASELINE=1` 重跑该用例写入新基线（录制只写入还没有基线文件的用例），去掉该环境变量再跑一遍确认比对通过，逐条看过新基线之后再提交。
