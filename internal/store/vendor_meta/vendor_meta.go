@@ -45,10 +45,13 @@ func IsVendorNameDuplicated(id int, name string) (bool, error) {
 	return cnt > 0, err
 }
 
-// Update 更新供应商记录
+// Update 按主键把供应商的全部数据列写成 v 当前的取值，零值同样写入，更新时间取当前时刻；
+// 供应商不在库里或已软删除时不写入任何行。
 func (v *Vendor) Update() error {
 	v.UpdatedTime = common.GetTimestamp()
-	return dbstore.DB.Save(v).Error
+	return dbstore.DB.Model(&Vendor{}).Where("id = ?", v.Id).
+		Select("name", "description", "icon", "data_retention_days", "training_opt_out", "status", "updated_time").
+		Updates(v).Error
 }
 
 // Delete 软删除供应商，条件是主键等于 v.Id。

@@ -95,8 +95,8 @@ func bootLiveInJournalMode(t *testing.T, mode sqliteJournalMode) {
 }
 
 // transferAfterPeerRead 与 userstore.TransferAffQuotaToQuota 的语句序列相同：开事务、
-// 按主键读出用户、按读到的值改写、提交。读完之后关闭 read，等对方也读完（至多
-// waitLimit）才写。
+// 加锁按主键读出用户、按读到的值改写邀请剩余额度与余额两列、提交。读完之后关闭 read，
+// 等对方也读完（至多 waitLimit）才写。
 func transferAfterPeerRead(id, amount int, read chan<- struct{}, peer <-chan struct{}, waitLimit time.Duration) error {
 	tx := dbstore.DB.Begin()
 	if tx.Error != nil {
@@ -105,7 +105,7 @@ func transferAfterPeerRead(id, amount int, read chan<- struct{}, peer <-chan str
 	defer tx.Rollback()
 
 	user := &userstore.User{Id: id}
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(user, id).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(user).Error; err != nil {
 		return err
 	}
 	close(read)
@@ -116,7 +116,8 @@ func transferAfterPeerRead(id, amount int, read chan<- struct{}, peer <-chan str
 
 	user.AffQuota -= amount
 	user.Quota += amount
-	if err := tx.Save(user).Error; err != nil {
+	if err := tx.Model(&userstore.User{}).Where("id = ?", user.Id).
+		Updates(map[string]interface{}{"aff_quota": user.AffQuota, "quota": user.Quota}).Error; err != nil {
 		return fmt.Errorf("写入失败: %w", err)
 	}
 	return tx.Commit().Error

@@ -12,7 +12,7 @@ import (
 // legacyLowercaseOptionKeys 列出在用配置键在 379dbc5da 之前的写法：规范键 → 旧写法。
 // 读写这些配置的代码按规范键精确匹配。MySQL 的默认排序规则与达梦（CASE_SENSITIVE=N）
 // 比较字符串不区分大小写，在那之前建库的实例上，在用配置的那一行物理键名就是旧写法
-// （UpdateOption 的 FirstOrCreate 加 Save 一直复用查到的这一行），启动加载时按键匹配
+// （UpdateOption 按键写入时匹配到的仍是这一行，只改写取值），启动加载时按键匹配
 // 不上，倍率与价格配置不生效。
 var legacyLowercaseOptionKeys = []struct {
 	canonical string

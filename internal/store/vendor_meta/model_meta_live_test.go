@@ -154,7 +154,7 @@ func TestLiveVendorMetaQueries(t *testing.T) {
 	assert.Equal(t, 0, model.SyncOfficial)
 	assert.Equal(t, beta, model.VendorID)
 
-	// 整行保存：零值同样落库，创建时间保持不变。
+	// 整行更新：零值同样落库，创建时间保持不变。
 	model, err = vendormetastore.GetModelByID(enabled)
 	require.NoError(t, err)
 	createdTime := model.CreatedTime
@@ -162,7 +162,7 @@ func TestLiveVendorMetaQueries(t *testing.T) {
 	model.Tags = "vision,chat"
 	model.Status = 0
 	model.SyncOfficial = 0
-	require.NoError(t, model.Save())
+	require.NoError(t, model.Update())
 	saved, err := vendormetastore.GetModelByID(enabled)
 	require.NoError(t, err)
 	assert.Empty(t, saved.Icon)

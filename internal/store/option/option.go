@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/config/ratio"
 	"github.com/NookMux/NookMux/internal/config/system"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	perfmetricsstore "github.com/NookMux/NookMux/internal/store/perfmetrics"
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"strconv"
@@ -377,19 +378,9 @@ func UpdateOption(key string, value string) error {
 			return err
 		}
 	}
-	// Save to database first
-	option := Option{
-		Key: key,
-	}
-	// https://gorm.io/docs/update.html#Save-All-Fields
-	if err := dbstore.DB.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
-		return err
-	}
-	option.Value = value
-	// Save is a combination function.
-	// If save value does not contain primary key, it will execute Create,
-	// otherwise it will execute Update (with all fields).
-	if err := dbstore.DB.Save(&option).Error; err != nil {
+	// 先落库：按键写入，没有这个键的配置行时插入，已有这一行时只改写取值。
+	rows := []Option{{Key: key, Value: value}}
+	if err := dbstore.DB.Upsert(&rows, dialect.UpsertSpec{Key: []string{"key"}, Overwrite: []string{"value"}}); err != nil {
 		return err
 	}
 	// Update OptionMap

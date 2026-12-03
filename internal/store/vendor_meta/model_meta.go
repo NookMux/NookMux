@@ -69,9 +69,10 @@ func IsModelNameDuplicated(id int, name string) (bool, error) {
 	return cnt > 0, err
 }
 
+// Update 按主键把模型的全部数据列写成 mi 当前的取值，零值同样写入，更新时间取当前时刻；
+// 模型不在库里或已软删除时不写入任何行。
 func (mi *Model) Update() error {
 	mi.UpdatedTime = common.GetTimestamp()
-	// 使用 Select 强制更新所有字段，包括零值
 	return dbstore.DB.Model(&Model{}).Where("id = ?", mi.Id).
 		Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "context_length", "max_output_tokens", "input_modalities", "output_modalities", "capabilities", "knowledge_cutoff", "release_date", "parameter_count", "status", "sync_official", "name_rule", "updated_time").
 		Updates(mi).Error
@@ -80,11 +81,6 @@ func (mi *Model) Update() error {
 // Delete 软删除模型，条件是主键等于 mi.Id。
 func (mi *Model) Delete() error {
 	return dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: mi.Id}).Delete(&Model{}).Error
-}
-
-// Save 按主键整行保存模型：models 的全部列取 mi 当前的取值，零值同样写入。
-func (mi *Model) Save() error {
-	return dbstore.DB.Save(mi).Error
 }
 
 func GetVendorModelCounts() (map[int64]int64, error) {

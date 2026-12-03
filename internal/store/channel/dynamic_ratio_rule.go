@@ -108,10 +108,22 @@ func CreateDynamicRatioRule(rule *DynamicRatioRule) error {
 	return dbstore.DB.CreateExact(rule)
 }
 
-// UpdateDynamicRatioRule 更新规则
+// UpdateDynamicRatioRule 按主键把规则的全部数据列写成 rule 当前的取值，零值同样写入，更新时间取当前时刻；
+// 规则不在库里时不写入任何行。
 func UpdateDynamicRatioRule(rule *DynamicRatioRule) error {
 	rule.UpdatedAt = time.Now().Unix()
-	return dbstore.DB.Save(rule).Error
+	return dbstore.DB.Model(&DynamicRatioRule{}).Where("id = ?", rule.Id).Updates(map[string]interface{}{
+		"enable":      rule.Enable,
+		"group":       rule.Group,
+		"models":      rule.Models,
+		"concurrency": rule.Concurrency,
+		"weekdays":    rule.Weekdays,
+		"start_time":  rule.StartTime,
+		"end_time":    rule.EndTime,
+		"ratio":       rule.Ratio,
+		"priority":    rule.Priority,
+		"updated_at":  rule.UpdatedAt,
+	}).Error
 }
 
 // DeleteDynamicRatioRule 删除规则

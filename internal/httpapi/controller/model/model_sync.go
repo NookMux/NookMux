@@ -517,7 +517,7 @@ func SyncUpstreamModels(c *gin.Context) {
 				needUpdate = true
 			}
 			if needUpdate {
-				if err := local.Save(); err != nil {
+				if err := local.Update(); err != nil {
 					failModel(ow.ModelName, err)
 					continue
 				}

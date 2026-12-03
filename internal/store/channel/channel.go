@@ -316,10 +316,6 @@ func (channel *Channel) GetAutoBan() bool {
 	return *channel.AutoBan == 1
 }
 
-func (channel *Channel) Save() error {
-	return dbstore.DB.Save(channel).Error
-}
-
 // saveStatusState 仅持久化状态流转拥有的列（status/other_info，多 Key 渠道
 // 另含 channel_info），避免整行写回覆盖并发编辑的凭据、配置或轮询游标。
 func (channel *Channel) saveStatusState(tx *dbstore.Handle) error {
@@ -1198,7 +1194,7 @@ func (channel *Channel) GetSetting() shared.ChannelSettings {
 		if err != nil {
 			common.SysError(fmt.Sprintf("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
 			channel.Setting = nil // 清空设置以避免后续错误
-			if err := channel.Save(); err != nil {
+			if err := dbstore.DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("setting", channel.Setting).Error; err != nil {
 				common.SysError(fmt.Sprintf("failed to save reset setting: channel_id=%d, error=%v", channel.Id, err))
 			}
 			setting.PassThroughHeadersEnabled = true
@@ -1241,7 +1237,7 @@ func (channel *Channel) GetOtherSettings() shared.ChannelOtherSettings {
 		if err != nil {
 			common.SysError(fmt.Sprintf("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
 			channel.OtherSettings = "{}" // 清空设置以避免后续错误
-			if err := channel.Save(); err != nil {
+			if err := dbstore.DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("settings", channel.OtherSettings).Error; err != nil {
 				common.SysError(fmt.Sprintf("failed to save reset other settings: channel_id=%d, error=%v", channel.Id, err))
 			}
 		}

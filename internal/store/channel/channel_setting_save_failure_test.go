@@ -139,9 +139,25 @@ func requireSysLogMentioning(t *testing.T, logs *bytes.Buffer, wants ...string) 
 	t.Errorf("日志里没有同时提到 %q 的一行，得到: %q", wants, logs.String())
 }
 
+// requireSysLogLineCount 断言 logs 里提到 want 的行恰有 wantCount 行。
+func requireSysLogLineCount(t *testing.T, logs *bytes.Buffer, want string, wantCount int) {
+	t.Helper()
+
+	got := 0
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if strings.Contains(line, want) {
+			got++
+		}
+	}
+	if got != wantCount {
+		t.Errorf("日志里提到 %q 的行数 = %d, want %d，得到: %q", want, got, wantCount, logs.String())
+	}
+}
+
 // TestGetSettingReportsResetSaveFailure 渠道的 setting JSON 解析失败时 GetSetting 返回默认值；把
 // 重置后的空设置写回数据库失败时，失败连同渠道主键与原因记进系统错误日志，JSON 解析失败同样记进
-// 系统错误日志，数据库里的 setting 原样不动。排除故障后再读，空设置写回成功。
+// 系统错误日志，数据库里的 setting 原样不动。排除故障后再读，空设置写回成功，不记写回失败：
+// 系统错误日志里提到写回失败的仍只有故障期间的那一行。
 func TestGetSettingReportsResetSaveFailure(t *testing.T) {
 	setupChannelCacheTestDB(t)
 	channel := createChannelCacheTestChannel(t, Channel{Name: "corrupt-setting", Setting: channelCacheTestStringPtr(corruptSettingJSON)})
@@ -168,11 +184,13 @@ func TestGetSettingReportsResetSaveFailure(t *testing.T) {
 	if got := storedChannelSetting(t, channel.Id); got != "" {
 		t.Errorf("排除故障后数据库里的 setting = %q, want 空设置", got)
 	}
+	requireSysLogLineCount(t, errorLogs, "failed to save reset setting", 1)
 }
 
 // TestGetOtherSettingsReportsResetSaveFailure 渠道的 settings JSON 解析失败时 GetOtherSettings
 // 返回零值设置；把重置后的空设置写回数据库失败时，失败连同渠道主键与原因记进系统错误日志，
-// JSON 解析失败同样记进系统错误日志，数据库里的 settings 原样不动。排除故障后再读，空设置写回成功。
+// JSON 解析失败同样记进系统错误日志，数据库里的 settings 原样不动。排除故障后再读，空设置写回成功，
+// 不记写回失败：系统错误日志里提到写回失败的仍只有故障期间的那一行。
 func TestGetOtherSettingsReportsResetSaveFailure(t *testing.T) {
 	setupChannelCacheTestDB(t)
 	channel := createChannelCacheTestChannel(t, Channel{Name: "corrupt-other-settings", OtherSettings: corruptSettingJSON})
@@ -201,6 +219,7 @@ func TestGetOtherSettingsReportsResetSaveFailure(t *testing.T) {
 	if got := storedChannelOtherSettings(t, channel.Id); got != "{}" {
 		t.Errorf("排除故障后数据库里的 settings = %q, want {}", got)
 	}
+	requireSysLogLineCount(t, errorLogs, "failed to save reset other settings", 1)
 }
 
 // TestGetNextEnabledKeyReportsPollingIndexSaveFailure 多 Key 渠道按轮询选 key：内存缓存关闭时，

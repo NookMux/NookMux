@@ -50,9 +50,11 @@ func (topUp *TopUp) Insert() error {
 	return err
 }
 
+// Update 按主键把充值订单的数据列写成 topUp 当前的取值，零值同样写入；订单不在库里时不写入任何行。
 func (topUp *TopUp) Update() error {
-	err := dbstore.DB.Save(topUp).Error
-	return err
+	return dbstore.DB.Model(&TopUp{}).Where("id = ?", topUp.Id).
+		Select("user_id", "amount", "money", "trade_no", "payment_method", "payment_provider", "complete_time", "status").
+		Updates(topUp).Error
 }
 
 // GetTopUpById 按主键查询充值订单；订单不存在时返回未找到错误，其余数据库错误原样返回。

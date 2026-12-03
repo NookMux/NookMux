@@ -103,10 +103,13 @@ func IsPrefillGroupNameDuplicated(id int, name string) (bool, error) {
 	return cnt > 0, err
 }
 
-// Update 更新组
+// Update 按主键把分组的全部数据列写成 g 当前的取值，零值同样写入，更新时间取当前时刻；
+// 分组不在库里或已软删除时不写入任何行。
 func (g *PrefillGroup) Update() error {
 	g.UpdatedTime = common.GetTimestamp()
-	return dbstore.DB.Save(g).Error
+	return dbstore.DB.Model(&PrefillGroup{}).Where("id = ?", g.Id).
+		Select("name", "type", "items", "description", "updated_time").
+		Updates(g).Error
 }
 
 // GetPrefillGroupByID 根据 ID 获取组，组不存在或已软删除时返回 dbstore.ErrNotFound。

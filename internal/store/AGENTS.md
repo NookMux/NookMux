@@ -101,7 +101,7 @@
 - 需要按调用方给定的值插入时用句柄的 `CreateExact` / `CreateExactWithNulls`：GORM 的 `Create` 会改写带 `default` 标签的零值字段与 `CreatedAt` / `UpdatedAt`。
 - 事务只经句柄的 `Transaction` 开启：`dbstore.DB.WithContext(ctx).Transaction(func(tx *dbstore.Handle) error { … })`，回调拿到带同一方言的事务句柄，返回错误或 panic 即回滚，嵌套调用使用保存点。事务里的读写一律走事务句柄。句柄上的语句错误会留在句柄上，同一个事务句柄上之后的语句不再执行，所以事务里的语句一出错就返回错误、结束事务，不记日志后继续。
 - `dbstore.ErrUpsertIncomplete` 与 `dbstore.ErrInsertIgnoreIncomplete` 表示这一批按键写入没有写全（达梦上重做 3 次后仍不足；只插入时撞到 `Key` 以外的唯一键的行在 MySQL 与 openGauss 上被跳过，同样报出来），与死锁一样按冲突处理：结束当前事务，由上层决定是否重试整个事务。
-- 更新已有行用带主键条件的按列更新（`Model(...).Where("id = ?", id).Updates(...)` 或配合 `Select` / `Omit`），不整行 `Save`：`Save` 在 UPDATE 影响 0 行时会回退成 INSERT，可能复活已软删除的行，还会把主键与零值时间写进 SET（达梦拒绝修改自增列，MySQL 拒绝零值时间）。主键只作 WHERE 条件、不进 SET。
+- 更新已有行用带主键条件的按列更新（`Model(...).Where("id = ?", id).Updates(...)`），不整行 `Save`：`Save` 在 UPDATE 影响 0 行时会回退成 INSERT，可能复活已软删除的行，还会把主键与零值时间写进 SET（达梦拒绝修改自增列，MySQL 拒绝零值时间）。主键只作 WHERE 条件、不进 SET，创建时间与软删除标记不属于更新写入的列。整条记录写回时用 `Select` 列出要写回的全部数据列，零值也要写回的列必须选进去；只改几列时用 map 或 `Update` 写明这几列。记录可能还不存在时用句柄的 `Upsert` 按键写入（见上文「按唯一键写入或更新」）。
 
 ## 缓存与数据一致性
 

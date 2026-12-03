@@ -312,7 +312,8 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 
 		user.AffQuota -= quota
 		user.Quota += quota
-		return tx.Save(user).Error
+		return tx.Model(&User{}).Where("id = ?", user.Id).
+			Updates(map[string]interface{}{"aff_quota": user.AffQuota, "quota": user.Quota}).Error
 	})
 }
 

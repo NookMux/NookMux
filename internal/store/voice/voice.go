@@ -96,10 +96,13 @@ func GetVoiceById(id int64) (*Voice, error) {
 	return &voice, nil
 }
 
-// UpdateVoice 保存音色记录（更新 UpdatedAt）。
+// UpdateVoice 按主键把音色记录的数据列写成 voice 当前的取值，零值同样写入，更新时间取当前时刻；
+// 记录不在库里时不写入任何行。
 func UpdateVoice(voice *Voice) error {
 	voice.UpdatedAt = time.Now().Unix()
-	return dbstore.DB.Save(voice).Error
+	return dbstore.DB.Model(&Voice{}).Where("id = ?", voice.Id).
+		Select("type", "operator_id", "operator_kind", "voice_id", "quota_cost", "redirect_id", "allowed", "remark", "updated_at").
+		Updates(voice).Error
 }
 
 // ConfirmVoice 原子地把“试听中”记录流转为“已创建”：写入扣费额度并开启 TTS 放行
