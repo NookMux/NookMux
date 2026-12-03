@@ -1,0 +1,1 @@
+SELECT model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(fail_count) as fail_count, created_at FROM `quota_data` WHERE user_id = 1 and created_at >= 1793156400 and created_at <= 1793167200 GROUP BY `model_name`,`created_at`

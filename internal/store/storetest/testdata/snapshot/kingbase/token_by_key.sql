@@ -1,0 +1,1 @@
+SELECT * FROM "tokens" WHERE "key" = 'sk-snap-00000000000000000000000000000000000000000001' AND "tokens"."deleted_at" IS NULL ORDER BY "tokens"."id" LIMIT 1
