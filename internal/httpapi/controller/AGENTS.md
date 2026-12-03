@@ -12,6 +12,7 @@
 
 - 外部输入必须在这里或更近边界校验：path/query/body/form/file/header。
 - 控制器不要沉淀复杂业务逻辑；可复用业务放 `internal/domain/` 对应领域子包（计费 `billing/`、渠道 `channel/`、审计 `audit/` 等），持久化放 `internal/store/` 各资源子包，基础能力放 `internal/infra/` 对应子包。
+- 控制器不直接访问数据库：查询与写入经 `internal/store` 的仓储函数完成，不导入 GORM、数据库驱动与 `database/sql`，不引用 `dbstore.DB` / `dbstore.LOG_DB`（依赖边界由 `internal/store/storetest/boundary_test.go` 的守门测试守住，规则见 `internal/store/AGENTS.md`）。需要一同生效的多步写入由仓储函数在同一个事务里完成，控制器不开启事务。
 - 响应结构保持现有 `{ success, message, data }` 风格，避免为单个前端新增不兼容格式。
 - 不要为了前端改后端业务 API。字段不匹配时优先改前端适配本项目接口。
 - 安全相关控制器要保留二次验证、角色校验、限速和审计日志。
@@ -62,7 +63,7 @@
 审计调用必须在 **业务操作成功之后、HTTP 响应之前** 插入。如果操作有多个成功
 分支（如 `ManageUser` 的 `enable/disable/delete/add_quota`），每个分支都要埋点。
 
-资料或登录凭证的变更需要多步写入时（改密并递增凭证版本号、停用 2FA 并递增版本号、删除 Passkey 并递增版本号），把它们放进同一个事务：任一步失败整体回滚并回应数据库错误，此时不留审计；事务提交之后先写操作日志与审计日志，再由控制器失效该用户的缓存（涉及令牌缓存的变更连同令牌缓存一起失效）。失效出错时变更已经生效且已经留痕，同样回应数据库错误。
+资料或登录凭证的变更需要多步写入时（改密并递增凭证版本号、停用 2FA 并递增版本号、重新生成恢复码并递增版本号、重置 Passkey 并递增版本号），调用对应的仓储函数（`(*userstore.User).UpdateSelf`、`twofastore.DisableTwoFAAndBumpAuthVersion`、`twofastore.CreateBackupCodesAndBumpAuthVersion`、`passkeystore.DeletePasskeyByUserIDAndBumpAuthVersion`），由它们在同一个事务里完成这些写入：任一步失败整体回滚并回应数据库错误，此时不留审计；事务提交之后先写操作日志与审计日志，再由控制器失效该用户的缓存（涉及令牌缓存的变更连同令牌缓存一起失效）。失效出错时变更已经生效且已经留痕，同样回应数据库错误。
 
 ### before / after 数据约定
 

@@ -9,6 +9,11 @@
 
 ### Changed
 
+- **数据层句柄与方言**：主库与日志库句柄 `dbstore.DB`、`dbstore.LOG_DB` 改为绑定方言的 `*dbstore.Handle`（`internal/store/db`），`internal/store/dialect` 按数据库（SQLite、MySQL、PostgreSQL、openGauss、金仓、达梦）各用一个文件承载六库写法不同的能力。仓储里的保留字列名（`group`、`key`、`model`）由句柄所连数据库的方言引用，时间分桶、空值排序、按唯一键写入或更新、只插入、批量插入、清空表与按主键分批删除统一经句柄的方法完成（`TimeBucket`、`NullsLast`、`Upsert`、`InsertIgnore`、`InsertBatches`、`Truncate`、`DeleteInBatches`），仓储代码只写六库通用的查询。
+- **渠道、用户、工单与配置、日志与统计四个领域的查询统一由仓储函数承担**：渠道列表（分页、搜索、标签页与各项计数）、用户管理（按主键读取、建号并绑定第三方账号、修改资料、禁用两步验证、重新生成恢复码、重置 Passkey、调整额度）、模型、供应商与预填充分组的查询和保存，原本写在控制器与领域层里，改为调用 `internal/store` 各资源包的仓储函数；需要一同生效的写入（新建渠道与渠道能力、建号与注册赠送、工单与其条目、删除用户及其登录凭据）由仓储函数在同一个事务里完成。控制器与领域层不再直接访问数据库。
+- **工单的写入在仓储函数的事务里完成**：回复与改状态先加锁读出工单，再做权限与状态判定；状态在读出之后被改动时回应「工单状态已变更，请刷新后重试」，要改成的状态与工单当前状态相同时回应成功、不写入任何内容。新建工单与首条消息一起提交，首条消息写入失败时工单一并回滚并回应「创建工单失败」；回复与改状态的写入失败分别回应「发送回复失败」与「更新工单状态失败」，读取工单失败回应数据库错误。
+- **搜索关键字按字面匹配**：渠道、用户、供应商、模型、工单、音色与兑换码的搜索，以及管理端日志的模型名筛选，关键字里的 `%` 与 `_` 按字面字符匹配，不再当作 SQL 通配符；令牌与充值记录的搜索、用户日志与令牌只读接口的模型名筛选保留 `%` 作为通配符。
+- **渠道标签页按标签名不分大小写排序**：六个数据库统一按小写后的标签名升序。排序规则为 C 类的 PostgreSQL 库按字节序比较字符串，那里的标签先后与按原值排序时不同：大写开头的标签不再排在小写开头的标签之前。
 - **启动过程在数据库出错时终止**：启动期的数据库迁移与清理（旧约束清理、渠道 JSON 列转换、下线功能的旧列、旧表与配置行清理、邮箱归一回填、日志回填、建表）、初始化状态检查、配置加载，以及定价缓存、动态倍率缓存、内存渠道缓存的首次加载，任一出错都终止启动，不再带着默认配置、空缓存或不完整的表结构对外服务。单个配置项的取值不合法时仍记错误日志并继续加载其余配置项，后台定时同步配置失败时记系统错误日志并在下一轮重试。
 - **启动时清理已下线功能的配置行**：每次启动都删除已下线功能遗留在 `options` 表里的配置行（微信登录、OIDC、Creem 支付、绘图与任务日志、自用模式、演示站点等已下线或改名的配置键，以及 `oidc.`、`qwen.`、`subscription_setting.`、`theme.` 前缀下的全部键，其中包含这些功能留下的密钥类配置），清单补上 `fetch_setting.whitelist_domains`、`fetch_setting.whitelist_ips`；升级后重新导入的旧配置行会在下一次启动时清掉。
 - **会话认证与访问令牌认证在数据库出错时回应数据库错误**：会话认证逐请求重新校验用户时，只有用户已不存在才清除会话并要求重新登录，其它读取错误回 500「数据库错误，请稍后重试」且保留会话；Authorization 访问令牌认证、令牌指定渠道时的管理员身份检查读取数据库出错时同样回 500。
@@ -73,7 +78,7 @@
 - **达梦上保存个人资料与管理员编辑用户失败**：更新用户时主键出现在写入列里，达梦以「试图修改自增列」（`-2664`）拒绝，个人资料保存与拉黑用户都不生效；更新时主键只作为定位条件。
 - **MySQL 上 Passkey 登录无法完成**：登录成功后更新凭据时把零值的登记时间写入库，MySQL 以 `Error 1292` 拒绝（SQLite 上登记时间被写成 0001-01-01）；更新凭据时登记时间与设备名沿用原记录。
 - **金仓上渠道的 JSON 列不转换为文本**：金仓把 `json` 列存成 `jsonb`，启动迁移探测列类型时只识别 `json`，渠道表的 JSON 列一列都不转换；类型名带 `json` 的列都按文本转换。
-- **openGauss 与金仓上数据看板重新计算与排行榜分桶查询失败**：时间分桶表达式带 `FLOOR` 时这两库返回浮点数，读成整数时报类型转换错误；分桶结果按浮点数读出后再转成整数。
+- **openGauss 与金仓上数据看板重新计算与排行榜分桶查询失败**：时间分桶表达式带 `FLOOR` 时这两库返回浮点数，读成整数时报类型转换错误；时间分桶改由数据层句柄的 `TimeBucket` 按各方言取整，结果直接读成整数。
 - **SQLite 上写入遇到锁时过早失败**：连接串里的忙等上限驱动不识别，实际只等 5 秒；读后写事务在升级写锁时不经忙等直接报 `database is locked`。SQLite 连接的忙等上限 30 秒生效、事务在开始时取写锁，`SQLITE_PATH` 带非空的 `_time_format` 时拒绝启动；用户、充值记录与兑换码的列表查询不再包在事务里，读取不占用写锁。
 - **SQLite 上签到可能留下记录而额度未到账**：签到在 SQLite 上不经事务写入，额度发放失败且补偿删除也失败时，用户当天被判定为已签到却没有拿到额度；签到记录与额度发放在同一事务里写入，六个数据库走同一路径，并发重复签到回「今日已签到」。
 - **MySQL 上取值没有变化的更新被当成未命中**：驱动默认按实际变化的行数回报影响行数，重复保存相同的用户设置会提示更新失败，额度为 0 时扣减会误报额度不足；MySQL 连接固定按条件命中的行数回报，与其余数据库一致。
@@ -129,7 +134,8 @@
 
 ### Removed
 
-- **删除没有调用方的代码**：认证中间件 `PricingAuth`、`WssAuth` 与可选的安全验证中间件，安全验证的导出入口 `ClearSecureVerification` 与没有路由的 `PasskeyVerifyForSecure`，渠道轮询锁的清理函数，日志统计的 `SumUsedToken`，读取已下线绘图配置的 `GetMidjourney`，以及不再使用的存储层方法（`BumpAuthVersion`、`(*User).Update`、`(*User).Edit`、`(*User).Delete`、`(*TwoFA).Update`、`UpsertPasskeyCredential`）。
+- **删除按数据库种类分支的全局旗标与预引用列名常量**：`internal/infra/db` 里标识当前数据库种类的进程级旗标、日志库种类的全局变量与整数除法是否截断的判定，以及 `internal/store/db` 里预先引用好的 `group`、`key` 列名变量及其初始化函数一并删除；数据库种类只由句柄的方言给出，保留字列名由句柄所连数据库的方言引用。
+- **删除没有调用方的代码**：认证中间件 `PricingAuth`、`WssAuth` 与可选的安全验证中间件，安全验证的导出入口 `ClearSecureVerification` 与没有路由的 `PasskeyVerifyForSecure`，渠道轮询锁的清理函数，日志统计的 `SumUsedToken`，读取已下线绘图配置的 `GetMidjourney`，以及不再使用的存储层方法（`BumpAuthVersion`、`(*User).Delete`、`(*TwoFA).Update`、`UpsertPasskeyCredential`）。
 - **删除不再使用的文案**：`user.register_failed`、`auth.email_rate_limit_wait`、`auth.email_rate_limit`、`passkey.update_failed`。
 
 ### Security
@@ -183,8 +189,13 @@
 
 ### Added
 
+- **数据层依赖边界的守门测试**：`internal/store/storetest/boundary_test.go` 检查全仓的非测试代码——`internal/store` 之外不导入 GORM 与数据库驱动、不直接引用数据层句柄，资源包只经句柄访问数据库、SQL 只写六库通用的部分；每条规则配有合规与违规两组样例，`.golangci.yml` 的 depguard 是导入限制的第二道防线。
+- **主库模型的结构对账用例**：`internal/store/db/migrate/schema_reconcile_test.go` 不连数据库，核对主库自动建表清单与跨库拷贝步骤一一对应，长文本与 JSON 列、字符串列的长度声明、`type` 标签取值与模型现状一致；`TestLiveInitDBColumnsMatchModels` 在六个数据库上核对启动迁移之后每个模型的每个字段都在库里对应一列。
+- **SQL 语句快照测试**：`TestLiveSQLSnapshot` 把渠道选择、令牌鉴权、渠道列表、日志统计、用户与额度五组常用查询在当前数据库上发出的语句，与 `internal/store/storetest/testdata/snapshot/` 下按数据库存放的基线逐条比对，语句的条数、先后或文本变化时失败并给出逐行差异；有意改变查询之后设置 `NOOKMUX_TEST_RECORD_BASELINE=1` 重新录制基线。
+- **主节点重启时启动迁移发出的 DDL 固定成基线**：`TestLiveInitDBSecondBootDDL` 在同一版本建出的库上再次执行主库启动迁移，把发出的 DDL 与 `internal/store/db/migrate/testdata/` 下按数据库存放的基线比对，模型标签、迁移步骤或方言引用的变化让用例失败并列出多出与缺少的语句；确认是有意的变化之后重新录制基线。
 - **六库实测底座**：新增脚本 `scripts/live-db-test.sh`，在 SQLite、MySQL、PostgreSQL、openGauss、金仓、达梦上各起一个测试进程运行真实数据库用例，`all` 模式要求六个库的连接信息齐全、缺失时按失败退出；配套新增真实库测试底座 `internal/store/storetest`（未指定数据库种类时相关用例自动跳过）、系统日志断言辅助 `internal/common/logtest` 与控制器的测试辅助包 `internal/httpapi/controller/testsupport`。本轮各项改动都配有单元测试，涉及数据库的另有在六个库上运行的用例。
-- **存储层新增按主键分批删除与按原值写入的助手**：`dbstore.DeleteBatch`、`dbstore.DeleteInBatches` 让按范围的删除逐批执行，`dbstore.CreateExact`、`dbstore.CreateExactWithNulls` 让写入的零值、时间戳与 NULL 保持调用方给定的值；`dbstore.ErrNotFound` 用于区分「没有这条记录」与查询出错，`dbstore.IsUniqueViolation` 识别六个数据库上的唯一键冲突。
+- **CI 新增真实数据库测试作业 go-live-db**：每次推送在 SQLite、MySQL 8.4 与 PostgreSQL 17 上运行 `./internal/...` 的真实数据库用例（三种数据库是三个并行的作业，竞争检测只在 SQLite 上开启），Docker 发布与结果通知等待该作业。
+- **存储层新增按主键分批删除与按原值写入的助手**：数据层句柄的 `DeleteBatch`、`DeleteInBatches` 方法让按范围的删除逐批执行，`CreateExact`、`CreateExactWithNulls` 方法让写入的零值、时间戳与 NULL 保持调用方给定的值；`dbstore.ErrNotFound` 用于区分「没有这条记录」与查询出错，`dbstore.IsUniqueViolation` 识别六个数据库上的唯一键冲突。
 - **开发版镜像同步到 CNB 制品库**：dev 分支的 Docker 发布在多架构 manifest
   合并并签名后，按已签名的 manifest 摘要把镜像同步为 CNB 同名 Docker 制品库
   `docker.cnb.cool/nookmux/nookmux` 的 `dev` 标签，并核对两端摘要；推送前先

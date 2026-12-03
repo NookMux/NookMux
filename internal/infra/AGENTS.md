@@ -6,7 +6,7 @@
 
 | 子包 | 核心能力与关键职责 |
 |---|---|
-| `db/` | 数据库类型常量与连接状态变量（`UsingSQLite`/`LogSqlType`/`SQLitePath` 等；GORM 连接与模型映射位于 `internal/store/db`）、整数除法是否截断的判定（`IntegerDivisionTruncates` / `LogDBIntegerDivisionTruncates`，分别对应主库与日志库）与驱动连接串的归一（`NormalizeMySQLDsn` 固定 `parseTime` 与 `clientFoundRows`，`NormalizeSQLiteDsn` 补 `busy_timeout` 与 `_txlock=immediate` 并拒绝非空的 `_time_format`）与驱动连接串口令的遮蔽（`MaskMySQLDsnPassword` 把 MySQL 驱动 DSN 里的口令换成 `***`，其余部分不变）。 |
+| `db/` | 数据库类型常量（`DatabaseTypeMySQL`、`DatabaseTypeSQLite`、`DatabaseTypePostgreSQL`、`DatabaseTypeOpenGauss`、`DatabaseTypeDM`、`DatabaseTypeKingbase`）与主库为 SQLite 时的库文件路径（`SQLitePath`，由 `SQLITE_PATH` 覆盖）；GORM 连接、数据层句柄与方言位于 `internal/store/db` 与 `internal/store/dialect`。负责驱动连接串的解析与归一：`ParseDBTypeFromDSN` 按 DSN 前缀识别数据库类型，`MySQLDsnFromURL` 把 `mysql://` 形态的 DSN 换成 MySQL 驱动的 DSN，`NormalizeMySQLDsn` 固定 `parseTime` 与 `clientFoundRows`，`NormalizeSQLiteDsn` 补 `busy_timeout` 与 `_txlock=immediate` 并拒绝非空的 `_time_format`；`MaskMySQLDsnPassword` 把 MySQL 驱动 DSN 里的口令换成 `***`，其余部分不变。导入它的非测试代码只有 `internal/app/env.go`、`internal/domain/audit/audit.go`、`internal/store/db`、`internal/store/db/migrate` 与 `internal/store/storetest`。 |
 | `redis/` | Redis 客户端句柄（`RDB`）与操作助手（`InitRedisClient`/`Redis*` 读写族）。 |
 | `cache/` | 业务级缓存实现：磁盘缓存（`disk_cache*.go`）、请求体存储（`body_storage.go`，含 `ErrRequestBodyTooLarge`）与 Redis 限流器（`limiter/`：内嵌 Lua、按 Redis 服务端时钟的原子滑动窗口 `SlidingWindowTake` / `SlidingWindowReserve`）。注：底层无业务依赖缓存原语位于 `pkg/cachex`。 |
 | `email/` | SMTP 邮件发送引擎（含 Outlook LOGIN 兼容认证）。 |

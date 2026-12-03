@@ -20,7 +20,7 @@
 
 ### 只在部分库测试,忽略其余方言
 **后果**:布尔值(`true/false` vs `1/0`)、保留字列引用(`"col"` vs `` `col` ``)、JSON 存储、ALTER COLUMN 行为在六库不同,未覆盖库上线即报错。
-**规则**:`internal/store/AGENTS.md` — 必须同时兼容 SQLite / MySQL >= 5.7.8 / PostgreSQL >= 9.6 / openGauss 7.0 / 达梦 DM8 / 金仓 KingbaseES。用 `db.UsingPostgreSQL`/`UsingSQLite`/`UsingMySQL`/`UsingKingbase`(`internal/infra/db/database.go`)分支处理差异,优先 GORM,原始 SQL 必须参数化。
+**规则**:`internal/store/AGENTS.md` — 必须同时兼容 SQLite / MySQL >= 5.7.8 / PostgreSQL >= 9.6 / openGauss 7.0 / 达梦 DM8 / 金仓 KingbaseES。数据库访问经 `dbstore.DB`/`dbstore.LOG_DB` 句柄(`internal/store/db`),查询只写六库通用的语句:保留字列名经 `clause.Column` 交给方言引用,时间分桶、按唯一键写入等每库不同的能力用句柄的方法,模糊匹配的关键字经 `dbstore.EscapeLike` 转义(条件写成 `列 LIKE ? ESCAPE '!'`)或直接用 `dbstore.Contains`,不按数据库种类分支,依赖边界由 `internal/store/storetest/boundary_test.go` 的守门测试守住;优先 GORM,原始 SQL 必须参数化。
 **场景**:SQLite 不支持 `ALTER COLUMN`,迁移要走 add-column 兼容模式;自由形态 JSON 文本用 `type:text`,结构化 JSON 对象用 `type:json`,严禁 JSONB。
 
 ### 把数据库错误当成「没有记录」或按凭证错误回应
@@ -30,7 +30,7 @@
 
 ### GORM 整行保存、带 LIMIT 的删除与 SQLite 上删列
 **后果**:整行 `Save` 在 UPDATE 影响 0 行时回退成 INSERT,复活软删除的行;主键与零值时间进 SET,被达梦(-2664 修改自增列)与 MySQL(1292 零值时间)拒绝;带 `LIMIT` 的 `DELETE` 并非六库通用;SQLite 上 `DropColumn` 重建表后该表索引全部丢失。
-**规则**:`internal/store/AGENTS.md` 的「错误与写入约定」与多库兼容规范 — 更新用带主键条件的按列更新,主键只作 WHERE 条件;按范围删除用 `dbstore.DeleteInBatches`;删旧列排在 `AutoMigrate` 之前。
+**规则**:`internal/store/AGENTS.md` 的「错误与写入约定」与多库兼容规范 — 更新用带主键条件的按列更新,主键只作 WHERE 条件;按范围删除用句柄的 `DeleteInBatches`;删旧列排在 `AutoMigrate` 之前。
 **场景**:Passkey 登录成功后整行保存凭据,零值的登记时间被写进 SET,MySQL 以 1292 拒绝,登录无法完成;达梦上保存个人资料时主键进了 SET(-2664),保存失败。
 
 ---
@@ -44,7 +44,7 @@
 
 ### 审计配置变更不用 forceRecord
 **后果**:管理员关闭审计总开关或 option 模块后,后续 RecordAudit 被跳过,"关闭审计"这个动作本身也不被记录 —— 安全漏洞。
-**规则**:`internal/httpapi/controller/AGENTS.md` 的"审计配置变更的特殊处理" — `UpdateOption` 中对 `audit_setting.*` 的变更必须传 `forceRecord=true`。因为 `model.UpdateOption` 先于 `RecordAudit` 执行,新配置会立即生效。
+**规则**:`internal/httpapi/controller/AGENTS.md` 的"审计配置变更的特殊处理" — `UpdateOption` 中对 `audit_setting.*` 的变更必须传 `forceRecord=true`。因为 `optionstore.UpdateOption` 先于 `RecordAudit` 执行,新配置会立即生效。
 
 ### 新增审计资源类型不更新检查清单
 **后果**:新资源的审计模块未注册,前端审计日志页面看不到该模块,后端 IsAuditModuleEnabled 返回 false 导致 RecordAudit 被跳过。
@@ -101,7 +101,7 @@
 
 ### 后端响应硬编码中英文字符串
 **后果**:英文用户看到中文,或反之;无法国际化。
-**规则**:`internal/i18n/AGENTS.md` — 用户可见 API 错误/成功提示走 `i18n.Msg*` 常量 + `common.ApiErrorI18n`/`ApiSuccessI18n`/`i18n.T`,不硬编码。内部日志(SysError/SysLog)不翻译。
+**规则**:`internal/i18n/AGENTS.md` — 用户可见 API 错误/成功提示走 `i18n.Msg*` 常量 + `httpapi.ApiErrorI18n`/`httpapi.ApiSuccessI18n`/`i18n.T`,不硬编码。内部日志(SysError/SysLog)不翻译。
 **场景**:key 必须定义在 `internal/i18n/keys.go` 常量中按模块分组,不要在调用处写字面量 key;`locales/en.yaml` 和 `locales/zh.yaml` 必须同步加同一 key(缺失会原样返回 key 字符串)。
 
 ---
