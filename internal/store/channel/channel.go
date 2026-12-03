@@ -996,11 +996,6 @@ func deleteChannelsWhere(condition clause.Expression) (int64, error) {
 	return deleted, nil
 }
 
-// DeleteChannelByStatus 删除状态为 status 的渠道及其全部能力行，返回删除的渠道数。
-func DeleteChannelByStatus(status int64) (int64, error) {
-	return deleteChannelsWhere(clause.Eq{Column: "status", Value: status})
-}
-
 // DeleteDisabledChannel 删除全部已停用的渠道（自动禁用与手动停用）及其能力行，返回删除的渠道数。
 func DeleteDisabledChannel() (int64, error) {
 	return deleteChannelsWhere(clause.Or(

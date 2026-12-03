@@ -264,13 +264,6 @@ func (channel *Channel) DeleteAbilities(tx *dbstore.Handle) error {
 	return tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
 }
 
-// UpdateAbilities 按渠道的模型、分组、状态、优先级、权重与标签重建渠道能力：先删除渠道现有的全部
-// 能力行，再写入新的能力行，两步在同一事务里完成，任一步失败整体回滚。调用前 channel 需是数据库里
-// 的完整渠道。
-func (channel *Channel) UpdateAbilities() error {
-	return dbstore.DB.Transaction(channel.updateAbilitiesTx)
-}
-
 // updateAbilitiesTx 在调用方的事务 tx 里按渠道的模型、分组、状态、优先级、权重与标签重建渠道能力：
 // 先删除渠道现有的全部能力行，再写入新的能力行。调用方把渠道行的修改与这次重建放进同一个事务，
 // 两边的改动一起提交或一起回滚。
