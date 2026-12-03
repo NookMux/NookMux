@@ -1020,15 +1020,16 @@ func channelListQuery(group string, statusFilter int, typeFilter int) *dbstore.H
 	return query
 }
 
-// ListChannelTags 返回渠道列表的一页标签：标签去重、空标签不计，按标签名（不分大小写）升序，跳过
-// offset 个、至多 limit 个。过滤条件的口径见 channelListQuery。
+// ListChannelTags 返回渠道列表的一页标签：标签去重、空标签不计，先按标签名的小写形式升序，小写形式
+// 相同的标签再按标签名升序，先后取决于所在数据库的排序规则。只有大小写不同的标签之间顺序因此固定，
+// 翻页时每个标签只出现在一页里。跳过 offset 个、至多 limit 个。过滤条件的口径见 channelListQuery。
 func ListChannelTags(group string, statusFilter int, typeFilter int, offset int, limit int) ([]*string, error) {
 	var tags []*string
 	err := channelListQuery(group, statusFilter, typeFilter).
 		Select("tag").
 		Where("tag is not null AND tag != ''").
 		Group("tag").
-		Order("LOWER(tag) asc").
+		Order("LOWER(tag) asc, tag asc").
 		Offset(offset).
 		Limit(limit).
 		Find(&tags).Error
