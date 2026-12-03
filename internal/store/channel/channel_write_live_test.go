@@ -475,6 +475,66 @@ func TestLiveChannelInsertAndDeleteKeepAbilitiesInStep(t *testing.T) {
 	}
 }
 
+// TestLiveBatchInsertChannelsKeepsAbilitiesInStep 批量新建渠道时每个渠道的渠道行与它自己的能力行一起
+// 落库，能力行挂在各自的渠道上；其中一个渠道的能力写入失败时这一批渠道都不落库。空列表不写库。
+func TestLiveBatchInsertChannelsKeepsAbilitiesInStep(t *testing.T) {
+	bootChannelTestStore(t)
+
+	if err := channelstore.BatchInsertChannels(nil); err != nil {
+		t.Fatalf("空列表的 BatchInsertChannels 失败: %v", err)
+	}
+	if got, want := channelCount(t), int64(0); got != want {
+		t.Fatalf("空列表的 BatchInsertChannels 之后渠道数 = %d, want %d", got, want)
+	}
+
+	failed := []channelstore.Channel{
+		{Name: "batch-failed-first", Type: constant.ChannelTypeOpenAI, Key: "sk-batch-1", Status: common.ChannelStatusEnabled, Models: "batch-model-1", Group: liveGroup},
+		{Name: "batch-failed-second", Type: constant.ChannelTypeOpenAI, Key: "sk-batch-2", Status: common.ChannelStatusEnabled, Models: "batch-model-2", Group: liveGroup},
+	}
+	// 每个渠道的能力各是一条插入语句，只让第二个渠道的那条失败
+	stop := failInsertsInto(t, statementsFrom(rawInsertsInto("abilities"), 2))
+	err := channelstore.BatchInsertChannels(failed)
+	stop()
+	requireErrorMentioning(t, err, errWriteFailed, "第二个渠道的能力写入失败时 BatchInsertChannels")
+	if got, want := channelCount(t), int64(0); got != want {
+		t.Errorf("回滚后渠道数 = %d, want %d", got, want)
+	}
+
+	inserted := []channelstore.Channel{
+		{Name: "batch-first", Type: constant.ChannelTypeOpenAI, Key: "sk-batch-3", Status: common.ChannelStatusEnabled, Models: "batch-model-3", Group: liveGroup},
+		{Name: "batch-second", Type: constant.ChannelTypeOpenAI, Key: "sk-batch-4", Status: common.ChannelStatusEnabled, Models: "batch-model-4,batch-model-5", Group: liveGroup},
+	}
+	if err := channelstore.BatchInsertChannels(inserted); err != nil {
+		t.Fatalf("BatchInsertChannels 失败: %v", err)
+	}
+	if inserted[0].Id == 0 || inserted[1].Id == 0 || inserted[0].Id == inserted[1].Id {
+		t.Fatalf("批量插入后渠道的主键 = %d, %d, want 两个不同的非零值", inserted[0].Id, inserted[1].Id)
+	}
+	wantAbilities := [][]string{
+		{liveGroup + "|batch-model-3|true|"},
+		{liveGroup + "|batch-model-4|true|", liveGroup + "|batch-model-5|true|"},
+	}
+	for i, channel := range inserted {
+		if !channelExists(t, channel.Id) {
+			t.Errorf("批量插入后渠道 %d 不在库里", channel.Id)
+		}
+		if got := storedAbilities(t, channel.Id); !slices.Equal(got, wantAbilities[i]) {
+			t.Errorf("批量插入后渠道 %d 的能力 = %q, want %q", channel.Id, got, wantAbilities[i])
+		}
+	}
+}
+
+// channelCount 返回渠道表里的渠道数。
+func channelCount(t *testing.T) int64 {
+	t.Helper()
+
+	var count int64
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Count(&count).Error; err != nil {
+		t.Fatalf("统计渠道数失败: %v", err)
+	}
+	return count
+}
+
 // TestLiveChannelsStatusByTagKeepsAbilitiesInStep 按标签停用、启用渠道时渠道行与能力行一起变化；
 // 能力行更新失败时渠道行随之回滚。
 func TestLiveChannelsStatusByTagKeepsAbilitiesInStep(t *testing.T) {
