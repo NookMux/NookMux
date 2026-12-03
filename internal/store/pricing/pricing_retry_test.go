@@ -3,18 +3,20 @@ package pricingstore
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
+	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"gorm.io/gorm"
 )
 
-// pricingReloadFailureLog 是读到过期缓存的请求重新加载失败时，系统错误日志里标明这件事的文字。
+// pricingReloadFailureLog 是定价缓存重新加载失败时，系统错误日志里标明这件事的文字。
 const pricingReloadFailureLog = "failed to reload pricing cache"
 
 // countPricingReads 统计定价重新加载读取 table 的次数，返回的函数取出当前计数。Find 走查询回调、
@@ -52,7 +54,7 @@ func countPricingReads(t *testing.T, table string) func() int64 {
 	return reads.Load
 }
 
-// elapsePricingReloadRetry 让最近一次重新加载失败的时刻越过重试间隔：此后读到过期缓存的请求
+// elapsePricingReloadRetry 让最近一次重新加载失败的时刻越过重试间隔：此后读到为空或过期缓存的请求
 // 会重新按数据库加载。
 func elapsePricingReloadRetry() {
 	updatePricingLock.Lock()
@@ -73,8 +75,8 @@ func assertPricingReloadFailureLogged(t *testing.T, logs *bytes.Buffer, want int
 	}
 }
 
-// readExpiredPricing 模拟一组读到过期缓存的请求：依次读定价、供应商与模型的启用分组。
-func readExpiredPricing() {
+// readPricingCache 模拟一组读取定价缓存的请求：依次读定价、供应商与模型的启用分组。
+func readPricingCache() {
 	GetPricing()
 	GetVendors()
 	GetModelEnableGroups("meta-model")
@@ -118,7 +120,7 @@ func TestGetPricingBacksOffAfterReloadFails(t *testing.T) {
 	stop := testsupport.FailReads(t, testsupport.TableOf("vendors"))
 	expirePricingCache()
 	logs.Reset()
-	readExpiredPricing()
+	readPricingCache()
 	if reads := abilityReads(); reads != 1 {
 		t.Errorf("重新加载失败的那一组请求读库 %d 次, want 1 次", reads)
 	}
@@ -127,7 +129,7 @@ func TestGetPricingBacksOffAfterReloadFails(t *testing.T) {
 
 	// 重试间隔之内：请求不再重新加载，沿用保留的缓存，没有新的日志。
 	for i := 0; i < 20; i++ {
-		readExpiredPricing()
+		readPricingCache()
 	}
 	if reads := abilityReads(); reads != 1 {
 		t.Errorf("重试间隔之内读到过期缓存的请求又读库了，共 %d 次, want 仍是 1 次", reads)
@@ -137,13 +139,13 @@ func TestGetPricingBacksOffAfterReloadFails(t *testing.T) {
 
 	// 间隔过后恢复到期重试：数据库仍出错，再记一条日志，并从这一刻起重新计算重试间隔。
 	elapsePricingReloadRetry()
-	readExpiredPricing()
+	readPricingCache()
 	if reads := abilityReads(); reads != 2 {
 		t.Errorf("间隔过后恢复到期重试，读库共 %d 次, want 2 次", reads)
 	}
 	assertPricingReloadFailureLogged(t, logs, 2)
 	for i := 0; i < 20; i++ {
-		readExpiredPricing()
+		readPricingCache()
 	}
 	if reads := abilityReads(); reads != 2 {
 		t.Errorf("再次失败后的重试间隔之内读到过期缓存的请求又读库了，共 %d 次, want 仍是 2 次", reads)
@@ -152,13 +154,13 @@ func TestGetPricingBacksOffAfterReloadFails(t *testing.T) {
 
 	// 数据库恢复：重试间隔之内仍不读库，间隔过后的到期重新加载换上库里的新数据，没有新的日志。
 	stop()
-	readExpiredPricing()
+	readPricingCache()
 	if reads := abilityReads(); reads != 2 {
 		t.Errorf("数据库恢复之后、重试间隔之内的请求读库了，共 %d 次, want 仍是 2 次", reads)
 	}
 	assertPricingDescription(t, "数据库恢复之后、重试间隔之内", "带元数据的模型")
 	elapsePricingReloadRetry()
-	readExpiredPricing()
+	readPricingCache()
 	if reads := abilityReads(); reads != 3 {
 		t.Errorf("数据库恢复之后、间隔过后的请求读库共 %d 次, want 3 次", reads)
 	}
@@ -168,12 +170,119 @@ func TestGetPricingBacksOffAfterReloadFails(t *testing.T) {
 	// 重新加载成功之后，下一次到期立即重新加载。
 	setPricingDescription(t, "再次更新后的描述")
 	expirePricingCache()
-	readExpiredPricing()
+	readPricingCache()
 	if reads := abilityReads(); reads != 4 {
 		t.Errorf("重新加载成功之后缓存再次到期，读库共 %d 次, want 4 次", reads)
 	}
 	assertPricingDescription(t, "重新加载成功之后缓存再次到期", "再次更新后的描述")
 	assertPricingReloadFailureLogged(t, logs, 2)
+}
+
+// firstAbilityModel 是实例上第一条启用的渠道能力开放的模型。
+const firstAbilityModel = "first-ability-model"
+
+// seedFirstEnabledAbility 写入一个启用的渠道和它开放 firstAbilityModel 的能力行。
+func seedFirstEnabledAbility(t *testing.T) {
+	t.Helper()
+
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Create(map[string]any{
+		"type": 1, "name": "first-ability-channel", "key": "sk-first-ability", "status": 1,
+		"models": firstAbilityModel, "group": "default",
+	}).Error; err != nil {
+		t.Fatalf("写入渠道失败: %v", err)
+	}
+	var channelID int
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("id").Where("name = ?", "first-ability-channel").Row().Scan(&channelID); err != nil {
+		t.Fatalf("读回渠道主键失败: %v", err)
+	}
+	if err := dbstore.DB.Model(&channelstore.Ability{}).Create(map[string]any{
+		"group": "default", "model": firstAbilityModel, "channel_id": channelID, "enabled": true,
+	}).Error; err != nil {
+		t.Fatalf("写入渠道能力失败: %v", err)
+	}
+}
+
+// TestGetPricingReloadsEmptyCache 定价缓存为空时（库里还没有启用的渠道能力）每一次请求都按数据库重新
+// 加载，不等缓存到期：库里出现第一条启用的渠道能力之后，下一次 GetPricing 就返回它的模型；缓存不为空
+// 之后沿用到期判定。缓存为空时重新加载失败同样开始一个重试间隔：间隔之内的请求不读库、不记日志，
+// 间隔过后恢复重试。
+func TestGetPricingReloadsEmptyCache(t *testing.T) {
+	openPricingStore(t)
+	logs := testsupport.CaptureSysError(t)
+	abilityReads := countPricingReads(t, "abilities")
+
+	// 库里没有启用的渠道能力：加载成功，缓存为空。
+	if err := RefreshPricing(); err != nil {
+		t.Fatalf("库内没有启用的渠道能力时加载定价缓存出错: %v", err)
+	}
+	assertCacheEmpty(t, "库内没有启用的渠道能力时")
+
+	// 缓存为空：之后的每一次请求都重新加载，读到的仍是空的缓存。
+	for i := 0; i < 3; i++ {
+		if pricing := GetPricing(); len(pricing) != 0 {
+			t.Fatalf("库内没有启用的渠道能力时 GetPricing 返回的定价 = %v, want 为空", pricingModelNames(pricing))
+		}
+	}
+	if reads := abilityReads(); reads != 4 {
+		t.Errorf("加载成功之后缓存为空，RefreshPricing 与三次 GetPricing 读渠道能力累计 %d 次, want 4 次", reads)
+	}
+	if text := logs.String(); text != "" {
+		t.Errorf("缓存为空且加载成功时的系统错误日志 = %q, want 为空", text)
+	}
+
+	// 缓存为空时重新加载失败：返回的仍是空的缓存，系统错误日志记下这一次失败。
+	stop := testsupport.FailReads(t, testsupport.TableOf("vendors"))
+	logs.Reset()
+	readPricingCache()
+	if reads := abilityReads(); reads != 5 {
+		t.Errorf("缓存为空时重新加载失败的那一组请求读库累计 %d 次, want 5 次", reads)
+	}
+	assertCacheEmpty(t, "缓存为空时重新加载失败")
+	assertPricingReloadFailureLogged(t, logs, 1)
+
+	// 重试间隔之内：请求不再重新加载，没有新的日志。
+	for i := 0; i < 20; i++ {
+		readPricingCache()
+	}
+	if reads := abilityReads(); reads != 5 {
+		t.Errorf("缓存为空时重试间隔之内读到缓存的请求又读库了，共 %d 次, want 仍是 5 次", reads)
+	}
+	assertPricingReloadFailureLogged(t, logs, 1)
+
+	// 间隔过后恢复重试：数据库仍出错，再记一条日志，并从这一刻起重新计算重试间隔。
+	elapsePricingReloadRetry()
+	readPricingCache()
+	if reads := abilityReads(); reads != 6 {
+		t.Errorf("缓存为空时间隔过后恢复重试，读库共 %d 次, want 6 次", reads)
+	}
+	assertPricingReloadFailureLogged(t, logs, 2)
+
+	// 数据库恢复，库里出现第一条启用的渠道能力：重试间隔之内不读库，定价仍为空。
+	stop()
+	seedFirstEnabledAbility(t)
+	if pricing := GetPricing(); len(pricing) != 0 {
+		t.Fatalf("重试间隔之内 GetPricing 返回的定价 = %v, want 为空", pricingModelNames(pricing))
+	}
+	if reads := abilityReads(); reads != 6 {
+		t.Errorf("数据库恢复之后、重试间隔之内的请求读库了，共 %d 次, want 仍是 6 次", reads)
+	}
+
+	// 间隔过后：下一次 GetPricing 重新加载，立刻返回新启用的渠道能力，没有新的日志。
+	elapsePricingReloadRetry()
+	pricing := GetPricing()
+	if reads := abilityReads(); reads != 7 {
+		t.Errorf("间隔过后的 GetPricing 读库共 %d 次, want 7 次", reads)
+	}
+	if names := pricingModelNames(pricing); !slices.Equal(names, []string{firstAbilityModel}) {
+		t.Errorf("库里出现第一条启用的渠道能力之后 GetPricing 返回的定价 = %v, want 只有 %s", names, firstAbilityModel)
+	}
+	assertPricingReloadFailureLogged(t, logs, 2)
+
+	// 缓存不为空之后沿用到期判定：缓存没有到期时请求不读库。
+	GetPricing()
+	if reads := abilityReads(); reads != 7 {
+		t.Errorf("缓存不为空且没有到期时 GetPricing 读库了，共 %d 次, want 仍是 7 次", reads)
+	}
 }
 
 // TestRefreshPricingFailureStartsRetryInterval RefreshPricing 重新加载失败时同样开始一个重试间隔：
@@ -197,7 +306,7 @@ func TestRefreshPricingFailureStartsRetryInterval(t *testing.T) {
 	}
 	assertCacheLoaded(t, vendorID, "RefreshPricing 重新加载失败时")
 
-	readExpiredPricing()
+	readPricingCache()
 	if reads := abilityReads(); reads != 1 {
 		t.Errorf("重试间隔之内读到过期缓存的请求读库共 %d 次, want 仍是 RefreshPricing 的 1 次", reads)
 	}
@@ -206,7 +315,7 @@ func TestRefreshPricingFailureStartsRetryInterval(t *testing.T) {
 	}
 
 	elapsePricingReloadRetry()
-	readExpiredPricing()
+	readPricingCache()
 	if reads := abilityReads(); reads != 2 {
 		t.Errorf("间隔过后读到过期缓存的请求读库共 %d 次, want 2 次", reads)
 	}

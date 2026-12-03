@@ -9,6 +9,6 @@ var ResetPricingCache = resetPricingCache
 // ExpirePricingCache 让定价缓存到期，下一次 GetPricing 会先按数据库重新加载。
 var ExpirePricingCache = expirePricingCache
 
-// ElapsePricingReloadRetry 让最近一次重新加载失败的时刻越过重试间隔，此后读到过期缓存的请求
+// ElapsePricingReloadRetry 让最近一次重新加载失败的时刻越过重试间隔，此后读到为空或过期缓存的请求
 // 会重新按数据库加载。
 var ElapsePricingReloadRetry = elapsePricingReloadRetry

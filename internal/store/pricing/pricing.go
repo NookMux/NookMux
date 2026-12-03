@@ -69,22 +69,23 @@ var (
 	modelEnableGroups  map[string][]string
 	modelQuotaTypeMap  map[string]int
 	lastGetPricingTime time.Time
-	// lastPricingReloadFailureTime 是最近一次重新加载失败的时刻，到期重试按它计算间隔。
+	// lastPricingReloadFailureTime 是最近一次重新加载失败的时刻，重新加载的重试间隔按它计算。
 	lastPricingReloadFailureTime time.Time
 
 	// updatePricingLock 串行化重新加载：同一时刻只有一次重新加载在读库。
 	updatePricingLock sync.Mutex
 )
 
-// pricingCacheTTL 是定价缓存距上次成功加载之后，再次按数据库重新加载的间隔。
+// pricingCacheTTL 是定价缓存不为空时，距上次成功加载之后再次按数据库重新加载的间隔。缓存为空时不看
+// 这个间隔，见 pricingNeedsReload。
 const pricingCacheTTL = time.Minute
 
 // pricingReloadRetryInterval 是一次重新加载失败之后，再次按数据库重新加载至少要间隔的时间。
 const pricingReloadRetryInterval = 5 * time.Second
 
 // GetPricing 返回当前的定价缓存。缓存需要重新加载时（见 pricingNeedsReload），先按数据库重新加载：
-// 加载失败时保留现有缓存，错误记入系统日志，此后 pricingReloadRetryInterval 之内读到过期缓存的请求
-// 不再重新加载。返回的切片归缓存所有，调用方只读、不得改写。
+// 加载失败时保留现有缓存，错误记入系统日志，此后 pricingReloadRetryInterval 之内的请求不再重新加载。
+// 返回的切片归缓存所有，调用方只读、不得改写。
 func GetPricing() []Pricing {
 	if pricingNeedsReload() {
 		updatePricingLock.Lock()
@@ -101,17 +102,21 @@ func GetPricing() []Pricing {
 	return pricingMap
 }
 
-// pricingNeedsReload 报告定价缓存是否需要按数据库重新加载：距上次成功加载已超过 pricingCacheTTL，
-// 且距最近一次重新加载失败已超过 pricingReloadRetryInterval。重新加载失败后的重试间隔之内，读到
-// 过期缓存的请求沿用保留的缓存，不读库、不记日志，数据库故障期间不会每个请求都重试一次；间隔
-// 过后恢复到期重试。
+// pricingNeedsReload 报告定价缓存是否需要按数据库重新加载：缓存为空，或者距上次成功加载已超过
+// pricingCacheTTL；并且距最近一次重新加载失败已超过 pricingReloadRetryInterval。
+//
+// 缓存为空时每次调用都重新加载：实例上还没有启用的渠道能力时缓存记为空，之后启用的第一条渠道能力
+// 在下一次请求时就读进缓存，不必等到期。缓存不为空时沿用到期判定。
+//
+// 重新加载失败后的重试间隔之内，读到缓存（为空的或过期的）的请求沿用保留的缓存，不读库、不记日志，
+// 数据库故障期间不会每个请求都重试一次；间隔过后恢复重试。
 func pricingNeedsReload() bool {
 	pricingCacheLock.RLock()
 	defer pricingCacheLock.RUnlock()
-	if time.Since(lastGetPricingTime) <= pricingCacheTTL {
-		return false
+	if len(pricingMap) == 0 || time.Since(lastGetPricingTime) > pricingCacheTTL {
+		return time.Since(lastPricingReloadFailureTime) > pricingReloadRetryInterval
 	}
-	return time.Since(lastPricingReloadFailureTime) > pricingReloadRetryInterval
+	return false
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息。定价缓存需要重新加载时先按 GetPricing 的
