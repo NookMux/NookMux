@@ -114,7 +114,7 @@ func GetAllModels(offset int, limit int) ([]*Model, error) {
 // GetModelByID 按主键取出模型，模型不存在或已软删除时返回 dbstore.ErrNotFound。
 func GetModelByID(id int) (*Model, error) {
 	var model Model
-	if err := dbstore.DB.First(&model, id).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&model).Error; err != nil {
 		return nil, err
 	}
 	return &model, nil

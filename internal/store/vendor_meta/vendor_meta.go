@@ -59,7 +59,7 @@ func (v *Vendor) Delete() error {
 // GetVendorByID 根据 ID 获取供应商
 func GetVendorByID(id int) (*Vendor, error) {
 	var v Vendor
-	err := dbstore.DB.First(&v, id).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&v).Error
 	if err != nil {
 		return nil, err
 	}

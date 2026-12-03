@@ -170,7 +170,7 @@ func listTickets(query *dbstore.Handle, filter TicketListFilter) ([]*Ticket, int
 
 func GetTicketByID(id int) (*Ticket, error) {
 	var ticket Ticket
-	if err := dbstore.DB.First(&ticket, id).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&ticket).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, ErrTicketNotFound
 		}
@@ -185,7 +185,7 @@ func GetTicketByID(id int) (*Ticket, error) {
 // 工单不存在时返回 ErrTicketNotFound。
 func getTicketByIDForUpdateTx(tx *dbstore.Handle, id int) (*Ticket, error) {
 	var ticket Ticket
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&ticket, id).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).First(&ticket).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, ErrTicketNotFound
 		}

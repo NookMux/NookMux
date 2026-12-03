@@ -301,7 +301,7 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 
 	// 加锁读出当前行再写入：行锁保证并发划转不会覆盖彼此的余额，任一步失败整体回滚。
 	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, user.Id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(clause.Eq{Column: clause.PrimaryColumn, Value: user.Id}).First(&user).Error; err != nil {
 			return err
 		}
 
@@ -592,7 +592,7 @@ func (user *User) UpdateTx(tx *dbstore.Handle, updatePassword bool) error {
 	}
 	newUser := *user
 	// 先读出当前行再写入：行读不出来（不存在或查询出错）就不更新。
-	if err = tx.First(user, user.Id).Error; err != nil {
+	if err = tx.Where(clause.Eq{Column: clause.PrimaryColumn, Value: user.Id}).First(user).Error; err != nil {
 		return err
 	}
 	return tx.Model(user).
@@ -653,7 +653,7 @@ func (user *User) EditTx(tx *dbstore.Handle, updatePassword bool) error {
 	}
 
 	// 先读出当前行再写入：行读不出来（不存在或查询出错）就不更新。
-	if err = tx.First(user, user.Id).Error; err != nil {
+	if err = tx.Where(clause.Eq{Column: clause.PrimaryColumn, Value: user.Id}).First(user).Error; err != nil {
 		return err
 	}
 	return tx.Model(user).Updates(updates).Error

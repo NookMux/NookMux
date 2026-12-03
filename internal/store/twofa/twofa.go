@@ -7,6 +7,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"time"
 )
 
@@ -95,7 +96,7 @@ func (t *TwoFA) Create() error {
 
 	// 验证用户存在
 	var user userstore.User
-	if err := dbstore.DB.First(&user, t.UserId).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: t.UserId}).First(&user).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return errors.New("用户不存在")
 		}
