@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	ogpq "gitcode.com/opengauss/openGauss-connector-go-pq"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	gosqlite "github.com/glebarez/go-sqlite"
 	"github.com/go-sql-driver/mysql"
 	dm8 "github.com/godoes/gorm-dameng/dm8"
@@ -78,6 +79,64 @@ func IsUniqueViolation(err error) bool {
 		switch liteErr.Code() {
 		case sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
 			return true
+		}
+	}
+	return false
+}
+
+// 六个数据库在「等锁的语句等到上限」时给出的错误标识。
+const (
+	// SQLSTATE 55P03（lock_not_available）：PostgreSQL、金仓的 lock_timeout 到期。
+	sqlStateLockTimeout = "55P03"
+	// SQLSTATE 57014（query_canceled）：openGauss 没有 lock_timeout，等锁的上限由 statement_timeout 承担。
+	sqlStateStatementTimeout = "57014"
+	// MySQL 的 ER_LOCK_WAIT_TIMEOUT：等元数据锁与等行锁到期是同一个错误码。
+	mysqlErrLockWaitTimeout = 1205
+	// 达梦的「锁超时」：DDL 等锁的 DDL_WAIT_TIME 与显式带等待秒数的锁请求到期都是它。
+	dmErrLockTimeout = -6407
+)
+
+// IsLockWaitTimeout 判断 err 是否为数据库取消了一条「等锁达到上限」的语句，上限的来源按 kind 区分：
+// PostgreSQL、金仓是 lock_timeout；openGauss 没有 lock_timeout，是同时充当等锁上限的 statement_timeout；
+// MySQL 是 lock_wait_timeout 与 innodb_lock_wait_timeout；达梦是只管 DDL 的 DDL_WAIT_TIME；SQLite 是
+// busy_timeout 到期时的 SQLITE_BUSY 与 SQLITE_LOCKED。
+//
+// 按驱动错误类型携带的错误码判定，被 %w 包裹过的错误同样能判定；kind 不是六种数据库之一、err 为 nil
+// 或其它任何错误都返回 false。PostgreSQL 与金仓上的 57014 不算等锁到期：这两个库的等锁上限由 lock_timeout
+// 承担，57014 在它们上表示语句被取消。
+func IsLockWaitTimeout(kind dialect.Kind, err error) bool {
+	switch kind {
+	case dialect.SQLite:
+		var liteErr *gosqlite.Error
+		if errors.As(err, &liteErr) {
+			switch liteErr.Code() {
+			case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
+				return true
+			}
+		}
+	case dialect.MySQL:
+		var myErr *mysql.MySQLError
+		if errors.As(err, &myErr) {
+			return myErr.Number == mysqlErrLockWaitTimeout
+		}
+	case dialect.Dameng:
+		var dmErr *dm8.DmError
+		if errors.As(err, &dmErr) {
+			return dmErr.ErrCode == dmErrLockTimeout
+		}
+	case dialect.OpenGauss:
+		var ogErr *ogpq.Error
+		if errors.As(err, &ogErr) {
+			return ogErr.Code == sqlStateStatementTimeout
+		}
+	case dialect.PostgreSQL, dialect.Kingbase:
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			return pgErr.Code == sqlStateLockTimeout
+		}
+		var kbErr *gokb.Error
+		if errors.As(err, &kbErr) {
+			return kbErr.Code == sqlStateLockTimeout
 		}
 	}
 	return false

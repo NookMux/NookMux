@@ -11,6 +11,8 @@ import (
 	"github.com/godoes/gorm-kingbase/gokb"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
+
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
 // TestIsUniqueViolation 按五个数据库的驱动错误类型与错误码判定唯一键冲突，其它错误
@@ -53,6 +55,43 @@ func TestIsUniqueViolation(t *testing.T) {
 	for _, c := range cases {
 		if got := IsUniqueViolation(c.err); got != c.want {
 			t.Errorf("%s: IsUniqueViolation = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestIsLockWaitTimeout 按数据库种类与驱动的错误码判定「等锁达到上限」，其它错误一律不是。SQLite 的
+// 驱动错误只能由真实的数据库返回，见 schema 包的真实库用例。
+func TestIsLockWaitTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		kind dialect.Kind
+		err  error
+		want bool
+	}{
+		{"PostgreSQL lock_timeout 到期", dialect.PostgreSQL, &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}, true},
+		{"金仓 lock_timeout 到期", dialect.Kingbase, &gokb.Error{Code: "55P03", Message: "由于锁超时取消语句"}, true},
+		{"金仓上 pgx 类型的错误", dialect.Kingbase, &pgconn.PgError{Code: "55P03"}, true},
+		{"openGauss statement_timeout 到期", dialect.OpenGauss, &ogpq.Error{Code: "57014", Message: "canceling statement due to statement timeout"}, true},
+		{"MySQL 等锁到期", dialect.MySQL, &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}, true},
+		{"达梦锁超时", dialect.Dameng, &dm8.DmError{ErrCode: -6407}, true},
+		{"被包裹的 PostgreSQL 等锁到期", dialect.PostgreSQL, fmt.Errorf("执行main 轨道的版本 2 失败: %w", &pgconn.PgError{Code: "55P03"}), true},
+		{"被包裹的 MySQL 等锁到期", dialect.MySQL, fmt.Errorf("执行失败: %w", &mysql.MySQLError{Number: 1205}), true},
+		{"被包裹的达梦锁超时", dialect.Dameng, fmt.Errorf("执行失败: %w", &dm8.DmError{ErrCode: -6407}), true},
+		{"nil", dialect.PostgreSQL, nil, false},
+		{"普通错误", dialect.PostgreSQL, errors.New("boom"), false},
+		{"记录不存在", dialect.MySQL, gorm.ErrRecordNotFound, false},
+		{"PostgreSQL 上被取消的语句不算等锁到期", dialect.PostgreSQL, &pgconn.PgError{Code: "57014"}, false},
+		{"openGauss 上的 55P03 不算等锁到期", dialect.OpenGauss, &ogpq.Error{Code: "55P03"}, false},
+		{"PostgreSQL 死锁", dialect.PostgreSQL, &pgconn.PgError{Code: "40P01"}, false},
+		{"MySQL 死锁", dialect.MySQL, &mysql.MySQLError{Number: 1213}, false},
+		{"MySQL 唯一键冲突", dialect.MySQL, &mysql.MySQLError{Number: 1062}, false},
+		{"达梦非空约束冲突", dialect.Dameng, &dm8.DmError{ErrCode: -6609}, false},
+		{"错误码对但数据库种类不对", dialect.MySQL, &pgconn.PgError{Code: "55P03"}, false},
+		{"不是六种数据库之一", dialect.Kind("oracle"), &pgconn.PgError{Code: "55P03"}, false},
+	}
+	for _, c := range cases {
+		if got := IsLockWaitTimeout(c.kind, c.err); got != c.want {
+			t.Errorf("%s: IsLockWaitTimeout = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
