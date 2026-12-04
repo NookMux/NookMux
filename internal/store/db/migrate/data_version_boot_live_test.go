@@ -22,7 +22,8 @@ import (
 // 一半时启动失败之后的再次启动（TestLiveDataVersionRunsFullyAfterFailedStartup）：
 //   - 存量库里没有旧标记时，七个数据版本（主库轨道的版本 3 到 6、日志库轨道的版本 3 到 5）各执行一次；再次启动
 //     不再执行任何版本；
-//   - 存量库里带着全部旧标记时数据版本不执行，打基线时直接记为已应用；标记行留在 options 表里，启动不再读写它；
+//   - 存量库里带着全部旧标记时数据版本不执行，打基线时直接记为已应用；主节点每次启动在迁移之前读出一次旧标记，
+//     读出的标记只在打基线时用来决定哪些数据版本记为已应用，标记行留在 options 表里，不写入；
 //     表里还有没有对应数据版本的旧标记时，迁移每判定出一条存量库轨道就为它记一条日志，同一次迁移里每个键只记
 //     一条；
 //   - 数据版本执行到一半时启动失败：已经提交的批次保留，这个版本没有版本行；再次启动时它从头完整执行一次。
@@ -277,7 +278,7 @@ func TestLiveDataVersionsRunOnceOnStartup(t *testing.T) {
 					assertDataVersionWorkDone(t, dbstore.DB, dbstore.DB, seed)
 				}
 
-				assertSecondBootIssuesNoDDL(t)
+				assertSecondBootIssuesNoDDL(t, InitDB)
 				if err := InitLogDB(); err != nil {
 					t.Fatalf("日志库与主库同库时第二次 InitLogDB 失败: %v", err)
 				}

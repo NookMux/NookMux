@@ -21,7 +21,8 @@ import (
 //   - 执行器的进度日志里没有全新库或存量库的判定，也没有任何版本的开始；
 //   - GORM 的语句记录器收到的语句里没有 DDL：每次启动的处理只读出配置键、按条件更新与删除数据行。
 //
-// 独立部署的日志库上的 InitLogDB 不在本用例的范围内。
+// 日志库独立部署时启动是 InitDB 与 InitLogDB 两次调用：独立部署的日志库上，日志库轨道的版本 1 同样只在第一次
+// 启动时执行，第二次启动的 InitLogDB 不执行任何版本。
 func TestLiveInitDBSecondBootIssuesNoDDL(t *testing.T) {
 	t.Run("全新库", func(t *testing.T) {
 		storetest.Boot(t)
@@ -33,7 +34,7 @@ func TestLiveInitDBSecondBootIssuesNoDDL(t *testing.T) {
 		}
 		requireSysLog(t, first.sysLines, "判定为全新库")
 		requireSysLog(t, first.sysLines, "版本 1（init）开始")
-		assertSecondBootIssuesNoDDL(t)
+		assertSecondBootIssuesNoDDL(t, InitDB)
 	})
 
 	t.Run("存量库", func(t *testing.T) {
@@ -46,20 +47,49 @@ func TestLiveInitDBSecondBootIssuesNoDDL(t *testing.T) {
 		}
 		requireSysLog(t, first.sysLines, "判定为存量库")
 		requireSysLog(t, first.sysLines, "版本 2（reconcile_legacy）开始")
-		assertSecondBootIssuesNoDDL(t)
+		assertSecondBootIssuesNoDDL(t, InitDB)
+	})
+
+	t.Run("日志库独立部署", func(t *testing.T) {
+		storetest.Boot(t)
+		logTarget, ok := storetest.PickLogPeer(t)
+		if !ok {
+			t.Skip("独立部署的日志库需要另一种数据库可用")
+		}
+		logTarget.Apply(t, "LOG_SQL_DSN")
+		storetest.RunAsMaster(t)
+		clearLogDB(t)
+		boot := func() error {
+			if err := InitDB(); err != nil {
+				return err
+			}
+			return InitLogDB()
+		}
+
+		first := recordBoot(t, boot)
+
+		if len(scriptIndexes(first.observed, dbschema.TrackMain, 1)) == 0 {
+			t.Fatal("用例前提：全新主库上的第一次启动应经执行器下发主库轨道版本 1 的脚本语句")
+		}
+		if len(scriptIndexes(first.observed, dbschema.TrackLog, 1)) == 0 {
+			t.Fatal("用例前提：空的独立日志库上第一次启动的 InitLogDB 应经执行器下发日志库轨道版本 1 的脚本语句")
+		}
+		requireSysLog(t, first.sysLines, "迁移：log 轨道的版本 1（init）开始")
+		assertSecondBootIssuesNoDDL(t, boot)
 	})
 }
 
-// bootRecord 是一次主节点启动期间记下的三类痕迹：GORM 语句记录器收到的语句、系统日志行、执行器的语句观测
-// 入口收到的脚本语句。
+// bootRecord 是一次主节点启动期间记下的三类痕迹：GORM 语句记录器收到的语句（主库句柄与独立的日志库句柄发出的
+// 都在内）、系统日志行、执行器的语句观测入口收到的脚本语句。记录器的自检查询不在 statements 里。
 type bootRecord struct {
 	statements []string
 	sysLines   []string
 	observed   []dbschema.Statement
 }
 
-// recordBoot 执行一次主节点的启动并记下 bootRecord 的三类痕迹。InitDB 打开连接时读取调试开关与日志器的
-// 输出位置，所以两样都在启动之前换好，启动结束后复原。
+// recordBoot 执行一次主节点的启动（boot：日志库与主库同库时是 InitDB，日志库独立部署时是 InitDB 与 InitLogDB）并
+// 记下 bootRecord 的三类痕迹。InitDB 与 InitLogDB 打开连接时读取调试开关与日志器的输出位置，所以两样都在启动之前
+// 换好，启动结束后复原。
 func recordBoot(t *testing.T, boot func() error) bootRecord {
 	t.Helper()
 
@@ -76,29 +106,50 @@ func recordBoot(t *testing.T, boot func() error) bootRecord {
 	}()
 
 	if err := boot(); err != nil {
-		t.Fatalf("InitDB 失败: %v", err)
+		t.Fatalf("启动失败: %v", err)
 	}
 
-	// 日志器的级别与输出位置在打开连接时定下：启动结束后经它留下的主库句柄发一条带标记的查询，要求它出现在
-	// 缓冲区里，证明取到的是全部语句。这条语句是记录器的自检，不进结果。
-	var marker string
-	if err := dbstore.DB.Raw("SELECT ?", recorderCheckValue).Scan(&marker).Error; err != nil {
-		t.Fatalf("记录器自检失败: %v", err)
-	}
+	// 结果只取启动期间的输出：自检查询在取过结果之后才发出，不进结果。
 	text := ansiEscape.ReplaceAllString(buffer.String(), "")
-	if !strings.Contains(text, recorderCheckValue) {
-		t.Fatal("记录器自检失败：日志器的输出位置或级别与预期不符，取到的语句不完整")
-	}
 	record.statements = traceStatements(text)
 	for _, line := range strings.Split(text, "\n") {
 		if strings.HasPrefix(line, "[SYS] ") {
 			record.sysLines = append(record.sysLines, line)
 		}
 	}
+
+	// 日志器的级别与输出位置在打开连接时定下：启动结束后经这次启动留下的每一个句柄（主库句柄；日志库独立部署时
+	// 还有 InitLogDB 打开的日志库句柄）各发一条带标记的查询，要求标记出现在启动之后的输出里，证明每个句柄发出的
+	// 语句都进了上面的结果。标记不出现时句柄的日志器已被换掉或者输出位置不对，取到的语句不完整，判测试失败。
+	resultEnd := buffer.Len()
+	handles := []namedBootHandle{{handle: dbstore.DB, name: "主库"}}
+	if !logDatabaseShared() {
+		if dbstore.LOG_DB == nil {
+			t.Fatalf("日志库独立部署时启动没有留下日志库句柄：boot 里要有 InitLogDB")
+		}
+		handles = append(handles, namedBootHandle{handle: dbstore.LOG_DB, name: "日志库"})
+	}
+	for _, named := range handles {
+		marker := recorderCheckValue + "_" + named.name
+		var value string
+		if err := named.handle.Raw("SELECT ?", marker).Scan(&value).Error; err != nil {
+			t.Fatalf("记录器自检失败: 经%s句柄发出自检查询出错: %v", named.name, err)
+		}
+		checked := ansiEscape.ReplaceAllString(buffer.String()[resultEnd:], "")
+		if !strings.Contains(checked, marker) {
+			t.Fatalf("记录器自检失败：经%s句柄发出的标记查询没有出现在输出里，日志器的输出位置或级别与预期不符，取到的语句不完整", named.name)
+		}
+	}
 	return record
 }
 
-// recorderCheckValue 是记录器自检发出的查询里的一个取值，缓冲区里必须能找到它。
+// namedBootHandle 是启动留下的一个句柄和它在错误信息里的称呼。
+type namedBootHandle struct {
+	handle *dbstore.Handle
+	name   string
+}
+
+// recorderCheckValue 是记录器自检发出的查询里的标记的前缀，后面接句柄的称呼；自检之后的输出里必须能找到它。
 const recorderCheckValue = "second_boot_ddl_recorder_check"
 
 // requireSysLog 断言系统日志行 lines 里有一行含有 want。
@@ -126,14 +177,19 @@ func closeMainPool(t *testing.T) {
 	}
 }
 
-// assertSecondBootIssuesNoDDL 关闭上一次启动留下的连接池模拟重启，再启动一次并断言这次启动没有发出 DDL、
-// 没有执行任何版本，见 TestLiveInitDBSecondBootIssuesNoDDL。
-func assertSecondBootIssuesNoDDL(t *testing.T) {
+// assertSecondBootIssuesNoDDL 关闭上一次启动留下的连接池模拟重启，再经 boot 启动一次（日志库与主库同库时是 InitDB，
+// 日志库独立部署时是 InitDB 与 InitLogDB）并断言这次启动没有发出 DDL、没有执行任何版本，见
+// TestLiveInitDBSecondBootIssuesNoDDL。
+func assertSecondBootIssuesNoDDL(t *testing.T, boot func() error) {
 	t.Helper()
 
-	// 上一次启动留下的连接属于重启之前的那个进程，重启之后不复存在，第二次启动前关闭。
+	// 上一次启动留下的连接属于重启之前的那个进程，重启之后不复存在，第二次启动前关闭：主库的连接池，日志库独立
+	// 部署时还有日志库的连接池。
 	closeMainPool(t)
-	second := recordBoot(t, InitDB)
+	if !logDatabaseShared() {
+		closeLogPool(t)
+	}
+	second := recordBoot(t, boot)
 
 	if len(second.observed) != 0 {
 		t.Errorf("第二次启动时执行器下发了脚本语句 %v, want 没有语句", second.observed)
@@ -144,8 +200,10 @@ func assertSecondBootIssuesNoDDL(t *testing.T) {
 			t.Errorf("第二次启动时执行器写了进度日志，说明它执行或判定了版本：%s", line)
 		}
 	}
+	// 主节点的启动至少经主库句柄读出一次旧标记，一条语句都没有记录到说明启动发出的语句没有全部进入记录，
+	// 不能据此断言没有 DDL。
 	if len(second.statements) == 0 {
-		t.Fatal("没有记录到任何语句：日志器的输出位置或调试开关可能变了，取到的语句不可信")
+		t.Fatal("没有记录到任何语句：启动发出的语句没有全部进入记录，取到的语句不可信")
 	}
 	if ddl := ddlStatements(t, second.statements); len(ddl) != 0 {
 		t.Errorf("第二次启动发出了 %d 条 DDL:\n%s", len(ddl), strings.Join(ddl, "\n"))

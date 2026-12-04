@@ -21,7 +21,7 @@ const droppedTable = "top_ups"
 func TestLiveDroppedTableRebuiltAfterVersionRowsRemoved(t *testing.T) {
 	canonical := canonicalMainStructure(t)
 	target := storetest.Boot(t)
-	bootFreshAsMaster(t)
+	bootAsMaster(t)
 	handle := openBootHandle(t, target)
 	kind := handle.Kind()
 	if err := handle.Exec("DROP TABLE " + droppedTable).Error; err != nil {

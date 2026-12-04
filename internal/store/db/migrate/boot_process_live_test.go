@@ -196,7 +196,8 @@ type bootChildOptions struct {
 	scripts string
 }
 
-// bootChild 是一个正在运行的启动子进程：它的输出按到达的先后记在 lines 里，exited 给出它的结束状态。
+// bootChild 是一个正在运行的启动子进程：它的输出按到达的先后记在 lines 里，exited 给出它的结束状态。退出状态
+// 在子进程的输出读完之后才送到 exited，读到退出状态的调用方看到的一定是完整的输出。
 type bootChild struct {
 	t     *testing.T
 	cmd   *osexec.Cmd
@@ -205,6 +206,8 @@ type bootChild struct {
 	mu     sync.Mutex
 	lines  []bootChildLine
 	exited chan error
+	// outputDone 在读取子进程输出的协程读完之后关闭。
+	outputDone chan struct{}
 	// stderr 收集子进程的标准错误，子进程失败时写进测试日志。
 	stderr syncBuffer
 }
@@ -224,7 +227,7 @@ func startBootChild(t *testing.T, target storetest.Target, opts bootChildOptions
 	if err != nil {
 		t.Fatalf("读取当前目录失败: %v", err)
 	}
-	child := &bootChild{t: t, exited: make(chan error, 1)}
+	child := &bootChild{t: t, exited: make(chan error, 1), outputDone: make(chan struct{})}
 	child.cmd = osexec.Command(os.Args[0], "-test.run=^TestLiveBootHelperProcess$")
 	child.cmd.Dir = dir
 	child.cmd.Env = append(os.Environ(),
@@ -269,13 +272,20 @@ func startBootChild(t *testing.T, target storetest.Target, opts bootChildOptions
 		<-child.exited
 	})
 	go func() {
+		defer close(child.outputDone)
 		scanner := bufio.NewScanner(output)
 		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
 			child.addLine(scanner.Text())
 		}
 	}()
-	go func() { child.exited <- child.cmd.Wait() }()
+	go func() {
+		// 子进程退出之后先等读取输出的协程读完，再取它的退出状态：exec.Cmd.Wait 在进程退出时关闭输出的读取端，
+		// 先于读取调用它会丢掉那时还没有读走的输出。之后的断言（例如子进程退出之前写出的 BOOT-ERR 行）因此都
+		// 落在完整的输出上。
+		<-child.outputDone
+		child.exited <- child.cmd.Wait()
+	}()
 	return child
 }
 
@@ -293,7 +303,7 @@ func (c *bootChild) snapshot() []bootChildLine {
 	return slices.Clone(c.lines)
 }
 
-// done 报告子进程是否已经结束。
+// done 报告子进程是否已经结束；已经结束时它的输出已经全部读到。
 func (c *bootChild) done() bool {
 	select {
 	case <-c.exited:
@@ -334,7 +344,8 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// awaitLine 等到子进程输出以 prefix 开头的一行并返回它；子进程先结束、或者超过 timeout 时判测试失败。
+// awaitLine 等到子进程输出以 prefix 开头的一行并返回它；子进程先结束、或者超过 timeout 时判测试失败。子进程
+// 先结束时写进测试日志的是它的完整输出。
 func (c *bootChild) awaitLine(t *testing.T, what, prefix string, timeout time.Duration) bootChildLine {
 	t.Helper()
 
@@ -369,7 +380,7 @@ func (c *bootChild) release(t *testing.T) time.Time {
 	return time.Now()
 }
 
-// wait 等子进程结束并返回它的退出码；超过 timeout 时判测试失败。
+// wait 等子进程结束并返回它的退出码；超过 timeout 时判测试失败。返回时子进程的输出已经全部读到。
 func (c *bootChild) wait(t *testing.T, timeout time.Duration) int {
 	t.Helper()
 

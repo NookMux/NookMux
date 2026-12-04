@@ -55,8 +55,9 @@ func insertAppliedVersionRow(t *testing.T, handle *gorm.DB, kind dialect.Kind, t
 	}
 }
 
-// bootFreshAsMaster 在空库上以主节点身份启动一次，得到一个版本齐全的库。
-func bootFreshAsMaster(t *testing.T) {
+// bootAsMaster 以主节点身份对当前库执行一次 InitDB，启动失败时判测试失败。调用处的库可以是空库、存量库或删过
+// 版本行的库：空库上是全新安装，存量库上是打基线之后的升级，删过版本行的库上重新执行被删掉版本行的版本。
+func bootAsMaster(t *testing.T) {
 	t.Helper()
 
 	storetest.RunAsMaster(t)
@@ -71,7 +72,7 @@ func bootFreshAsMaster(t *testing.T) {
 func TestLiveInitDBAsSlaveOnUnknownVersion(t *testing.T) {
 	t.Run("声明为 rollback_safe 的版本按一致处理", func(t *testing.T) {
 		target := storetest.Boot(t)
-		bootFreshAsMaster(t)
+		bootAsMaster(t)
 		handle := openBootHandle(t, target)
 		kind := handle.Kind()
 		insertAppliedVersionRow(t, handle.DB, kind, dbschema.TrackMain, futureVersion, futureVersionName, true)
@@ -116,7 +117,7 @@ func TestLiveInitDBAsSlaveOnUnknownVersion(t *testing.T) {
 	} {
 		t.Run(string(tc.track)+" 轨道多出没有声明为 rollback_safe 的版本", func(t *testing.T) {
 			target := storetest.Boot(t)
-			bootFreshAsMaster(t)
+			bootAsMaster(t)
 			handle := openBootHandle(t, target)
 			insertAppliedVersionRow(t, handle.DB, handle.Kind(), tc.track, tc.version, tc.name, false)
 			closeMainPool(t)
@@ -142,7 +143,7 @@ func TestLiveInitDBAsSlaveRejectsRenamedVersion(t *testing.T) {
 	} {
 		t.Run(string(version.Track)+" 轨道", func(t *testing.T) {
 			target := storetest.Boot(t)
-			bootFreshAsMaster(t)
+			bootAsMaster(t)
 			handle := openBootHandle(t, target)
 			result := handle.Exec("UPDATE "+dbschema.MigrationsTable+" SET name = ? WHERE track = ? AND version = ?",
 				renamedVersionName, string(version.Track), version.Number)
@@ -170,7 +171,7 @@ func TestLiveInitDBAsSlavePassesOnUpgradedLegacyDatabase(t *testing.T) {
 		openLegacyStartupDB(t)
 		closeMainPool(t)
 		trace := traceStartup(t)
-		bootFreshAsMaster(t)
+		bootAsMaster(t)
 		kind := dbstore.DB.Kind()
 		// 打基线：两条轨道都留下版本 0 的基线行，之后才是升级之后的版本行。
 		assertVersionRows(t, dbstore.DB, dbschema.TrackMain, kind, legacyRows(dbschema.TrackMain))
@@ -202,7 +203,7 @@ func TestLiveInitDBAsSlavePassesOnUpgradedLegacyDatabase(t *testing.T) {
 			t.Fatalf("按冻结结构建出旧日志库的 logs 表失败: %v", err)
 		}
 		closeMainPool(t)
-		bootFreshAsMaster(t)
+		bootAsMaster(t)
 		if err := InitLogDB(); err != nil {
 			t.Fatalf("日志库独立部署时主节点对日志库轨道的启动失败: %v", err)
 		}
@@ -225,7 +226,7 @@ func TestLiveInitDBAsSlavePassesOnUpgradedLegacyDatabase(t *testing.T) {
 // 后面的版本还没有。从节点等到上限之后拒绝启动，错误里写明缺少的版本；主节点完成剩下的版本之后从节点通过。
 func TestLiveInitDBAsSlaveWaitsForRemainingVersions(t *testing.T) {
 	target := storetest.Boot(t)
-	bootFreshAsMaster(t)
+	bootAsMaster(t)
 	handle := openBootHandle(t, target)
 	kind := handle.Kind()
 	deleteVersionRow(t, handle.DB, dbschema.TrackMain, 5)
@@ -255,7 +256,7 @@ func TestLiveInitDBAsSlaveWaitsForRemainingVersions(t *testing.T) {
 	}
 	closeMainPool(t)
 
-	bootFreshAsMaster(t)
+	bootAsMaster(t)
 	if err := InitDB(); err != nil {
 		t.Fatalf("主节点完成剩下的版本失败: %v", err)
 	}
