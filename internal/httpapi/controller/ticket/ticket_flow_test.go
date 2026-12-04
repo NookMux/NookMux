@@ -255,6 +255,6 @@ func countTickets(t *testing.T) int64 {
 }
 
 func TestTicketFlowResponses(t *testing.T) {
-	testsupport.OpenTestDB(t, &ticketstore.Ticket{}, &ticketstore.TicketEntry{})
+	testsupport.OpenTestDB(t)
 	assertTicketFlowResponses(t)
 }

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
-	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 )
 
@@ -14,7 +13,7 @@ import (
 // 返回查询的错误；查询正常时给出未被占用的用户名。
 func TestGeneratePlaceholderUsernameStopsOnQueryFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{})
+	testsupport.OpenTestDB(t)
 
 	req := &BanIdentifierRequest{Type: banTypeGitHubId, Value: "583231"}
 	stop := testsupport.FailReads(t, testsupport.TableOf("users"))

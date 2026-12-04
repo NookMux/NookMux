@@ -34,7 +34,7 @@ func requireDirectReadFails(t *testing.T) {
 // TestFaultInjectionLeavesSubqueryDryRunAlone 按表、按次数的判定不命中子查询的空跑：带 abilities
 // 子查询的语句照常执行，随后的直接读取才是注入的目标。
 func TestFaultInjectionLeavesSubqueryDryRunAlone(t *testing.T) {
-	OpenTestDB(t, &channelstore.Channel{}, &channelstore.Ability{})
+	OpenTestDB(t)
 
 	t.Run("按表判定", func(t *testing.T) {
 		stop := FailReads(t, TableOf("abilities"))
@@ -64,7 +64,7 @@ func TestFaultInjectionLeavesSubqueryDryRunAlone(t *testing.T) {
 // TestAfterReadLeavesSubqueryDryRunAlone 读取后回调不在子查询的空跑上触发：带 abilities 子查询的
 // 语句执行后 hook 没有被调用，随后的直接读取触发一次。
 func TestAfterReadLeavesSubqueryDryRunAlone(t *testing.T) {
-	OpenTestDB(t, &channelstore.Channel{}, &channelstore.Ability{})
+	OpenTestDB(t)
 
 	calls := 0
 	stop := AfterRead(t, NthReadOf("abilities", 1), func() { calls++ })
@@ -89,7 +89,7 @@ func TestAfterReadLeavesSubqueryDryRunAlone(t *testing.T) {
 // 范围：注入命中 abilities 子查询之后它拼不进外层语句，按它筛选出来的渠道一行都查不到；读取后
 // 回调也在它上面触发。
 func TestFaultInjectionIncludingDryRunHitsSubquery(t *testing.T) {
-	OpenTestDB(t, &channelstore.Channel{}, &channelstore.Ability{})
+	OpenTestDB(t)
 	// 一个渠道与它的一条能力行：不带故障时子查询选中这个渠道。
 	if err := dbstore.DB.Model(&channelstore.Channel{}).Create(map[string]any{"id": 1, "name": "faulted"}).Error; err != nil {
 		t.Fatalf("写入渠道失败: %v", err)

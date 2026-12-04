@@ -18,8 +18,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
@@ -61,7 +59,7 @@ type customVoiceDBErrorFlow struct {
 func openCustomVoiceDBErrorTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &voicestore.Voice{}, &channelstore.Channel{}, &userstore.User{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // prepareCustomVoiceDBErrorFlow 打开定制音色，新建一个分组并把它指定为定制音色的分组，按价格 1 给

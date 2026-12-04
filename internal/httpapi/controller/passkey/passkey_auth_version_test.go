@@ -10,11 +10,6 @@ import (
 	passkeycontroller "github.com/NookMux/NookMux/internal/httpapi/controller/passkey"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
-	auditstore "github.com/NookMux/NookMux/internal/store/audit"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -22,7 +17,7 @@ import (
 func openPasskeyAuthVersionTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &logstore.Log{}, &auditstore.AuditLog{})
+	testsupport.OpenTestDB(t)
 }
 
 // adminResetPasskey 以 root 管理员 adminID 的身份重置用户 userID 的 Passkey。

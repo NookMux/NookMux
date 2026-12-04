@@ -181,8 +181,7 @@ func assertHardDeleteUserWithCredentials(t *testing.T, failTwoFADelete func(t *t
 // TestHardDeleteUserWithCredentials 删除用户时连同它名下的令牌、Passkey 凭据与两步验证记录一并删除，任一步失败
 // 整体回滚。
 func TestHardDeleteUserWithCredentials(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &tokenstore.Token{}, &passkeystore.PasskeyCredential{},
-		&twofastore.TwoFA{}, &twofastore.TwoFABackupCode{})
+	testsupport.OpenTestDB(t)
 	assertHardDeleteUserWithCredentials(t, failTwoFADelete, func(t testing.TB, err error) {
 		assert.ErrorIs(t, err, testsupport.FaultError, "删除失败应带着注入的数据库错误")
 	})

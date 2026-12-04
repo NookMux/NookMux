@@ -7,9 +7,14 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 
-	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm"
 )
+
+// 本文件是 channelstore 的包内测试：它调用不导出的 syncDynamicRatioCache，建不出外部测试包。控制器的
+// testsupport 导入 dbmigrate，而 dbmigrate 依赖本包，包内测试导入它会形成导入环，所以库在这里自开——用内存
+// SQLite 按模型建出动态倍率规则表（setupDynamicRatioRuleTestDB），读库故障与系统错误日志由同包的辅助函数注入
+// 与截取。同样的行为在真实数据库上由 dynamic_ratio_cache_live_test.go 复验。
 
 // dynamicRatioFirstRatio、dynamicRatioUpdatedRatio 是用例写入 default 分组启用规则的倍率，先后取这两个值；
 // dynamicRatioDisabledRatio 是同一条用例里停用规则的倍率。
@@ -68,6 +73,26 @@ func assertDynamicRatioCacheHolds(t *testing.T, scene string, ratios ...float64)
 	}
 }
 
+// failDynamicRatioRuleReads 让 handle 上对 dynamic_ratio_rules 表的读取在执行前即以 injected 失败，返回解除
+// 注入的函数。
+func failDynamicRatioRuleReads(t *testing.T, handle *dbstore.Handle, injected error) func() {
+	t.Helper()
+
+	const callback = "test:fail_dynamic_ratio_rule_reads"
+	if err := handle.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "dynamic_ratio_rules" {
+			_ = tx.AddError(injected)
+		}
+	}); err != nil {
+		t.Fatalf("注册读取回调失败: %v", err)
+	}
+	return func() {
+		if err := handle.Callback().Query().Remove(callback); err != nil {
+			t.Errorf("移除读取回调失败: %v", err)
+		}
+	}
+}
+
 // assertNoSysError 断言系统错误日志 logs 为空。
 func assertNoSysError(t *testing.T, scene string, logs string) {
 	t.Helper()
@@ -80,9 +105,9 @@ func assertNoSysError(t *testing.T, scene string, logs string) {
 // TestInitDynamicRatioCacheReturnsLoadError 按数据库加载动态倍率缓存：缓存里只有启用的规则；读库出错时
 // 返回带着出错原因的错误，缓存保持不变，存储层自己不记系统错误日志；数据库恢复之后加载换上库里的新倍率。
 func TestInitDynamicRatioCacheReturnsLoadError(t *testing.T) {
-	testsupport.OpenTestDB(t, &DynamicRatioRule{})
+	setupDynamicRatioRuleTestDB(t)
 	resetDynamicRatioCache(t)
-	logs := testsupport.CaptureSysError(t)
+	logs := captureChannelSysError(t)
 	seedDynamicRatioRules(t)
 
 	if err := InitDynamicRatioCache(); err != nil {
@@ -92,11 +117,12 @@ func TestInitDynamicRatioCacheReturnsLoadError(t *testing.T) {
 
 	// 库里的倍率改掉之后，读库出错的那次加载不能把缓存换成库里的新倍率。
 	setEnabledDynamicRatioRatio(t, dynamicRatioUpdatedRatio)
-	stop := testsupport.FailReads(t, testsupport.TableOf("dynamic_ratio_rules"))
+	injected := errors.New("注入的数据库错误")
+	stop := failDynamicRatioRuleReads(t, dbstore.DB, injected)
 	err := InitDynamicRatioCache()
 	stop()
-	if !errors.Is(err, testsupport.FaultError) {
-		t.Errorf("读库出错时 InitDynamicRatioCache 返回的错误 = %v, want 带着出错原因 %v", err, testsupport.FaultError)
+	if !errors.Is(err, injected) {
+		t.Errorf("读库出错时 InitDynamicRatioCache 返回的错误 = %v, want 带着出错原因 %v", err, injected)
 	}
 	assertDynamicRatioCacheHolds(t, "读库出错时", dynamicRatioFirstRatio)
 	assertNoSysError(t, "InitDynamicRatioCache 返回错误期间", logs.String())
@@ -110,22 +136,23 @@ func TestInitDynamicRatioCacheReturnsLoadError(t *testing.T) {
 // TestSyncDynamicRatioCacheLogsFailure 定时同步动态倍率缓存的每一次同步：读库出错时缓存保持不变，
 // 错误带着出错原因记入系统错误日志；数据库恢复之后的同步换上库里的新倍率，没有系统错误日志。
 func TestSyncDynamicRatioCacheLogsFailure(t *testing.T) {
-	testsupport.OpenTestDB(t, &DynamicRatioRule{})
+	setupDynamicRatioRuleTestDB(t)
 	resetDynamicRatioCache(t)
-	logs := testsupport.CaptureSysError(t)
+	logs := captureChannelSysError(t)
 	seedDynamicRatioRules(t)
 	if err := InitDynamicRatioCache(); err != nil {
 		t.Fatalf("首次加载动态倍率缓存出错: %v", err)
 	}
 
 	setEnabledDynamicRatioRatio(t, dynamicRatioUpdatedRatio)
-	stop := testsupport.FailReads(t, testsupport.TableOf("dynamic_ratio_rules"))
+	injected := errors.New("注入的数据库错误")
+	stop := failDynamicRatioRuleReads(t, dbstore.DB, injected)
 	logs.Reset()
 	syncDynamicRatioCache()
 	stop()
 	assertDynamicRatioCacheHolds(t, "同步时读库出错", dynamicRatioFirstRatio)
-	if text := logs.String(); !strings.Contains(text, testsupport.FaultError.Error()) {
-		t.Errorf("同步时读库出错的系统错误日志 = %q, want 带着出错原因 %q", text, testsupport.FaultError)
+	if text := logs.String(); !strings.Contains(text, injected.Error()) {
+		t.Errorf("同步时读库出错的系统错误日志 = %q, want 带着出错原因 %q", text, injected)
 	}
 
 	logs.Reset()

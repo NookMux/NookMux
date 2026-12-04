@@ -12,10 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -57,7 +54,7 @@ var verifyTwoFAHistories = []verifyTwoFAHistory{
 func openUniversalVerifyAcceptTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // verifiedState 是通用安全验证接口的 data。

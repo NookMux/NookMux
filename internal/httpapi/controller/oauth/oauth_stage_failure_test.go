@@ -7,9 +7,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/oauth"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 )
 
@@ -18,7 +15,7 @@ func openOAuthStageFailureTestDB(t *testing.T) {
 	t.Helper()
 
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // assertOAuthLoginRespondsLoginUnavailableWhenBoundUserReadFails 老用户登录时加载已绑定账号的读取

@@ -15,7 +15,6 @@ import (
 	modelcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/model"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
-	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
@@ -27,8 +26,7 @@ import (
 func openModelDBErrorTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &vendormetastore.Model{}, &vendormetastore.Vendor{},
-		&channelstore.Channel{}, &channelstore.Ability{}, &auditstore.AuditLog{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedModel 以 map 行写入一个启用的官方同步模型，overrides 覆盖同名列，返回主键。

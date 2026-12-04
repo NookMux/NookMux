@@ -8,7 +8,6 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
 	redemptionstore "github.com/NookMux/NookMux/internal/store/redemption"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
@@ -18,7 +17,7 @@ import (
 func openRedemptionErrorStore(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &redemptionstore.Redemption{}, &userstore.User{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // assertRedeemReportsLookupFailure 兑换时读出兑换码失败：兑换失败、不发放额度、兑换码保持

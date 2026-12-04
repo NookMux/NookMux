@@ -13,10 +13,8 @@ import (
 	channelcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/channel"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
-	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"gorm.io/gorm"
 )
@@ -25,8 +23,7 @@ import (
 func openChannelStoreErrorTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &channelstore.Channel{}, &channelstore.Ability{},
-		&vendormetastore.Model{}, &auditstore.AuditLog{})
+	testsupport.OpenTestDB(t)
 }
 
 // useChannelMemoryCache 打开内存渠道缓存，测试结束后复原开关。

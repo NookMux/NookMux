@@ -18,7 +18,7 @@ import (
 func openPricingStore(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &channelstore.Channel{}, &channelstore.Ability{}, &vendormetastore.Model{}, &vendormetastore.Vendor{})
+	testsupport.OpenTestDB(t)
 	resetPricingCache(t)
 }
 

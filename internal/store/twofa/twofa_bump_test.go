@@ -6,7 +6,6 @@ import (
 
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -108,7 +107,7 @@ func failTwoFABackupCodeWrite(t *testing.T) (stop func()) {
 
 // TestTwoFAWritesBumpAuthVersion 替换备用码、禁用 2FA 时凭证版本号随同递增，凭证版本号写不进库则两步都不生效。
 func TestTwoFAWritesBumpAuthVersion(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{})
+	testsupport.OpenTestDB(t)
 	assertTwoFAWritesBumpAuthVersion(t, failTwoFABump, failTwoFABackupCodeWrite, func(t testing.TB, err error) {
 		assert.ErrorIs(t, err, testsupport.FaultError, "写不进库应带着注入的数据库错误")
 	})

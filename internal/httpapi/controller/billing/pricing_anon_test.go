@@ -11,8 +11,6 @@ import (
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	pricingstore "github.com/NookMux/NookMux/internal/store/pricing"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
-	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 )
 
@@ -27,7 +25,7 @@ const (
 func openPricingAnonTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &channelstore.Channel{}, &channelstore.Ability{}, &vendormetastore.Model{}, &vendormetastore.Vendor{}, &userstore.User{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedPricingAnonAbility 以 map 行写入 default 分组下启用的渠道 pricingAnonChannel、它对

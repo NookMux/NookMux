@@ -15,8 +15,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/oauth"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
@@ -147,7 +145,7 @@ func assertOAuthEmailMergeStopsOnCountFailure(t *testing.T) {
 
 func TestOAuthEmailMergeStopsOnCountFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthEmailMergeStopsOnCountFailure(t)
 }
 
@@ -220,7 +218,7 @@ func assertOAuthLoginStopsOnInviterLookupFailure(t *testing.T) {
 
 func TestOAuthLoginStopsOnInviterLookupFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthLoginStopsOnInviterLookupFailure(t)
 }
 
@@ -432,42 +430,42 @@ func assertOAuthBindStopsOnBindingCheckFailure(t *testing.T) {
 
 func TestOAuthLoginStopsOnBindingCheckFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthLoginStopsOnBindingCheckFailure(t)
 }
 
 func TestOAuthLoginReportsBoundUserLoadFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthLoginReportsBoundUserLoadFailure(t)
 }
 
 func TestOAuthLoginReportsDeletedBoundUser(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthLoginReportsDeletedBoundUser(t)
 }
 
 func TestOAuthLoginStopsOnEmailOccupationCheckFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthLoginStopsOnEmailOccupationCheckFailure(t)
 }
 
 func TestOAuthLoginStopsOnEmailLoadFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthLoginStopsOnEmailLoadFailure(t)
 }
 
 func TestOAuthMergeStopsOnSecondBindingCheckFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthMergeStopsOnSecondBindingCheckFailure(t)
 }
 
 func TestOAuthBindStopsOnBindingCheckFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthBindStopsOnBindingCheckFailure(t)
 }

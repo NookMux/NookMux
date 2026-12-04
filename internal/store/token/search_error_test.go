@@ -11,7 +11,7 @@ import (
 // TestSearchUserTokensErrorsCarryCause 令牌搜索的三步查询——模糊搜索前的数量检查、匹配总数、
 // 当前页——任一出错都返回带着出错原因的错误，调用方按错误链识别到出错的数据库语句。
 func TestSearchUserTokensErrorsCarryCause(t *testing.T) {
-	testsupport.OpenTestDB(t, &tokenstore.Token{})
+	testsupport.OpenTestDB(t)
 
 	// keyword 带 %，搜索前先数一遍用户的令牌：三次读取依次是数量检查、匹配总数、当前页。
 	const reads = 3

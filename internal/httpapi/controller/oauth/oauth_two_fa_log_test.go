@@ -10,9 +10,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/oauth"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 )
@@ -31,7 +28,7 @@ func openOAuthTwoFALogTestDB(t *testing.T) {
 	t.Helper()
 
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // OAuth 登录找到已绑定第三方账号的用户之后，读取该用户的两步验证状态失败：登录回应登录服务暂时不可用，并留下

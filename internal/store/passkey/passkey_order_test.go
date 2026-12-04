@@ -7,7 +7,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -104,13 +103,13 @@ func failPasskeyBump(t *testing.T) (stop func()) {
 
 // TestPasskeysOrderedByLastUse 列出用户的 Passkey 凭据时按最近使用时间从新到旧排列，没有使用记录的排在最后。
 func TestPasskeysOrderedByLastUse(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{})
+	testsupport.OpenTestDB(t)
 	assertPasskeysOrderedByLastUse(t)
 }
 
 // TestDeletePasskeysBumpsAuthVersion 删除用户的 Passkey 凭据并递增凭证版本号，两步在同一个事务里。
 func TestDeletePasskeysBumpsAuthVersion(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{})
+	testsupport.OpenTestDB(t)
 	assertDeletePasskeysBumpsAuthVersion(t, failPasskeyBump, func(t testing.TB, err error) {
 		assert.ErrorIs(t, err, testsupport.FaultError, "凭证版本号写不进库应带着注入的数据库错误")
 	})

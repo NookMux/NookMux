@@ -7,7 +7,6 @@ import (
 	groupcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/group"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // assertUserGroupsStopOnReadFailure 读取用户分组失败时，可用分组接口返回数据库错误，
@@ -32,6 +31,6 @@ func assertUserGroupsStopOnReadFailure(t *testing.T) {
 }
 
 func TestUserGroupsStopOnReadFailure(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{})
+	testsupport.OpenTestDB(t)
 	assertUserGroupsStopOnReadFailure(t)
 }

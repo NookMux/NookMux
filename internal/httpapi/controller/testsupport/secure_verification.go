@@ -12,8 +12,6 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/dialect"
-	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/twofa"
 	"github.com/NookMux/NookMux/internal/store/user"
@@ -23,8 +21,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// SetupSecureVerificationTestDB 为当前测试切换到独立 sqlite 内存库，
-// 并迁移用户/Passkey/2FA/日志表；测试结束后恢复原全局句柄。
+// SetupSecureVerificationTestDB 为当前测试切换到独立的 SQLite 内存共享缓存库，库里的表由全新安装建出
+// （见 freshInstallTestDB）；测试结束后恢复原全局句柄。
 func SetupSecureVerificationTestDB(t *testing.T) {
 	t.Helper()
 
@@ -36,10 +34,7 @@ func SetupSecureVerificationTestDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite test db: %v", err)
 	}
-	if err := db.AutoMigrate(&userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &logstore.Log{}); err != nil {
-		t.Fatalf("migrate sqlite test db: %v", err)
-	}
-	dbstore.DB = dbstore.NewHandle(db, dialect.SQLite)
+	dbstore.DB = freshInstallTestDB(t, db)
 	dbstore.LOG_DB = dbstore.DB
 	redis.RedisEnabled = false
 	common.MemoryCacheEnabled = false

@@ -13,7 +13,6 @@ import (
 	"github.com/NookMux/NookMux/internal/oauth"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -235,7 +234,7 @@ func assertOAuthLoginGrantsRewards(t *testing.T) {
 // 事务里任一处写不进库即整体回滚，故障排除后重试成功且赠送到账。
 func TestOAuthLoginRollsBackWhenAnyWriteFails(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertOAuthLoginGrantsRewards(t)
 	assertOAuthLoginRollsBackWhenAnyWriteFails(t)
 }

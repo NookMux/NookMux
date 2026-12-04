@@ -24,7 +24,7 @@ const addRedemptionRequest = "{\"name\":\"新年礼包\",\"count\":3,\"quota\":5
 func openAddRedemptionTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &redemptionstore.Redemption{})
+	testsupport.OpenTestDB(t)
 }
 
 // addRedemption 以管理员 administratorID 的身份调用新增兑换码的接口。

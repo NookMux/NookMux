@@ -10,7 +10,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // tokenPageData 是令牌列表接口 data 里与读取有关的字段。
@@ -68,6 +67,6 @@ func assertTokenListStopsOnCountFailure(t *testing.T) {
 }
 
 func TestTokenListStopsOnCountFailure(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &tokenstore.Token{})
+	testsupport.OpenTestDB(t)
 	assertTokenListStopsOnCountFailure(t)
 }

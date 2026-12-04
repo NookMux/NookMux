@@ -21,7 +21,6 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -41,7 +40,7 @@ const (
 func openChannelTestOutcomeTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &channelstore.Channel{}, &channelstore.Ability{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedOutcomeChannel 以 map 行写入一个开启自动禁用的渠道，响应时间与测试时间置为占位值，

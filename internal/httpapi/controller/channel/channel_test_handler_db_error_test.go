@@ -13,7 +13,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // probeModel 是渠道测试用的模型，它没有配置倍率或价格。
@@ -23,7 +22,7 @@ const probeModel = "channel-test-probe"
 func openChannelTestTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &channelstore.Channel{}, &channelstore.Ability{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedChannelUnderTest 以 map 行写入一个启用且提供 probeModel 的 OpenAI 渠道，返回渠道主键。

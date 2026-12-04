@@ -14,13 +14,12 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // TestTestAllChannelsRunsAgainAfterChannelReadFailure 读取渠道列表让一次全量渠道测试没能开始时，
 // 全量测试可以再次发起，不会一直报「已在运行」。
 func TestTestAllChannelsRunsAgainAfterChannelReadFailure(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &channelstore.Channel{}, &channelstore.Ability{})
+	testsupport.OpenTestDB(t)
 	testsupport.SeedUser(t, "channel-test-root", map[string]any{"role": common.RoleRootUser})
 
 	stop := testsupport.FailReads(t, testsupport.TableOf("channels"))
@@ -45,7 +44,7 @@ func TestTestAllChannelsRunsAgainAfterChannelReadFailure(t *testing.T) {
 // TestUpdateAllChannelsBalanceLogsFailedChannel 单个渠道的余额查询失败不中断其余渠道，
 // 失败的渠道与原因记入系统日志。
 func TestUpdateAllChannelsBalanceLogsFailedChannel(t *testing.T) {
-	testsupport.OpenTestDB(t, &channelstore.Channel{}, &channelstore.Ability{})
+	testsupport.OpenTestDB(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream unavailable", http.StatusInternalServerError)
 	}))

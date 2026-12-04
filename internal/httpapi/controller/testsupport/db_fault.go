@@ -1,6 +1,7 @@
 package testsupport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,32 +11,57 @@ import (
 
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/db/migrate"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // FaultError 是故障注入让语句失败时返回的错误。
 var FaultError = errors.New("注入的数据库错误")
 
+// freshInstallTestDBTracks 是测试库全新安装时执行的轨道：日志库与主库在同一个库上，主库轨道在前。
+var freshInstallTestDBTracks = []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog}
+
+// openTestSQLite 按生产方式打开库文件 path 上的 SQLite 库，返回它的 GORM 连接：连接参数由 dbstore.Open 补齐，
+// 与生产一致——取锁时忙等，事务在 BEGIN 时就取写锁，并发的事务依次执行而不报 database is locked；日志沿用
+// GORM 的默认设置，不写进系统日志的输出端。
+func openTestSQLite(t testing.TB, path string) *gorm.DB {
+	t.Helper()
+
+	handle, err := dbstore.Open(dialect.SQLite, path)
+	if err != nil {
+		t.Fatalf("打开 SQLite 测试库失败: %v", err)
+	}
+	return handle.DB.Session(&gorm.Session{Logger: gormlogger.Default})
+}
+
+// freshInstallTestDB 让空的 SQLite 库 db 走一次全新安装（dbmigrate.InstallFresh，主库轨道与日志库轨道都执行），
+// 返回它的句柄：库里的表由内嵌的版本 1 脚本建出，与生产上全新安装出 SQLite 库时执行的是同一组脚本，另有记录
+// 已应用版本的系统表 schema_migrations。需要真实模型结构的测试都经它建库，不按模型清单各自 AutoMigrate。
+func freshInstallTestDB(t testing.TB, db *gorm.DB) *dbstore.Handle {
+	t.Helper()
+
+	handle := dbstore.NewHandle(db, dialect.SQLite)
+	if err := dbmigrate.InstallFresh(context.Background(), handle, dbmigrate.FreshInstallOptions{Tracks: freshInstallTestDBTracks}); err != nil {
+		t.Fatalf("全新安装 SQLite 测试库失败: %v", err)
+	}
+	return handle
+}
+
 // OpenTestDB 用临时文件上的 SQLite 库替换主库与日志库句柄（两者是同一个句柄，与日志库未单独配置时
-// 的生产状态一致），按 models 建表。
+// 的生产状态一致），库里的表由全新安装建出（见 freshInstallTestDB）。
 // 替换句柄前排空后台任务，之前用例留下的后台协程不会再用到被替换下去的句柄；
 // 测试结束时排空后台任务、关闭连接，并复原各句柄。
-func OpenTestDB(t testing.TB, models ...any) {
+func OpenTestDB(t testing.TB) {
 	t.Helper()
 
 	runtime.WaitRelayTasks()
 	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "test.db")), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("打开 SQLite 测试库失败: %v", err)
-	}
-	if err := db.AutoMigrate(models...); err != nil {
-		t.Fatalf("迁移 SQLite 测试库失败: %v", err)
-	}
+	db := openTestSQLite(t, filepath.Join(t.TempDir(), "test.db"))
 	// 日志库没有单独配置时，生产里的两个句柄是同一个指针。
-	handle := dbstore.NewHandle(db, dialect.SQLite)
+	handle := freshInstallTestDB(t, db)
 	dbstore.DB, dbstore.LOG_DB = handle, handle
 	disableCache(t)
 

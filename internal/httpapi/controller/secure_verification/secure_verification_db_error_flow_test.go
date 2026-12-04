@@ -14,10 +14,8 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -34,7 +32,7 @@ const (
 func openSecureVerifyFlowTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedPasskey 为用户 userID 绑定一条 Passkey 凭据。

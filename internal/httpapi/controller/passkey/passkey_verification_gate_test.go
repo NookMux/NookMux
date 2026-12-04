@@ -12,10 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,7 +21,7 @@ import (
 func openPasskeyTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // usePasskeySettings 打开 Passkey 功能，把依赖方的 ID 与来源固定为 passkeyRPID / passkeyOrigin，每个用户

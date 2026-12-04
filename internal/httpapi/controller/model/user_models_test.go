@@ -11,8 +11,6 @@ import (
 	modelcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/model"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
-	channelstore "github.com/NookMux/NookMux/internal/store/channel"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
 )
@@ -21,7 +19,7 @@ import (
 func openUserModelsTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &channelstore.Channel{}, &channelstore.Ability{})
+	testsupport.OpenTestDB(t)
 }
 
 // useAutoGroups 把自动分组设为 groups，测试结束后复原。

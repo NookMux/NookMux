@@ -182,16 +182,16 @@ func assertInitPasswordEncryptionKeyStopsOnWriteFailure(t *testing.T) {
 }
 
 func TestInitPasswordEncryptionKeyCreatesAndReloads(t *testing.T) {
-	testsupport.OpenTestDB(t, &loginkeystore.LoginEncryptionKey{})
+	testsupport.OpenTestDB(t)
 	assertInitPasswordEncryptionKeyCreatesAndReloads(t)
 }
 
 func TestInitPasswordEncryptionKeyKeepsKeyOfAnotherReplica(t *testing.T) {
-	testsupport.OpenTestDB(t, &loginkeystore.LoginEncryptionKey{})
+	testsupport.OpenTestDB(t)
 	assertInitPasswordEncryptionKeyKeepsKeyOfAnotherReplica(t)
 }
 
 func TestInitPasswordEncryptionKeyStopsOnWriteFailure(t *testing.T) {
-	testsupport.OpenTestDB(t, &loginkeystore.LoginEncryptionKey{})
+	testsupport.OpenTestDB(t)
 	assertInitPasswordEncryptionKeyStopsOnWriteFailure(t)
 }

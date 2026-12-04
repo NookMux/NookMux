@@ -11,11 +11,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
 	"github.com/NookMux/NookMux/internal/i18n"
-	auditstore "github.com/NookMux/NookMux/internal/store/audit"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -23,8 +18,7 @@ import (
 func openTwoFAAuthVersionTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{},
-		&passkeystore.PasskeyCredential{}, &logstore.Log{}, &auditstore.AuditLog{})
+	testsupport.OpenTestDB(t)
 }
 
 // adminDisable2FA 以 root 管理员 adminID 的身份强制禁用用户 userID 的 2FA。

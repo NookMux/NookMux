@@ -9,7 +9,6 @@ import (
 	setupcontroller "github.com/NookMux/NookMux/internal/httpapi/controller/setup"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
-	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	optionstore "github.com/NookMux/NookMux/internal/store/option"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
@@ -95,6 +94,6 @@ func assertSetupStopsOnRootCheckFailure(t *testing.T, wantDatabaseType string) {
 }
 
 func TestSetupStopsOnRootCheckFailure(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &optionstore.Setup{}, &auditstore.AuditLog{})
+	testsupport.OpenTestDB(t)
 	assertSetupStopsOnRootCheckFailure(t, "sqlite")
 }

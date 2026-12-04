@@ -9,9 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
 	topupstore "github.com/NookMux/NookMux/internal/store/topup"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // fixTopUpErrorSettings 把入账换算与缓存开关固定为测试取值，测试结束时复原：入账额度
@@ -32,7 +30,7 @@ func fixTopUpErrorSettings(t *testing.T) {
 func openTopUpErrorStore(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &topupstore.TopUp{}, &userstore.User{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	fixTopUpErrorSettings(t)
 }
 

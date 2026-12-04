@@ -148,7 +148,7 @@ func assertTokenUpdateWritesZeroValues(t *testing.T) {
 
 // TestBatchDeleteTokensSplitsLongIdLists 批量删除令牌时主键列表超过单条语句的上限就分段，全部在同一个事务里。
 func TestBatchDeleteTokensSplitsLongIdLists(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &tokenstore.Token{})
+	testsupport.OpenTestDB(t)
 	assertBatchDeleteTokensSplitsLongIdLists(t, failSecondTokenDelete, func(t testing.TB, err error) {
 		assert.ErrorIs(t, err, testsupport.FaultError, "删除失败应带着注入的数据库错误")
 	})
@@ -156,6 +156,6 @@ func TestBatchDeleteTokensSplitsLongIdLists(t *testing.T) {
 
 // TestTokenUpdateWritesZeroValues Token.Update 把可编辑列的零值一并写入。
 func TestTokenUpdateWritesZeroValues(t *testing.T) {
-	testsupport.OpenTestDB(t, &tokenstore.Token{})
+	testsupport.OpenTestDB(t)
 	assertTokenUpdateWritesZeroValues(t)
 }

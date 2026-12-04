@@ -41,6 +41,6 @@ func assertVendorListStopsOnCountFailure(t *testing.T) {
 }
 
 func TestVendorListStopsOnCountFailure(t *testing.T) {
-	testsupport.OpenTestDB(t, &vendormetastore.Vendor{})
+	testsupport.OpenTestDB(t)
 	assertVendorListStopsOnCountFailure(t)
 }

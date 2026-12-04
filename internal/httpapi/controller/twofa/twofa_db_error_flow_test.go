@@ -12,10 +12,8 @@ import (
 	twofacontroller "github.com/NookMux/NookMux/internal/httpapi/controller/twofa"
 	"github.com/NookMux/NookMux/internal/i18n"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -32,7 +30,7 @@ const (
 func openTwoFAFlowTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{}, &passkeystore.PasskeyCredential{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedPasskey 为用户 userID 绑定一条 Passkey 凭据。

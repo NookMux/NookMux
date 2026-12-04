@@ -16,9 +16,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/go-redis/redis/v8"
 )
@@ -35,7 +33,7 @@ const (
 func openPasswordResetCacheTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &tokenstore.Token{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedResetTarget 写入邮箱为 resetEmail、口令为 originalPassword、名下有一把启用令牌的用户，并把 resetToken

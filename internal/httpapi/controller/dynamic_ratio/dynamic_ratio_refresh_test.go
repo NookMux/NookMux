@@ -8,7 +8,6 @@ import (
 
 	dynamicratiocontroller "github.com/NookMux/NookMux/internal/httpapi/controller/dynamic_ratio"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
-	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 )
@@ -23,7 +22,7 @@ const dynamicRatioRefreshLogPrefix = "dynamic ratio rule "
 func openDynamicRatioRefreshTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &channelstore.DynamicRatioRule{}, &auditstore.AuditLog{})
+	testsupport.OpenTestDB(t)
 	emptyDynamicRatioCache(t)
 }
 

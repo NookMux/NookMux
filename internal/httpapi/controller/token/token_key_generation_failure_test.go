@@ -13,7 +13,6 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // errRandomSourceUnavailable 是不可用的随机数来源读取时返回的错误。
@@ -42,7 +41,7 @@ func useUnavailableRandomSource(t *testing.T) {
 
 // 新增令牌时生成令牌密钥失败：回应生成令牌失败，系统错误日志带原因，不写入令牌。
 func TestAddTokenLogsKeyGenerationFailureAsError(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &tokenstore.Token{})
+	testsupport.OpenTestDB(t)
 	userID := testsupport.SeedUser(t, "token-key-owner", nil)
 	add := testsupport.Request{
 		Method:  http.MethodPost,

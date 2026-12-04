@@ -30,7 +30,7 @@ const expiredCustomVoicePreview = "expired-custom-voice-preview"
 func prepareCustomVoiceCleanupFlow(t *testing.T) *gin.Context {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &voicestore.Voice{}, &channelstore.Channel{})
+	testsupport.OpenTestDB(t)
 	expiredAt := time.Now().Add(-customVoicePreviewTTL - time.Hour).Unix()
 	if err := dbstore.DB.Model(&voicestore.Voice{}).Create(map[string]any{
 		"type": voicestore.VoiceTypePreview, "voice_id": expiredCustomVoicePreview,

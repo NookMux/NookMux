@@ -13,10 +13,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/security"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -27,7 +23,7 @@ import (
 func openSessionSaveTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // verificationSession 是会话里与安全验证有关的字段，nil 表示会话里没有这个字段。

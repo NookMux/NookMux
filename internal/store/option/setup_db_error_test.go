@@ -12,7 +12,6 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	optionstore "github.com/NookMux/NookMux/internal/store/option"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -21,7 +20,7 @@ import (
 func openSetupCheckStore(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &optionstore.Setup{})
+	testsupport.OpenTestDB(t)
 }
 
 // useFreshSetupFlag 让系统从未初始化开始，测试结束后复原 shared.Setup。

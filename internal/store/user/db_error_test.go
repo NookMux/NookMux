@@ -17,7 +17,7 @@ import (
 func openUserErrorStore(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{})
+	testsupport.OpenTestDB(t)
 }
 
 // seedDeletedUser 以 map 行写入一个已软删除的用户，overrides 覆盖同名列，返回主键。

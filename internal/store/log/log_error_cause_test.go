@@ -12,7 +12,7 @@ import (
 // 出错的原因：用户日志列表与令牌日志列表各有总数、当前页两条读取，用量统计依次有额度、
 // RPM/TPM、成功次数、失败次数四条读取，实时 RPM/TPM 有一条读取。
 func TestLogQueriesErrorsCarryCause(t *testing.T) {
-	testsupport.OpenTestDB(t, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 
 	queries := []struct {
 		name  string

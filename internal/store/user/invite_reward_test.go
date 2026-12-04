@@ -76,7 +76,7 @@ var registrationPaths = []registrationPath{
 func openInviteRewardStore(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // useInviteRewardQuotas 把三项注册赠送设为给定额度，测试结束后复原。

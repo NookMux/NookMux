@@ -13,7 +13,6 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	checkinstore "github.com/NookMux/NookMux/internal/store/checkin"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
@@ -21,7 +20,7 @@ import (
 func openCheckinControllerStore(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &checkinstore.Checkin{}, &userstore.User{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	setting := operation.GetCheckinSetting()
 	previous := *setting
 	setting.Enabled, setting.MinQuota, setting.MaxQuota = true, 5000, 5000

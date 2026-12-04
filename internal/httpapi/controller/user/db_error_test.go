@@ -12,10 +12,6 @@ import (
 	usercontroller "github.com/NookMux/NookMux/internal/httpapi/controller/user"
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/security"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 )
@@ -24,7 +20,7 @@ import (
 func openUserDBErrorTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 }
 
 // assertUserQuota 断言用户存在且额度等于 want。

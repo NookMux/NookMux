@@ -12,16 +12,14 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/security"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // openUniversalVerifyTestDB 用 SQLite 准备本文件断言用到的表。
 func openUniversalVerifyTestDB(t *testing.T) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &userstore.User{}, &passkeystore.PasskeyCredential{}, &twofastore.TwoFA{}, &twofastore.TwoFABackupCode{})
+	testsupport.OpenTestDB(t)
 }
 
 // universalVerifyBy2FA 以已登录用户 userID 的身份用 2FA 完成通用安全验证。

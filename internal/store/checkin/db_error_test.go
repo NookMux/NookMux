@@ -8,14 +8,13 @@ import (
 	"github.com/NookMux/NookMux/internal/config/operation"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/store/checkin"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // openCheckinErrorStore 用 SQLite 准备本文件断言用到的表，打开签到并把奖励固定为 award。
 func openCheckinErrorStore(t *testing.T, award int) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, &checkinstore.Checkin{}, &userstore.User{})
+	testsupport.OpenTestDB(t)
 	setting := operation.GetCheckinSetting()
 	previous := *setting
 	setting.Enabled, setting.MinQuota, setting.MaxQuota = true, award, award

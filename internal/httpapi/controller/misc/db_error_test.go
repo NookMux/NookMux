@@ -7,8 +7,6 @@ import (
 	misccontroller "github.com/NookMux/NookMux/internal/httpapi/controller/misc"
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	"github.com/NookMux/NookMux/internal/i18n"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 )
 
 // assertEmailOccupationCheckFailureReturnsDatabaseError 发送邮箱验证码与发送密码重置邮件前的
@@ -38,6 +36,6 @@ func assertEmailOccupationCheckFailureReturnsDatabaseError(t *testing.T) {
 }
 
 func TestEmailOccupationCheckFailureReturnsDatabaseError(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{}, &logstore.Log{})
+	testsupport.OpenTestDB(t)
 	assertEmailOccupationCheckFailureReturnsDatabaseError(t)
 }

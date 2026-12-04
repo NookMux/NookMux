@@ -16,12 +16,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	infralog "github.com/NookMux/NookMux/internal/infra/log"
 	"github.com/NookMux/NookMux/internal/infra/security"
-	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	logstore "github.com/NookMux/NookMux/internal/store/log"
-	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
-	tokenstore "github.com/NookMux/NookMux/internal/store/token"
-	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
@@ -34,7 +29,7 @@ import (
 func openUserAuthVersionTestDB(t *testing.T, models ...any) {
 	t.Helper()
 
-	testsupport.OpenTestDB(t, append([]any{&userstore.User{}, &tokenstore.Token{}, &twofastore.TwoFA{}, &passkeystore.PasskeyCredential{}, &logstore.Log{}, &auditstore.AuditLog{}}, models...)...)
+	testsupport.OpenTestDB(t)
 }
 
 // authVersionWrite 判定一条语句是否为写入 users 表凭证版本号的更新。变更登录凭证时，新的登录凭证与

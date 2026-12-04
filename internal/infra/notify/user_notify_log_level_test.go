@@ -10,7 +10,6 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/notify"
 	"github.com/NookMux/NookMux/internal/infra/redis"
 	"github.com/NookMux/NookMux/internal/infra/runtime"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/go-redis/redis/v8"
 )
@@ -51,7 +50,7 @@ func channelTestNotify() shared.Notify {
 
 // 根用户的通知发送失败时，失败原因记入系统错误日志。
 func TestNotifyRootUserLogsSendFailureAsError(t *testing.T) {
-	testsupport.OpenTestDB(t, &userstore.User{})
+	testsupport.OpenTestDB(t)
 	useNoSMTP(t)
 	useNotifyRedis(t, miniredis.RunT(t))
 	testsupport.SeedUser(t, "notify-root", map[string]any{
