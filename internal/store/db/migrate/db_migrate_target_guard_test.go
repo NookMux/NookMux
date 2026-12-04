@@ -302,7 +302,7 @@ func TestReadyTargetMainDBForceDropsVersionTable(t *testing.T) {
 		t.Fatalf("未带 Force 时目标主库就绪失败: %v", err)
 	}
 	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
-		assertVersionRows(t, copyTestHandle(target), track, dialect.SQLite, []wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		assertVersionRows(t, copyTestHandle(target), track, dialect.SQLite, legacyRows(track))
 	}
 	seedGuardRows(t, target, &userstore.User{}, 3)
 
