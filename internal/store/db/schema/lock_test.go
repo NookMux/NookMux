@@ -9,13 +9,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	ogpq "gitcode.com/opengauss/openGauss-connector-go-pq"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
+	"github.com/godoes/gorm-kingbase/gokb"
+	"github.com/jackc/pgx/v5/pgconn"
+	"gorm.io/gorm"
 )
 
 // lockScriptDriver 是不连数据库的驱动：它回答各库取迁移锁与释放迁移锁的每一步执行的语句，记下连接上执行过的
@@ -31,8 +37,8 @@ type lockScriptDriver struct {
 	keepAliveBroken bool
 	// mu 保护下面的字段：语句在 database/sql 的连接上执行，用例在取出或释放迁移锁的前后读写它们。
 	mu sync.Mutex
-	// answers 按语句的开头给出这条查询语句返回的一行，覆盖各库取锁与释放语句内置的回答；nil 的元素是 NULL。
-	answers map[string][]driver.Value
+	// answers 按语句的开头给出这条查询语句返回的行，覆盖各库取锁与释放语句内置的回答；nil 的元素是 NULL。
+	answers map[string][][]driver.Value
 	// failures 按语句的开头给出这条语句的报错。
 	failures map[string]error
 	// executed 是执行过的全部语句，closed 是驱动连接被关闭的次数。
@@ -40,16 +46,45 @@ type lockScriptDriver struct {
 	closed   int
 	// cancellableBegins 是带着可以取消的上下文开始事务的次数。
 	cancellableBegins int
+	// cancelledExecutions 是上下文已经结束时被执行的语句条数。
+	cancelledExecutions int
+	// blockOn 非空时，以它开头的语句（blockArg 非空时还要求有一个绑定参数等于它）一直等到上下文结束才开始返回：
+	// blockErr 非 nil 时返回它；blockAnswered 为 true 时照常回答用例安排的结果；其余情况返回上下文的错误。
+	// release 非 nil 时，这条语句等到 release 被关闭才返回，模拟不随取消中断、在服务端继续等到结束的语句。
+	// deadAfterCancel 为 true 时，被取消的语句返回之后这条驱动连接不可再用，模拟驱动在上下文被取消时关闭连接。
+	blockOn         string
+	blockArg        string
+	blockErr        error
+	blockAnswered   bool
+	release         chan struct{}
+	deadAfterCancel bool
+	// entered 在被挡住的语句开始等待时收到一个信号。
+	entered chan struct{}
+	// onArrive 非 nil 时，每条语句进入驱动时先调用它一次，用来在一条语句执行期间改变用例的状态（例如结束调用方的上下文）。
+	onArrive func(query string)
 }
 
-// setAnswer 让以 prefix 开头的查询语句返回 values 这一行。
+// setAnswer 让以 prefix 开头的查询语句返回 values 这一行；不给 values 时返回空的结果集。
 func (d *lockScriptDriver) setAnswer(prefix string, values ...driver.Value) {
+	d.setRows(prefix, values)
+}
+
+// setRows 让以 prefix 开头的查询语句按先后返回 rows 这些行。
+func (d *lockScriptDriver) setRows(prefix string, rows ...[]driver.Value) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.answers == nil {
-		d.answers = map[string][]driver.Value{}
+		d.answers = map[string][][]driver.Value{}
 	}
-	d.answers[prefix] = values
+	d.answers[prefix] = rows
+}
+
+// answerRows 给出 rows 这些行组成的结果集。
+func answerRows(rows [][]driver.Value) *scriptRows {
+	if len(rows) == 0 {
+		return &scriptRows{}
+	}
+	return &scriptRows{values: rows[0], rest: rows[1:]}
 }
 
 // setFailure 让以 prefix 开头的语句报错 err。
@@ -62,13 +97,13 @@ func (d *lockScriptDriver) setFailure(prefix string, err error) {
 	d.failures[prefix] = err
 }
 
-// answer 给出用例为 query 安排的回答：answered 为 true 时已经安排过，err 非 nil 时 query 报错，否则返回 values 这一行。
-func (d *lockScriptDriver) answer(query string) (values []driver.Value, err error, answered bool) {
+// answer 给出用例为 query 安排的回答：answered 为 true 时已经安排过，err 非 nil 时 query 报错，否则返回 rows 这些行。
+func (d *lockScriptDriver) answer(query string) (rows [][]driver.Value, err error, answered bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for prefix, values := range d.answers {
+	for prefix, rows := range d.answers {
 		if strings.HasPrefix(query, prefix) {
-			return values, nil, true
+			return rows, nil, true
 		}
 	}
 	for prefix, err := range d.failures {
@@ -105,6 +140,13 @@ func (d *lockScriptDriver) cancellableTxContexts() int {
 	return d.cancellableBegins
 }
 
+// cancelledCalls 返回上下文已经结束时被执行的语句条数。
+func (d *lockScriptDriver) cancelledCalls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cancelledExecutions
+}
+
 // record 记下一条执行过的语句。
 func (d *lockScriptDriver) record(query string) {
 	d.mu.Lock()
@@ -115,6 +157,59 @@ func (d *lockScriptDriver) record(query string) {
 // lockScriptConn 是 lockScriptDriver 的一条连接。
 type lockScriptConn struct {
 	d *lockScriptDriver
+	// dead 表示这条连接不可再用：上下文被取消时驱动关闭了它。
+	dead bool
+}
+
+// arrive 是每条语句进入驱动时的处理：上下文已经结束时语句以上下文的错误出错并记下这一条；连接不可用时以
+// driver.ErrBadConn 出错；被挡住的语句等到上下文结束（release 非 nil 时再等到它被关闭）才开始返回。返回的 error 非 nil
+// 时这条语句以它出错；返回 nil 时语句照常执行，按用例的安排回答。
+func (c *lockScriptConn) arrive(ctx context.Context, query string, args []driver.NamedValue) error {
+	c.d.record(query)
+	if c.d.onArrive != nil {
+		c.d.onArrive(query)
+	}
+	if err := ctx.Err(); err != nil {
+		c.d.mu.Lock()
+		c.d.cancelledExecutions++
+		c.d.mu.Unlock()
+		return err
+	}
+	if c.dead {
+		return driver.ErrBadConn
+	}
+	if !c.d.blocks(query, args) {
+		return nil
+	}
+	select {
+	case c.d.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	if c.d.release != nil {
+		<-c.d.release
+	}
+	if c.d.deadAfterCancel {
+		c.dead = true
+	}
+	if c.d.blockAnswered {
+		return nil
+	}
+	if c.d.blockErr != nil {
+		return c.d.blockErr
+	}
+	return ctx.Err()
+}
+
+// blocks 报告这条语句是不是用例安排的被挡住的语句：以 blockOn 开头，blockArg 非空时有一个绑定参数等于它。
+func (d *lockScriptDriver) blocks(query string, args []driver.NamedValue) bool {
+	if d.blockOn == "" || !strings.HasPrefix(query, d.blockOn) {
+		return false
+	}
+	if d.blockArg == "" {
+		return true
+	}
+	return slices.ContainsFunc(args, func(arg driver.NamedValue) bool { return arg.Value == d.blockArg })
 }
 
 // Prepare 实现 driver.Conn：取迁移锁与释放迁移锁的步骤只用 Exec 与 Query。
@@ -167,8 +262,10 @@ func (t *lockScriptTx) Rollback() error { return t.finishTx("ROLLBACK") }
 
 // ExecContext 实现 driver.ExecerContext：记下语句，按用例的安排报错；设置空闲超时的语句按 idleBroken 决定成败，
 // 保活语句按 keepAliveBroken 决定成败。
-func (c *lockScriptConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	c.d.record(query)
+func (c *lockScriptConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := c.arrive(ctx, query, args); err != nil {
+		return nil, err
+	}
 	if _, err, answered := c.d.answer(query); answered {
 		if err != nil {
 			return nil, err
@@ -186,13 +283,15 @@ func (c *lockScriptConn) ExecContext(_ context.Context, query string, _ []driver
 
 // QueryContext 实现 driver.QueryerContext：按用例的安排与语句给出取迁移锁、释放迁移锁各步骤读到的值。没有安排时
 // 给出取锁成功、释放成功时各库的取值。
-func (c *lockScriptConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.d.record(query)
-	if values, err, answered := c.d.answer(query); answered {
+func (c *lockScriptConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := c.arrive(ctx, query, args); err != nil {
+		return nil, err
+	}
+	if rows, err, answered := c.d.answer(query); answered {
 		if err != nil {
 			return nil, err
 		}
-		return &scriptRows{values: values}, nil
+		return answerRows(rows), nil
 	}
 	switch {
 	case strings.HasPrefix(query, "SELECT pg_advisory_lock("):
@@ -236,10 +335,11 @@ func boolInt(b bool) int64 {
 	return 0
 }
 
-// scriptRows 是只有一行结果的查询结果集。
+// scriptRows 是查询结果集：values 是第一行，rest 是后面的行；values 为 nil 时没有行。
 type scriptRows struct {
 	values []driver.Value
-	done   bool
+	rest   [][]driver.Value
+	next   int
 }
 
 // Columns 实现 driver.Rows：列名不被读取。
@@ -250,13 +350,17 @@ func (r *scriptRows) Columns() []string {
 // Close 实现 driver.Rows。
 func (r *scriptRows) Close() error { return nil }
 
-// Next 实现 driver.Rows：给出唯一的一行，之后报告结果集结束。
+// Next 实现 driver.Rows：按先后给出各行，之后报告结果集结束。
 func (r *scriptRows) Next(dest []driver.Value) error {
-	if r.done {
+	if r.values == nil || r.next > len(r.rest) {
 		return io.EOF
 	}
-	copy(dest, r.values)
-	r.done = true
+	row := r.values
+	if r.next > 0 {
+		row = r.rest[r.next-1]
+	}
+	copy(dest, row)
+	r.next++
 	return nil
 }
 
@@ -745,6 +849,611 @@ func TestDamengLockReturnValues(t *testing.T) {
 				t.Errorf("释放失败的连接没有被丢弃")
 			}
 			assertConnectionReleased(t, pool, d, true)
+		})
+	}
+}
+
+// expiringContext 是可以由用例触发到期的上下文：到期之后 Done 关闭，Err 返回 context.DeadlineExceeded。
+type expiringContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+// newExpiringContext 给出一个还没有到期的上下文。
+func newExpiringContext() *expiringContext {
+	return &expiringContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+// Done 返回到期的信号。
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+// Err 在到期之后返回 context.DeadlineExceeded。
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// expire 让上下文到期。
+func (c *expiringContext) expire() { c.once.Do(func() { close(c.done) }) }
+
+// callerEnd 是调用方结束这次迁移的一种情形：start 给出调用方的上下文与让它结束的函数，want 是上下文结束之后的错误，
+// what 是「调用方取消」的错误里说明原因的那一句。
+type callerEnd struct {
+	name  string
+	start func() (context.Context, func())
+	want  error
+	what  string
+}
+
+// callerEnds 是调用方结束这次迁移的两种情形。
+var callerEnds = []callerEnd{
+	{"调用方取消上下文", func() (context.Context, func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		return ctx, cancel
+	}, context.Canceled, "这次迁移被调用方取消"},
+	{"调用方给定的期限已到", func() (context.Context, func()) {
+		ctx := newExpiringContext()
+		return ctx, ctx.expire
+	}, context.DeadlineExceeded, "调用方给定的期限已到，这次迁移被取消"},
+}
+
+// awaitBlocked 等到用例安排的被挡住的语句开始等待：5 秒之内没有等到时判测试失败。
+func awaitBlocked(t *testing.T, d *lockScriptDriver) {
+	t.Helper()
+	select {
+	case <-d.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("被挡住的语句 5 秒之内没有开始执行：%q", d.statements())
+	}
+}
+
+// awaitError 等待 done 给出的错误：5 秒之内没有返回时判测试失败。
+func awaitError(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("取迁移锁在 5 秒之内没有返回")
+		return nil
+	}
+}
+
+// lockStatementPrefix 给出 kind 上取迁移锁的语句的开头。
+func lockStatementPrefix(kind dialect.Kind) string {
+	switch {
+	case isPostgresFamily(kind):
+		return "SELECT pg_advisory_lock("
+	case kind == dialect.MySQL:
+		return "SELECT GET_LOCK("
+	}
+	return "SELECT DBMS_LOCK.REQUEST("
+}
+
+// unlockStatementPrefix 给出 kind 上释放迁移锁的语句的开头。
+func unlockStatementPrefix(kind dialect.Kind) string {
+	switch {
+	case isPostgresFamily(kind):
+		return "SELECT pg_advisory_unlock("
+	case kind == dialect.MySQL:
+		return "SELECT RELEASE_LOCK("
+	}
+	return "SELECT DBMS_LOCK.RELEASE("
+}
+
+// inOrder 报告 executed 是否按 statements 给出的先后包含它们：每条都出现，并且前一条在下一条之前。
+func inOrder(executed []string, statements ...string) bool {
+	last := -1
+	for _, statement := range statements {
+		at := slices.Index(executed, statement)
+		if at <= last {
+			return false
+		}
+		last = at
+	}
+	return true
+}
+
+// hasPrefix 报告 executed 里有没有以 prefix 开头的语句。
+func hasPrefix(executed []string, prefix string) bool {
+	return slices.ContainsFunc(executed, func(statement string) bool { return strings.HasPrefix(statement, prefix) })
+}
+
+// assertCallerEnded 核对报错是调用方结束了这次迁移：包装 end.want，写明 step 这一步被取消以及 end.what，detail 是错误里
+// 写出的数据库返回的错误（空串表示不写），不是 ErrLockHeld、ErrLockLost 或 ErrLockPooler，后面不附带收尾的报错。
+// detail 以上下文错误的文本结尾时，数据库返回的错误包装了上下文的错误，错误的末尾没有重复写出它。
+func assertCallerEnded(t *testing.T, err error, end callerEnd, step, detail string) {
+	t.Helper()
+	if !errors.Is(err, end.want) {
+		t.Fatalf("报错 = %v, want 包装 %v", err, end.want)
+	}
+	for _, absent := range []error{ErrLockHeld, ErrLockLost, ErrLockPooler} {
+		if errors.Is(err, absent) {
+			t.Errorf("报错 %v 被归入了 %v", err, absent)
+		}
+	}
+	want := step + "时" + end.what
+	if detail != "" {
+		want += "（" + detail + "）"
+	}
+	if !strings.HasSuffix(detail, end.want.Error()) {
+		want += ": " + end.want.Error()
+	}
+	if err.Error() != want {
+		t.Errorf("报错 = %q, want %q", err, want)
+	}
+}
+
+// TestLockWaitCancelledByCaller 是等迁移锁期间调用方结束了这次迁移：调用方取消上下文，或者调用方给定的期限已到。
+// 各库取锁语句被取消后的返回不同——PostgreSQL 的驱动返回上下文的错误并关闭连接，openGauss 返回驱动的取消错误并
+// 关闭连接，金仓返回驱动的取消错误而会话照常可用，MySQL 的驱动返回上下文的错误并关闭网络连接，达梦的语句不随取消
+// 返回、等到持锁的一方释放才以连接不可再用返回——取锁的报错一律包装上下文的错误，写明等迁移锁时被取消，不是
+// ErrLockHeld，后面不附带收尾的报错。
+//
+// 没有取到锁的连接不执行释放语句。PostgreSQL 系在取锁语句出错之后撤掉等待上限：复原语句不带已经结束的上下文执行；
+// 复原不了的连接被丢弃，会话照常可用的连接复原之后归还连接池。驱动报告连接不可再用（达梦）时 database/sql 已经
+// 关闭这条连接；MySQL 的驱动在内部关闭网络连接，执行器归还这条连接时 database/sql 在复位会话时发现它不可再用，
+// 不把它放回连接池（脚本驱动不复位会话，用例里这条连接照常归还）。
+func TestLockWaitCancelledByCaller(t *testing.T) {
+	// cancelled 是 openGauss 与金仓的驱动对被取消的语句返回的错误：它不带上下文的错误。
+	cancelled := errors.New("canceling statement due to user request")
+	cases := []struct {
+		name string
+		kind dialect.Kind
+		// arrange 让取锁语句等到上下文结束，并决定它此后怎样返回。
+		arrange func(d *lockScriptDriver)
+		// detail 是错误里写出的数据库返回的错误，空串表示不写。
+		detail string
+		// discarded 表示这条连接不回连接池。
+		discarded bool
+	}{
+		{"PostgreSQL", dialect.PostgreSQL, func(d *lockScriptDriver) {
+			d.blockOn, d.deadAfterCancel = lockStatementPrefix(dialect.PostgreSQL), true
+		}, "", true},
+		{"openGauss", dialect.OpenGauss, func(d *lockScriptDriver) {
+			d.blockOn, d.blockErr, d.deadAfterCancel = lockStatementPrefix(dialect.OpenGauss), cancelled, true
+		}, "数据库返回的错误：canceling statement due to user request", true},
+		{"金仓", dialect.Kingbase, func(d *lockScriptDriver) {
+			d.blockOn, d.blockErr = lockStatementPrefix(dialect.Kingbase), cancelled
+		}, "数据库返回的错误：canceling statement due to user request", false},
+		{"MySQL", dialect.MySQL, func(d *lockScriptDriver) {
+			d.blockOn, d.deadAfterCancel = lockStatementPrefix(dialect.MySQL), true
+		}, "", false},
+		{"达梦", dialect.Dameng, func(d *lockScriptDriver) {
+			d.blockOn, d.blockErr, d.release = lockStatementPrefix(dialect.Dameng), driver.ErrBadConn, make(chan struct{})
+		}, "数据库返回的错误：driver: bad connection", true},
+	}
+	for _, c := range cases {
+		for _, end := range callerEnds {
+			t.Run(c.name+"，"+end.name, func(t *testing.T) {
+				d := &lockScriptDriver{idleTimeout: true, holders: 1, entered: make(chan struct{}, 1)}
+				c.arrange(d)
+				pool := scriptedLockPool(t, d)
+				ctx, endCaller := end.start()
+				defer endCaller()
+				done := make(chan error, 1)
+				go func() {
+					_, err := acquireMigrationLock(ctx, pool, c.kind, lockWaitSettings(), nopLogf, nil)
+					done <- err
+				}()
+				awaitBlocked(t, d)
+				endCaller()
+				if d.release != nil {
+					// 达梦上被取消的取锁语句不随取消返回：持锁的一方释放之后才返回。
+					select {
+					case err := <-done:
+						t.Fatalf("取锁语句随取消就返回了：%v", err)
+					case <-time.After(300 * time.Millisecond):
+					}
+					close(d.release)
+				}
+				err := awaitError(t, done)
+				assertCallerEnded(t, err, end, stepWaitLock, c.detail)
+
+				executed := d.statements()
+				if hasPrefix(executed, unlockStatementPrefix(c.kind)) || slices.Contains(executed, "SELECT 1") {
+					t.Errorf("没有取到迁移锁，连接上却执行了释放语句或保活语句：%q", executed)
+				}
+				if n := d.cancelledCalls(); n != 0 {
+					t.Errorf("上下文结束之后又在持锁连接上执行了 %d 条语句：%q", n, executed)
+				}
+				if isPostgresFamily(c.kind) {
+					// 取锁之前设置的等待上限在取锁语句出错之后撤掉。
+					limit, undo := "SET lock_timeout = 3000", "RESET lock_timeout"
+					if c.kind == dialect.OpenGauss {
+						limit, undo = "SET statement_timeout = 3000", "RESET statement_timeout"
+					}
+					if !inOrder(executed, limit, fmt.Sprintf("SELECT pg_advisory_lock(%d)", pgAdvisoryKey), undo) {
+						t.Errorf("取锁的语句里没有按「设置等待上限、取锁、撤掉等待上限」的先后：%q", executed)
+					}
+				}
+				assertConnectionReleased(t, pool, d, c.discarded)
+			})
+		}
+	}
+}
+
+// TestLockWaitExpiryAfterCallerEnded 是等待迁移锁的上限到点与调用方结束上下文同时发生：取锁语句以等待到期返回（PostgreSQL
+// 系是等锁到期的错误码，MySQL 的 GET_LOCK 返回 0，达梦的 DBMS_LOCK.REQUEST 返回 1）时调用方的上下文已经结束，取锁的
+// 报错先按调用方取消归类，不按 ErrLockHeld 报告，也不查询持锁会话。上下文没有结束时报错是 ErrLockHeld（TestMySQLLockReturnValues
+// 与 TestDamengLockReturnValues 的「等待到期」）。
+func TestLockWaitExpiryAfterCallerEnded(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		kind    dialect.Kind
+		arrange func(d *lockScriptDriver)
+		detail  string
+	}{
+		{"PostgreSQL", dialect.PostgreSQL, func(d *lockScriptDriver) {
+			d.blockOn, d.blockErr = lockStatementPrefix(dialect.PostgreSQL), &pgconn.PgError{Severity: "ERROR", Code: "55P03", Message: "canceling statement due to lock timeout"}
+		}, "数据库返回的错误：ERROR: canceling statement due to lock timeout (SQLSTATE 55P03)"},
+		{"openGauss", dialect.OpenGauss, func(d *lockScriptDriver) {
+			d.blockOn, d.blockErr = lockStatementPrefix(dialect.OpenGauss), &ogpq.Error{Code: "57014", Message: "canceling statement due to statement timeout"}
+		}, "数据库返回的错误：pq: canceling statement due to statement timeout"},
+		{"金仓", dialect.Kingbase, func(d *lockScriptDriver) {
+			d.blockOn, d.blockErr = lockStatementPrefix(dialect.Kingbase), &gokb.Error{Code: "55P03", Message: "由于锁超时，取消语句操作"}
+		}, "数据库返回的错误：kb: 由于锁超时，取消语句操作"},
+		{"MySQL", dialect.MySQL, func(d *lockScriptDriver) {
+			d.blockOn, d.blockAnswered = lockStatementPrefix(dialect.MySQL), true
+			d.setAnswer("SELECT GET_LOCK(", int64(0))
+			d.setAnswer("SELECT IS_USED_LOCK(", int64(99))
+		}, ""},
+		{"达梦", dialect.Dameng, func(d *lockScriptDriver) {
+			d.blockOn, d.blockAnswered = lockStatementPrefix(dialect.Dameng), true
+			d.setAnswer("SELECT DBMS_LOCK.REQUEST(", int64(1))
+		}, ""},
+	} {
+		for _, end := range callerEnds {
+			t.Run(c.name+"，"+end.name, func(t *testing.T) {
+				d := &lockScriptDriver{idleTimeout: true, holders: 1, entered: make(chan struct{}, 1)}
+				c.arrange(d)
+				pool := scriptedLockPool(t, d)
+				ctx, endCaller := end.start()
+				defer endCaller()
+				done := make(chan error, 1)
+				go func() {
+					_, err := acquireMigrationLock(ctx, pool, c.kind, lockWaitSettings(), nopLogf, nil)
+					done <- err
+				}()
+				awaitBlocked(t, d)
+				endCaller()
+				assertCallerEnded(t, awaitError(t, done), end, stepWaitLock, c.detail)
+				if executed := d.statements(); hasPrefix(executed, "SELECT IS_USED_LOCK(") {
+					t.Errorf("调用方已经结束了这次迁移，仍然按等待到期查询了持锁会话：%q", executed)
+				}
+				assertConnectionReleased(t, pool, d, false)
+			})
+		}
+	}
+}
+
+// TestLockWaitExpiryBeforeCallerEndsDuringUndo 是 PostgreSQL 系上取锁语句以等待到期返回之后、撤掉等待上限的语句执行期间
+// 调用方才结束上下文：归类以取锁语句返回的那一刻为准，报错仍是包装 ErrLockHeld 的错误，不按调用方取消归类；调用方
+// 的上下文已经结束，持锁会话不再查询，错误里写明查询失败；撤掉等待上限成功，连接归还连接池。
+func TestLockWaitExpiryBeforeCallerEndsDuringUndo(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		kind   dialect.Kind
+		undo   string
+		waited error
+	}{
+		{"PostgreSQL", dialect.PostgreSQL, "RESET lock_timeout", &pgconn.PgError{Severity: "ERROR", Code: "55P03", Message: "canceling statement due to lock timeout"}},
+		{"openGauss", dialect.OpenGauss, "RESET statement_timeout", &ogpq.Error{Code: "57014", Message: "canceling statement due to statement timeout"}},
+		{"金仓", dialect.Kingbase, "RESET lock_timeout", &gokb.Error{Code: "55P03", Message: "由于锁超时，取消语句操作"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := &lockScriptDriver{idleTimeout: true, entered: make(chan struct{}, 1)}
+			d.setFailure(lockStatementPrefix(c.kind), c.waited)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			d.onArrive = func(query string) {
+				if strings.HasPrefix(query, c.undo) {
+					cancel()
+				}
+			}
+			pool := scriptedLockPool(t, d)
+
+			_, err := acquireMigrationLock(ctx, pool, c.kind, lockWaitSettings(), nopLogf, nil)
+
+			if !errors.Is(err, ErrLockHeld) || errors.Is(err, context.Canceled) {
+				t.Fatalf("撤掉等待上限期间调用方才结束上下文时报错 = %v，包装 ErrLockHeld = %v，期望是等待到期的错误", err, errors.Is(err, ErrLockHeld))
+			}
+			if !strings.Contains(err.Error(), "另一个副本正在迁移") || strings.Contains(err.Error(), "被调用方取消") {
+				t.Errorf("报错 = %q，期望写明另一个副本正在迁移，不写被调用方取消", err)
+			}
+			if executed := d.statements(); hasPrefix(executed, "SELECT a.pid, a.application_name") {
+				t.Errorf("调用方的上下文已经结束，仍然查询了持锁会话：%q", executed)
+			}
+			assertConnectionReleased(t, pool, d, false)
+		})
+	}
+}
+
+// TestLockWaitUndoFailure 是 PostgreSQL 系取锁语句出错之后撤掉等待上限也出错（出错的原因不是连接不可再用）：
+// 这条连接不回连接池。调用方没有结束上下文时报错并列给出两份错误，第二份都是撤掉等待上限的错误，第一份是取锁语句
+// 出错的原因：取锁语句以其它的错误出错时是这条错误，等待到期时是包装 ErrLockHeld、带出持锁会话的错误。调用方已经结束
+// 了上下文时报错按调用方取消归类，两份错误都写在说明里。
+func TestLockWaitUndoFailure(t *testing.T) {
+	const undoFailed = `在持有迁移锁的连接上执行 "RESET lock_timeout" 失败: 模拟的撤掉等待上限失败`
+	const statementFailed = "模拟的取锁语句出错"
+	const holder = "另一个副本正在迁移，已等待 3 秒；持锁会话：pid=99 application_name=nookmux-migration:holder client=10.0.0.8 state=active"
+	arrange := func(d *lockScriptDriver) {
+		d.setFailure("RESET lock_timeout", errors.New("模拟的撤掉等待上限失败"))
+	}
+	for _, c := range []struct {
+		name string
+		// arrangeLock 让取锁语句出错。
+		arrangeLock func(d *lockScriptDriver)
+		// first 是报错里的第一份错误，held 表示它包装 ErrLockHeld。
+		first string
+		held  bool
+	}{
+		{"取锁语句出错", func(d *lockScriptDriver) {
+			d.setFailure("SELECT pg_advisory_lock(", errors.New(statementFailed))
+		}, statementFailed, false},
+		{"等待到期", func(d *lockScriptDriver) {
+			d.setFailure("SELECT pg_advisory_lock(", &pgconn.PgError{Severity: "ERROR", Code: "55P03", Message: "canceling statement due to lock timeout"})
+		}, holder, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := &lockScriptDriver{idleTimeout: true}
+			c.arrangeLock(d)
+			arrange(d)
+			// 等待到期时执行器查询持锁会话，把它写进错误。
+			d.setRows("SELECT a.pid, a.application_name", []driver.Value{int64(99), "nookmux-migration:holder", "10.0.0.8", "active"})
+			pool := scriptedLockPool(t, d)
+			_, err := acquireMigrationLock(context.Background(), pool, dialect.PostgreSQL, lockWaitSettings(), nopLogf, nil)
+			if err == nil || err.Error() != c.first+"\n"+undoFailed {
+				t.Fatalf("取锁语句与撤掉等待上限都出错时报错 = %q, want 并列给出两份错误 %q", err, c.first+"\n"+undoFailed)
+			}
+			if errors.Is(err, ErrLockHeld) != c.held || errors.Is(err, context.Canceled) {
+				t.Errorf("调用方没有结束上下文，报错 = %v，包装 ErrLockHeld = %v, want %v", err, errors.Is(err, ErrLockHeld), c.held)
+			}
+			assertConnectionReleased(t, pool, d, true)
+		})
+	}
+	for _, end := range callerEnds {
+		t.Run("调用方结束了上下文，"+end.name, func(t *testing.T) {
+			d := &lockScriptDriver{idleTimeout: true, entered: make(chan struct{}, 1), blockOn: lockStatementPrefix(dialect.Kingbase), blockErr: errors.New("模拟的取消")}
+			arrange(d)
+			pool := scriptedLockPool(t, d)
+			ctx, endCaller := end.start()
+			defer endCaller()
+			done := make(chan error, 1)
+			go func() {
+				_, err := acquireMigrationLock(ctx, pool, dialect.Kingbase, lockWaitSettings(), nopLogf, nil)
+				done <- err
+			}()
+			awaitBlocked(t, d)
+			endCaller()
+			assertCallerEnded(t, awaitError(t, done), end, stepWaitLock, undoFailed+"；数据库返回的错误：模拟的取消")
+			assertConnectionReleased(t, pool, d, true)
+		})
+	}
+}
+
+// TestLockSetupCancelledByCaller 是取迁移锁期间取到锁之前与之后的语句被调用方取消打断（等待上限、当前库名、模式名、
+// 撤掉等待上限、确认持有者、会话号与连接号、会话参数）：出错的语句按它所在的步骤归类，报错包装上下文的错误并写出
+// 数据库返回的错误；收尾时的语句不带已经结束的上下文执行，带着锁的连接先释放迁移锁再把连接归还连接池，撤不掉
+// 等待上限的连接带着锁被丢弃。
+func TestLockSetupCancelledByCaller(t *testing.T) {
+	cancelled := errors.New("interrupted")
+	for _, c := range []struct {
+		name    string
+		kind    dialect.Kind
+		blocked string
+		// step 是被打断的语句所在的步骤，detail 是数据库返回的错误里带步骤说明的部分。
+		step, detail string
+		// discarded 表示收尾时这条连接被丢弃；beforeLock 表示被打断的语句在取锁语句之前。
+		discarded, beforeLock bool
+	}{
+		{name: "PostgreSQL，设置等待上限", kind: dialect.PostgreSQL, blocked: "SET lock_timeout", step: stepWaitLock,
+			detail: `在持有迁移锁的连接上执行 "SET lock_timeout = 3000" 失败: interrupted`, beforeLock: true},
+		{name: "MySQL，读取当前库名", kind: dialect.MySQL, blocked: "SELECT DATABASE()", step: "读取 MySQL 当前库名", detail: "interrupted", beforeLock: true},
+		{name: "达梦，读取模式名", kind: dialect.Dameng, blocked: "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')", step: "读取达梦当前模式名",
+			detail: "interrupted", beforeLock: true},
+		{name: "PostgreSQL，撤掉等待上限", kind: dialect.PostgreSQL, blocked: "RESET lock_timeout", step: stepLockSettings,
+			detail: `在持有迁移锁的连接上执行 "RESET lock_timeout" 失败: interrupted`, discarded: true},
+		{name: "PostgreSQL，确认持有者", kind: dialect.PostgreSQL, blocked: "SELECT count(*) FROM pg_locks", step: stepLockSettings, detail: "interrupted"},
+		{name: "PostgreSQL，读取会话号", kind: dialect.PostgreSQL, blocked: "SELECT pg_backend_pid()", step: "读取持有迁移锁的连接的会话号", detail: "interrupted"},
+		{name: "PostgreSQL，设置 application_name", kind: dialect.PostgreSQL, blocked: "SET application_name", step: stepLockSettings,
+			detail: `在持有迁移锁的连接上执行 "SET application_name = 'nookmux-migration:test'" 失败: interrupted`},
+		{name: "PostgreSQL，设置空闲超时", kind: dialect.PostgreSQL, blocked: "SET idle_session_timeout", step: "设置持有迁移锁的连接的空闲超时",
+			detail: `在持有迁移锁的连接上执行 "SET idle_session_timeout = '10800000ms'" 失败: interrupted`},
+		{name: "MySQL，读取连接号", kind: dialect.MySQL, blocked: "SELECT CONNECTION_ID()", step: "读取 MySQL 连接号", detail: "interrupted"},
+		{name: "MySQL，设置空闲超时", kind: dialect.MySQL, blocked: "SET SESSION wait_timeout = 10800", step: "设置持有迁移锁的连接的空闲超时",
+			detail: `在持有迁移锁的连接上执行 "SET SESSION wait_timeout = 10800" 失败: interrupted`},
+		{name: "达梦，读取会话标识", kind: dialect.Dameng, blocked: "SELECT SYS_CONTEXT('USERENV', 'SID')", step: "读取达梦会话标识", detail: "interrupted"},
+	} {
+		for _, end := range callerEnds {
+			t.Run(c.name+"，"+end.name, func(t *testing.T) {
+				d := &lockScriptDriver{idleTimeout: true, holders: 1, entered: make(chan struct{}, 1), blockOn: c.blocked, blockErr: cancelled}
+				pool := scriptedLockPool(t, d)
+				ctx, endCaller := end.start()
+				defer endCaller()
+				done := make(chan error, 1)
+				go func() {
+					_, err := acquireMigrationLock(ctx, pool, c.kind, lockWaitSettings(), nopLogf, nil)
+					done <- err
+				}()
+				awaitBlocked(t, d)
+				endCaller()
+				assertCallerEnded(t, awaitError(t, done), end, c.step, "数据库返回的错误："+c.detail)
+
+				executed := d.statements()
+				firstOf := func(prefix string) int {
+					return slices.IndexFunc(executed, func(statement string) bool { return strings.HasPrefix(statement, prefix) })
+				}
+				lock, blocked, unlock := firstOf(lockStatementPrefix(c.kind)), firstOf(c.blocked), firstOf(unlockStatementPrefix(c.kind))
+				if c.beforeLock {
+					// 取到锁之前被打断：没有执行取锁语句与释放语句。
+					if lock >= 0 || unlock >= 0 {
+						t.Errorf("取到锁之前就被打断，连接上却执行了取锁语句或者释放语句：%q", executed)
+					}
+				} else {
+					if c.discarded {
+						// 撤不掉等待上限的连接带着锁被丢弃：会话结束时锁随之释放，不执行释放语句。
+						if unlock >= 0 {
+							t.Errorf("带着锁被丢弃的连接上执行了释放语句：%q", executed)
+						}
+						unlock = len(executed)
+					}
+					if !(lock >= 0 && lock < blocked && blocked < unlock) {
+						t.Errorf("取锁语句、被打断的语句与释放语句的先后不对：%q", executed)
+					}
+				}
+				if n := d.cancelledCalls(); n != 0 {
+					t.Errorf("上下文结束之后又在持锁连接上执行了 %d 条语句：%q", n, executed)
+				}
+				assertConnectionReleased(t, pool, d, c.discarded)
+			})
+		}
+	}
+}
+
+// TestLockCancelledBeforeTakingConnection 是调用方的上下文在取迁移锁之前就已经结束：取出持锁连接这一步的报错按调用方
+// 取消归类，连接池里没有取出连接，也没有执行任何语句。
+func TestLockCancelledBeforeTakingConnection(t *testing.T) {
+	for _, end := range callerEnds {
+		t.Run(end.name, func(t *testing.T) {
+			d := &lockScriptDriver{idleTimeout: true}
+			pool := scriptedLockPool(t, d)
+			ctx, endCaller := end.start()
+			endCaller()
+			_, err := acquireMigrationLock(ctx, pool, dialect.PostgreSQL, lockWaitSettings(), nopLogf, nil)
+			assertCallerEnded(t, err, end, "取出持有迁移锁的连接", "")
+			if executed := d.statements(); len(executed) != 0 {
+				t.Errorf("上下文已经结束，仍然执行了语句：%q", executed)
+			}
+			assertConnectionReleased(t, pool, d, false)
+		})
+	}
+}
+
+// sqliteLockOptions 是 SQLite 上取写锁的用例用的选项：两条轨道都执行，等写锁的上限 1 秒。
+func sqliteLockOptions() Options {
+	return Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, LockWait: time.Second}
+}
+
+// TestSQLiteLockStepsCancelledByCaller 是 SQLite 上取写锁之前的步骤被调用方取消：取出持有写锁的连接、读取或者设置
+// busy_timeout 的语句被打断时，报错按调用方取消归类，写明被取消的步骤，包装上下文的错误，不是 ErrLockHeld；这些步骤
+// 出错之后复原 busy_timeout 与归还连接不带已经结束的上下文执行。等写锁的语句不随调用方结束上下文中断，见
+// TestSQLiteLockWaitOutlastsCallerEnd。
+func TestSQLiteLockStepsCancelledByCaller(t *testing.T) {
+	for _, end := range callerEnds {
+		t.Run("取出持有写锁的连接，"+end.name, func(t *testing.T) {
+			ctx, endCaller := end.start()
+			endCaller()
+			err := Run(ctx, samplePlan(t), openSQLiteHandle(t), sqliteLockOptions())
+			assertCallerEnded(t, err, end, "取出持有 SQLite 写锁的连接", "")
+		})
+	}
+	for _, c := range []struct {
+		name, blocked, step string
+	}{
+		{"读取 busy_timeout", "PRAGMA busy_timeout", "读取 SQLite 连接的 busy_timeout"},
+		{"设置 busy_timeout", "PRAGMA busy_timeout = ", "设置 SQLite 连接的 busy_timeout"},
+	} {
+		for _, end := range callerEnds {
+			t.Run(c.name+"，"+end.name, func(t *testing.T) {
+				d := &lockScriptDriver{entered: make(chan struct{}, 1), blockOn: c.blocked, blockErr: errors.New("模拟的打断")}
+				d.setAnswer("PRAGMA busy_timeout", int64(0))
+				pool := scriptedLockPool(t, d)
+				target := dbstore.NewHandle(&gorm.DB{Config: &gorm.Config{ConnPool: pool}}, dialect.SQLite)
+				ctx, endCaller := end.start()
+				defer endCaller()
+				done := make(chan error, 1)
+				go func() {
+					done <- Run(ctx, samplePlan(t), target, sqliteLockOptions())
+				}()
+				awaitBlocked(t, d)
+				endCaller()
+				assertCallerEnded(t, awaitError(t, done), end, c.step, "数据库返回的错误：模拟的打断")
+				if executed := d.statements(); d.cancelledCalls() != 0 {
+					t.Errorf("上下文结束之后又执行了语句：%q", executed)
+				}
+				assertConnectionReleased(t, pool, d, false)
+			})
+		}
+	}
+}
+
+// TestSQLiteLockWaitOutlastsCallerEnd 是 SQLite 上等写锁期间调用方结束了这次迁移（取消上下文，或者调用方给定的期限
+// 已到）：取写锁的语句 BEGIN IMMEDIATE 在 busy_timeout 之内的等待不随调用方结束上下文中断，另一个连接持有写锁时执行器
+// 一直等到等待上限到点、语句以 SQLITE_BUSY 返回才结束，报错是 ErrLockHeld、写明已等待的时长，不按调用方取消归类。
+// 执行器返回之后持有写锁的连接归还了连接池，busy_timeout 复原成迁移之前的值；持有写锁的事务结束之后再执行迁移成功。
+func TestSQLiteLockWaitOutlastsCallerEnd(t *testing.T) {
+	for _, end := range callerEnds {
+		t.Run(end.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "schema.db")
+			handle, err := dbstore.Open(dialect.SQLite, path)
+			if err != nil {
+				t.Fatalf("打开 SQLite 库失败: %v", err)
+			}
+			t.Cleanup(func() { _ = handle.Close() })
+			pool := livePool(t, handle)
+			rival, err := dbstore.Open(dialect.SQLite, path)
+			if err != nil {
+				t.Fatalf("打开同一个 SQLite 库的另一个句柄失败: %v", err)
+			}
+			t.Cleanup(func() { _ = rival.Close() })
+			holder := liveConn(t, livePool(t, rival))
+			liveExec(t, holder, "BEGIN IMMEDIATE")
+
+			opts := sqliteLockOptions()
+			// busyTimeout 读出连接池里一条连接上的 busy_timeout，读完就把这条连接归还。
+			busyTimeout := func() string {
+				probe := liveConn(t, pool)
+				defer func() { _ = probe.Close() }()
+				return liveString(t, probe, "PRAGMA busy_timeout")
+			}
+			before := busyTimeout()
+			ctx, endCaller := end.start()
+			defer endCaller()
+			started := time.Now()
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, samplePlan(t), handle, opts) }()
+			// 执行器取出连接、设置 busy_timeout 之后才开始等写锁：等它取出连接，再留出这两条语句的时间。
+			for pool.Stats().InUse == 0 {
+				if time.Since(started) > 5*time.Second {
+					t.Fatalf("执行器 5 秒之内没有取出持有写锁的连接")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(100 * time.Millisecond)
+			endCaller()
+			var runErr error
+			select {
+			case runErr = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("等待上限 %v，执行器 10 秒之内没有返回", opts.LockWait)
+			}
+			elapsed := time.Since(started)
+			if !errors.Is(runErr, ErrLockHeld) || errors.Is(runErr, end.want) {
+				t.Fatalf("等写锁期间调用方结束了这次迁移，执行器的错误 = %v, want 包装 ErrLockHeld 而不包装 %v", runErr, end.want)
+			}
+			// busy_timeout 的等待按 SQLite 的睡眠间隔计时，返回的时刻比等待上限略早。
+			if earliest := opts.LockWait - 100*time.Millisecond; elapsed < earliest {
+				t.Errorf("调用方在 %v 之前结束了这次迁移，等待上限 %v 还没有到，执行器 %v 就返回了：%v", earliest, opts.LockWait, elapsed, runErr)
+			}
+			if want := "另一个副本正在迁移，已等待 1 秒：另一个进程正在迁移这个库"; runErr.Error() != want {
+				t.Errorf("报错 = %q, want %q", runErr, want)
+			}
+			if inUse := pool.Stats().InUse; inUse != 0 {
+				t.Errorf("执行器返回之后连接池里还有 %d 条在用的连接", inUse)
+			}
+			liveExec(t, holder, "ROLLBACK")
+			if after := busyTimeout(); after != before {
+				t.Errorf("迁移结束之后连接上的 busy_timeout = %s，迁移之前是 %s", after, before)
+			}
+			if err := Run(context.Background(), samplePlan(t), handle, opts); err != nil {
+				t.Fatalf("持有写锁的事务结束之后再执行迁移失败: %v", err)
+			}
 		})
 	}
 }

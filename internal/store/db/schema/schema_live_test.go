@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
@@ -843,6 +844,365 @@ func TestLiveRunWaitsForLock(t *testing.T) {
 	}
 	if err := Run(context.Background(), samplePlan(t), rivalHandle, liveOptions(rivalHandle)); err != nil {
 		t.Fatalf("持锁的一方释放之后执行迁移失败: %v", err)
+	}
+}
+
+// awaitLockWaiter 等到有会话在等这个库（达梦上是这个模式）的迁移锁：每 50 毫秒从 observer 上查一次，查到时返回。
+// 20 秒之内没有等到时判测试失败。PostgreSQL 系查 pg_locks 里没有获准的这把咨询锁；MySQL 查 processlist 里等用户锁、
+// 语句是 GET_LOCK 的线程；达梦查 V$SESSIONS 里正在执行 DBMS_LOCK.REQUEST 的会话。
+func awaitLockWaiter(t *testing.T, observer *sql.Conn, kind dialect.Kind) {
+	t.Helper()
+	var query string
+	switch {
+	case isPostgresFamily(kind):
+		query = fmt.Sprintf("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = %d AND objid = %d AND objsubid = 1 AND NOT granted",
+			pgAdvisoryKey>>32, pgAdvisoryKey&0xFFFFFFFF)
+	case kind == dialect.MySQL:
+		query = "SELECT count(*) FROM information_schema.processlist WHERE db = DATABASE() AND state = 'User lock' AND info LIKE 'SELECT GET_LOCK(%'"
+	case kind == dialect.Dameng:
+		query = "SELECT count(*) FROM V$SESSIONS WHERE CURR_SCH = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND STATE = 'ACTIVE' AND SQL_TEXT LIKE 'SELECT DBMS_LOCK.REQUEST(%'"
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for liveString(t, observer, query) == "0" {
+		if time.Now().After(deadline) {
+			t.Fatalf("20 秒之内没有会话在等迁移锁")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestLiveRunCancelledWhileWaitingForLock 是调用方在等迁移锁期间结束了这次迁移：调用方取消上下文，或者调用方给定的期限
+// 已到。另一个会话持有迁移锁期间，执行器取锁的语句在等待，此时执行器的错误包装上下文的错误（context.Canceled 或
+// context.DeadlineExceeded），写明等迁移锁时被取消，不是 ErrLockHeld，也不是 ErrLockLost，后面不附带收尾的报错。执行器
+// 没有在库里做任何事，连接池里没有在用的连接；被取消的取锁没有留下迁移锁，另一个会话随后取到它，持锁的一方释放之后
+// 再执行迁移成功。
+//
+// 各库取锁语句被取消后的返回不同：PostgreSQL、openGauss、金仓与 MySQL 上取锁语句随取消返回（MySQL 上留在服务端的
+// GET_LOCK 仍在等，随连接的关闭结束）；达梦上 DBMS_LOCK.REQUEST 的等待不随取消中断，持锁的一方释放之后才返回。
+func TestLiveRunCancelledWhileWaitingForLock(t *testing.T) {
+	for _, end := range callerEnds {
+		t.Run(end.name, func(t *testing.T) {
+			handle, kind := openLive(t)
+			skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+			pool := livePool(t, handle)
+			holderPool := openRival(t, kind)
+			holder := takeLiveLock(t, holderPool, kind, probeLockSettings(time.Minute), nil)
+			observer := liveConn(t, holderPool)
+			release := func() {
+				t.Helper()
+				if holder == nil {
+					return
+				}
+				if err := holder.Release(); err != nil {
+					t.Fatalf("释放持锁会话的迁移锁失败: %v", err)
+				}
+				holder = nil
+			}
+			defer release()
+
+			opts := liveOptions(handle)
+			// 等待上限远长于用例的时长：取锁语句只因为调用方结束上下文而返回。
+			opts.LockWait = time.Minute
+			ctx, endCaller := end.start()
+			defer endCaller()
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, samplePlan(t), handle, opts) }()
+			awaitLockWaiter(t, observer, kind)
+			endCaller()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(5 * time.Second):
+				// 达梦上取锁语句不随取消中断：持锁的一方释放之后才返回。
+				release()
+				err = awaitRun(t, done)
+			}
+			if !errors.Is(err, end.want) || !strings.Contains(err.Error(), "等迁移锁时"+end.what) {
+				t.Fatalf("调用方结束上下文之后执行器的错误 = %v, want 包装 %v 并写明等迁移锁时被取消", err, end.want)
+			}
+			for _, absent := range []error{ErrLockHeld, ErrLockLost} {
+				if errors.Is(err, absent) {
+					t.Errorf("调用方结束了这次迁移，执行器的错误却被归成了 %v：%v", absent, err)
+				}
+			}
+			if strings.Contains(err.Error(), "\n") {
+				t.Errorf("执行器的错误后面附带了收尾的报错：%v", err)
+			}
+			if inUse := pool.Stats().InUse; inUse != 0 {
+				t.Errorf("迁移结束之后连接池里还有 %d 条在用的连接", inUse)
+			}
+			if tables := sampleTables(t, observer, kind); slices.Contains(tables, "schema_migrations") {
+				t.Errorf("没有取到迁移锁的执行建了版本表：%v", tables)
+			}
+
+			release()
+			started := time.Now()
+			lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(5*time.Second), nil)
+			if err := lock.Release(); err != nil {
+				t.Errorf("被取消的取锁留下迁移锁之后，另一个会话释放它失败：%v", err)
+			}
+			if elapsed := time.Since(started); elapsed > 3*time.Second {
+				t.Errorf("持锁的一方释放之后，另一个会话等了 %v 才取到迁移锁", elapsed)
+			}
+			if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+				t.Fatalf("持锁的一方释放之后再执行迁移失败: %v", err)
+			}
+			if got, want := liveRows(t, liveConn(t, pool), kind), freshRows(kind); !slices.Equal(got, want) {
+				t.Errorf("版本行 = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// blockVersionsTable 让 rival 上的一个会话把版本表锁成排他，返回结束这个锁的函数。PostgreSQL 系与达梦是一个锁表的
+// 事务，MySQL 是 LOCK TABLES … WRITE。
+func blockVersionsTable(t *testing.T, rival *sql.DB, kind dialect.Kind) (end func()) {
+	t.Helper()
+	switch {
+	case kind == dialect.MySQL:
+		conn := liveConn(t, rival)
+		liveExec(t, conn, "LOCK TABLES "+MigrationsTable+" WRITE")
+		return func() { liveExec(t, conn, "UNLOCK TABLES") }
+	case isPostgresFamily(kind):
+		tx, err := rival.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("开启锁住版本表的事务失败: %v", err)
+		}
+		if _, err := tx.ExecContext(context.Background(), "LOCK TABLE "+MigrationsTable+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+			t.Fatalf("锁住版本表失败: %v", err)
+		}
+		return func() {
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("结束锁住版本表的事务失败: %v", err)
+			}
+		}
+	}
+	tx, err := rival.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("开启锁住版本表的事务失败: %v", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), "LOCK TABLE "+MigrationsTable+" IN EXCLUSIVE MODE"); err != nil {
+		t.Fatalf("锁住版本表失败: %v", err)
+	}
+	return func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("结束锁住版本表的事务失败: %v", err)
+		}
+	}
+}
+
+// awaitVersionsReader 等到执行器读版本表的语句开始等版本表上的锁：PostgreSQL 系查 pg_locks 里等 schema_migrations 的
+// 会话，MySQL 查 processlist 里等元数据锁的会话，达梦查 V$TRXWAIT 里等待的事务。
+func awaitVersionsReader(t *testing.T, observer *sql.Conn, kind dialect.Kind) {
+	t.Helper()
+	var query string
+	switch {
+	case isPostgresFamily(kind):
+		awaitTableLockWaiter(t, observer, MigrationsTable)
+		return
+	case kind == dialect.MySQL:
+		query = "SELECT count(*) FROM information_schema.processlist WHERE db = DATABASE() AND state = 'Waiting for table metadata lock' AND info LIKE 'SELECT version, name, checksum%'"
+	case kind == dialect.Dameng:
+		query = "SELECT count(*) FROM V$TRXWAIT"
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for liveString(t, observer, query) == "0" {
+		if time.Now().After(deadline) {
+			t.Fatalf("20 秒之内没有会话在等版本表上的锁")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestLiveRunCancelledBeforeVersions 是取到迁移锁之后、执行版本之前的一个步骤被调用方取消上下文：另一个会话把版本表锁成
+// 排他，执行器读版本表的语句在等锁（确认系统表是否存在，或者读取版本行），调用方取消上下文之后执行器的错误包装
+// context.Canceled，写明这个步骤被取消并带出数据库返回的错误，不是 ErrLockLost，也不是 ErrStatementBlocked，后面不附带
+// 收尾的报错。库里的版本行没有变化，连接上的设置与迁移之前相同，迁移锁没有被留下，锁解除之后再执行迁移成功。
+//
+// PostgreSQL、金仓、MySQL 与达梦上先被挡住的是读取版本行的语句，openGauss 上是确认系统表是否存在的查询。达梦上正在执行
+// 的语句不随取消中断：这条语句等到锁解除才返回，返回时驱动报告连接不可再用。
+func TestLiveRunCancelledBeforeVersions(t *testing.T) {
+	handle, kind := openLive(t)
+	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+	pool := livePool(t, handle)
+	pool.SetMaxOpenConns(2)
+	if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("准备一个已经迁移过的库失败: %v", err)
+	}
+	before := pooledSettings(t, pool, kind)
+	rival := openRival(t, kind)
+	observer := liveConn(t, rival)
+	endBlock := blockVersionsTable(t, rival, kind)
+	defer endBlock()
+
+	addColumn := GoVersion{Track: TrackMain, Number: 3, Name: "add_column", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			return c.DB().Exec("ALTER TABLE sample_tokens ADD COLUMN cancelled_col INT").Error
+		}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	opts := liveOptions(handle)
+	opts.Tracks, opts.StatementWait = []Track{TrackMain}, 20*time.Second
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, samplePlan(t, addColumn), handle, opts) }()
+	awaitVersionsReader(t, observer, kind)
+	cancel()
+	var err error
+	returned := true
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		returned = false
+		endBlock()
+		err = awaitRun(t, done)
+	}
+	// 版本表上的锁解除之前，别的会话读不到版本行。
+	endBlock()
+	if kind != dialect.Dameng && !returned {
+		t.Errorf("调用方取消上下文之后，执行器在 5 秒之内没有返回：%v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("读版本表的语句等锁期间调用方取消上下文，执行器的错误 = %v, want 包装 context.Canceled", err)
+	}
+	steps := []string{"确认系统表 " + MigrationsTable + " 是否存在时这次迁移被调用方取消", "读取轨道 " + string(TrackMain) + " 的版本行时这次迁移被调用方取消"}
+	if !strings.Contains(err.Error(), steps[0]) && !strings.Contains(err.Error(), steps[1]) {
+		t.Fatalf("读版本表的语句等锁期间调用方取消上下文，执行器的错误 = %v, want 写明被取消的步骤（%q 之一）", err, steps)
+	}
+	for _, absent := range []error{ErrLockLost, ErrStatementBlocked, ErrLockHeld} {
+		if errors.Is(err, absent) {
+			t.Errorf("调用方取消了这次迁移，执行器的错误却被归成了 %v：%v", absent, err)
+		}
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Errorf("执行器的错误后面附带了收尾的报错：%v", err)
+	}
+	if got, want := liveRows(t, observer, kind), freshRows(kind); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+	if after := pooledSettings(t, pool, kind); !slices.Equal(before, after) {
+		t.Errorf("迁移结束之后连接上的设置与迁移之前不同：迁移前 %q，迁移后 %q", before, after)
+	}
+	if lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(5*time.Second), nil); lock.Release() != nil {
+		t.Errorf("迁移结束之后迁移锁仍然被持有，或者释放它失败")
+	}
+	if err := Run(context.Background(), samplePlan(t, addColumn), handle, opts); err != nil {
+		t.Fatalf("锁解除之后执行迁移失败: %v", err)
+	}
+	if got, want := liveRows(t, observer, kind), append(slices.Clone(freshRows(kind)), "main:3:add_column:1"); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+}
+
+// TestLiveRunCancelledDuringGuardQuery 是执行版本时求值守卫的查询被挡住期间调用方结束了这次迁移（取消上下文，或者调用方
+// 给定的期限已到）。openGauss 的 information_schema.tables 视图读取表的大小与自增值，这些函数要打开表：另一个会话的事务以
+// ACCESS EXCLUSIVE 锁住这张表时，hasTable 守卫的查询跟着等锁（PostgreSQL 与金仓上同一个查询不等锁，被挡住的是语句本身）。
+// 此时调用方结束这次迁移，执行器的错误包装上下文的错误，写明正在执行的语句与求值守卫失败时数据库返回的错误，不是
+// ErrLockLost，也不是 ErrStatementBlocked，后面不附带收尾的报错。被中断的版本没有版本行、没有改动结构，连接上的设置与
+// 迁移之前相同，连接池里没有在用的连接，迁移锁没有被留下；锁解除之后再执行迁移成功。
+func TestLiveRunCancelledDuringGuardQuery(t *testing.T) {
+	for _, end := range callerEnds {
+		t.Run(end.name, func(t *testing.T) {
+			handle, kind := openLive(t)
+			if kind != dialect.OpenGauss {
+				t.Skip("只有 openGauss 上 hasTable 守卫的查询等表上的锁，这个用例只在 openGauss 上执行")
+			}
+			pool := livePool(t, handle)
+			pool.SetMaxOpenConns(2)
+			const table = "sample_guarded_table"
+			initPath := scriptPath("postgres", TrackMain, 1, "init")
+			// plan 给出一个计划：版本 1 建出示例表；version2 非空时还有内容为它的版本 2。
+			plan := func(version2 string) *Plan {
+				t.Helper()
+				files := fstest.MapFS{initPath: &fstest.MapFile{Data: []byte(script("true", "CREATE TABLE "+table+" (id INTEGER PRIMARY KEY)"))}}
+				if version2 != "" {
+					files[scriptPath("postgres", TrackMain, 2, "change")] = &fstest.MapFile{Data: []byte(script("true", version2))}
+				}
+				plan, err := NewPlan(files, nil)
+				if err != nil {
+					t.Fatalf("构造计划失败: %v", err)
+				}
+				return plan
+			}
+			// 版本 2 只有一条语句，它处在 hasTable 与 hasColumn 两个守卫之内；先求值的 hasTable 查询被表上的锁挡住。
+			change := "{{- if hasTable \"" + table + "\"}}{{- if not (hasColumn \"" + table + "\" \"added_col\")}}\nALTER TABLE " + table + " ADD COLUMN added_col INTEGER\n{{- end }}{{- end }}"
+			opts := liveOptions(handle)
+			opts.Tracks, opts.StatementWait = []Track{TrackMain}, 30*time.Second
+			if err := Run(context.Background(), plan(""), handle, opts); err != nil {
+				t.Fatalf("准备一个已经执行过版本 1 的库失败: %v", err)
+			}
+			before := pooledSettings(t, pool, kind)
+
+			rival := openRival(t, kind)
+			observer := liveConn(t, rival)
+			versions := func() []string {
+				return liveStrings(t, observer, "SELECT version FROM "+MigrationsTable+" WHERE track = 'main' ORDER BY version")
+			}
+			addedColumns := func() string {
+				return liveString(t, observer, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'added_col'", table)
+			}
+			tx, err := rival.BeginTx(context.Background(), nil)
+			if err != nil {
+				t.Fatalf("开启锁住示例表的事务失败: %v", err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.ExecContext(context.Background(), "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+				t.Fatalf("锁住示例表失败: %v", err)
+			}
+
+			ctx, endCaller := end.start()
+			defer endCaller()
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, plan(change), handle, opts) }()
+			awaitTableLockWaiter(t, observer, table)
+			endCaller()
+			var runErr error
+			select {
+			case runErr = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("调用方结束了这次迁移，执行器 5 秒之内没有返回")
+			}
+			_ = tx.Rollback()
+			if !errors.Is(runErr, end.want) || !strings.Contains(runErr.Error(), "执行main 轨道的版本 2（change）的第 1 条语句时"+end.what) {
+				t.Fatalf("守卫查询等锁期间调用方结束了这次迁移，执行器的错误 = %v, want 包装 %v 并写明被取消的语句", runErr, end.want)
+			}
+			for _, note := range []string{"数据库返回的错误：", "第 1 个语句块求值失败", "error calling hasTable"} {
+				if !strings.Contains(runErr.Error(), note) {
+					t.Errorf("执行器的错误里没有 %q：%v", note, runErr)
+				}
+			}
+			for _, absent := range []error{ErrLockLost, ErrStatementBlocked, ErrLockHeld} {
+				if errors.Is(runErr, absent) {
+					t.Errorf("调用方结束了这次迁移，执行器的错误却被归成了 %v：%v", absent, runErr)
+				}
+			}
+			if strings.Contains(runErr.Error(), "\n") {
+				t.Errorf("执行器的错误后面附带了收尾的报错：%v", runErr)
+			}
+			if got, want := versions(), []string{"1"}; !slices.Equal(got, want) {
+				t.Errorf("被中断的版本留下了版本行：版本行 = %v, want %v", got, want)
+			}
+			if got := addedColumns(); got != "0" {
+				t.Errorf("被中断的版本留下了结构改动：示例表上 added_col 列的个数 = %s, want 0", got)
+			}
+			if after := pooledSettings(t, pool, kind); !slices.Equal(before, after) {
+				t.Errorf("迁移结束之后连接上的设置与迁移之前不同：迁移前 %q，迁移后 %q", before, after)
+			}
+			if inUse := pool.Stats().InUse; inUse != 0 {
+				t.Errorf("迁移结束之后连接池里还有 %d 条在用的连接", inUse)
+			}
+			if lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(5*time.Second), nil); lock.Release() != nil {
+				t.Errorf("迁移结束之后迁移锁仍然被持有，或者释放它失败")
+			}
+			if err := Run(context.Background(), plan(change), handle, opts); err != nil {
+				t.Fatalf("锁解除之后执行迁移失败: %v", err)
+			}
+			if got, want := versions(), []string{"1", "2"}; !slices.Equal(got, want) {
+				t.Errorf("版本行 = %v, want %v", got, want)
+			}
+			if got := addedColumns(); got != "1" {
+				t.Errorf("锁解除之后执行的迁移没有加上列：示例表上 added_col 列的个数 = %s, want 1", got)
+			}
+		})
 	}
 }
 

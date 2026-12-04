@@ -2,6 +2,7 @@ package dbschema
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -1127,6 +1128,10 @@ func endedContext(deadline bool) (context.Context, context.CancelFunc) {
 //     等锁到期：openGauss 上被取消的语句与等锁到期的语句是同一个错误码（SQLSTATE 57014）；
 //   - 上下文没有结束时，等锁到期的错误码按迁移语句被挡住归类；
 //   - 其余出错带位置信息返回。
+//
+// 按调用方取消归类时写出数据库返回的错误，只有它不带上下文错误之外的内容时省略：它就是上下文的错误，或者两者的
+// 文本相同。数据库返回的错误包装了上下文的错误时（Go 迁移给上下文错误加了说明，PostgreSQL 的驱动在期限已到时返回
+// 「timeout: context deadline exceeded」）说明照常写出，上下文错误的文本在报错里只出现一次。
 func TestStatementFailureClassifiesErrors(t *testing.T) {
 	const statement = "ALTER TABLE sample_tokens ADD COLUMN cancelled_col INT"
 	addColumn := Version{Track: TrackMain, Number: 3, Name: "add_column"}
@@ -1143,9 +1148,10 @@ func TestStatementFailureClassifiesErrors(t *testing.T) {
 		text  string
 		err   error
 		want  error
-		// notes 是错误里必须出现的内容，absent 是错误不得归入的错误。
+		// notes 是错误里必须出现的内容，absent 是错误不得归入的错误；once 为 true 时上下文错误的文本在报错里只出现一次。
 		notes  []string
 		absent []error
+		once   bool
 	}{
 		{
 			name: "迁移锁丢失", locked: true, ended: true, index: 1, text: statement, err: cancelled, want: ErrLockLost,
@@ -1167,6 +1173,25 @@ func TestStatementFailureClassifiesErrors(t *testing.T) {
 		},
 		{
 			name: "数据库返回的错误就是上下文的错误", ended: true, err: context.Canceled, want: context.Canceled,
+			notes: []string{"执行main 轨道的版本 3（add_column）时这次迁移被调用方取消: context canceled"},
+		},
+		{
+			name: "Go 迁移给上下文错误加了说明", ended: true, err: fmt.Errorf("分批处理第 3 批时中止: %w", context.Canceled), want: context.Canceled,
+			notes:  []string{"执行main 轨道的版本 3（add_column）时这次迁移被调用方取消（数据库返回的错误：分批处理第 3 批时中止: context canceled）"},
+			absent: []error{ErrStatementBlocked, ErrLockLost, context.DeadlineExceeded}, once: true,
+		},
+		{
+			// PostgreSQL 的驱动在期限已到时返回「timeout: context deadline exceeded」：它包装上下文的错误。
+			name: "PostgreSQL 的驱动在期限已到时返回的错误", ended: true, deadline: true, index: 1, text: statement,
+			err: fmt.Errorf("timeout: %w", context.DeadlineExceeded), want: context.DeadlineExceeded,
+			notes: []string{
+				"执行main 轨道的版本 3（add_column）的第 1 条语句时调用方给定的期限已到，这次迁移被取消",
+				"（语句：" + statement + "；数据库返回的错误：timeout: context deadline exceeded）",
+			},
+			absent: []error{ErrStatementBlocked, ErrLockLost, context.Canceled}, once: true,
+		},
+		{
+			name: "数据库返回的错误包装了上下文的错误而没有其它内容", ended: true, err: fmt.Errorf("%w", context.Canceled), want: context.Canceled,
 			notes: []string{"执行main 轨道的版本 3（add_column）时这次迁移被调用方取消: context canceled"},
 		},
 		{
@@ -1208,6 +1233,417 @@ func TestStatementFailureClassifiesErrors(t *testing.T) {
 			if strings.Contains(got.Error(), "\n") {
 				t.Errorf("报错后面附带了收尾的报错：%v", got)
 			}
+			if c.once {
+				if n := strings.Count(got.Error(), ctx.Err().Error()); n != 1 {
+					t.Errorf("上下文错误的文本在报错里出现了 %d 次：%v", n, got)
+				}
+			}
 		})
 	}
+}
+
+// TestStepFailureClassifiesErrors 是取到迁移锁之后、执行版本之前的一个步骤的出错归类，按先后的顺序：
+//   - 保活语句出过错（迁移锁丢失）时按迁移锁丢失归类，即使执行器的上下文同时已经结束；
+//   - 执行器的上下文已经结束而迁移锁没有丢失时按调用方结束这次迁移归类，错误包装上下文的错误，写明步骤与数据库
+//     返回的错误；
+//   - 上下文没有结束时错误写明步骤并包装出错语句的错误。
+func TestStepFailureClassifiesErrors(t *testing.T) {
+	const step = "读取轨道 main 的版本行"
+	statement := errors.New("ERROR: canceling statement due to lock timeout (SQLSTATE 55P03)")
+	t.Run("迁移锁丢失", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		r := &migrationRun{kind: dialect.PostgreSQL, runCtx: ctx, lock: &migrationLock{lostErr: errors.New("在持有迁移锁的连接上执行 \"SELECT 1\" 失败: 连接已被关闭")}}
+		err := r.stepFailure(step, statement)
+		if !errors.Is(err, ErrLockLost) || !strings.Contains(err.Error(), "迁移锁在迁移期间丢失："+step+"时保活语句出错（在持有迁移锁的连接上执行 \"SELECT 1\" 失败: 连接已被关闭），迁移已经中止") {
+			t.Fatalf("报错 = %v, want 包装 ErrLockLost 并写明步骤与保活语句的错误", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Errorf("迁移锁丢失时取消上下文的是执行器自己，报错 %v 却被归入了调用方取消", err)
+		}
+	})
+	for _, end := range callerEnds {
+		t.Run(end.name, func(t *testing.T) {
+			ctx, endCaller := end.start()
+			defer endCaller()
+			endCaller()
+			r := &migrationRun{kind: dialect.PostgreSQL, runCtx: ctx}
+			err := r.stepFailure(step, statement)
+			assertCallerEnded(t, err, end, step, "数据库返回的错误："+statement.Error())
+		})
+	}
+	t.Run("上下文没有结束", func(t *testing.T) {
+		r := &migrationRun{kind: dialect.PostgreSQL, runCtx: context.Background()}
+		err := r.stepFailure(step, statement)
+		if !errors.Is(err, statement) || err.Error() != step+"失败: "+statement.Error() {
+			t.Fatalf("报错 = %v, want 写明步骤并包装出错语句的错误", err)
+		}
+	})
+}
+
+// hiddenCauseError 是包装了上下文的错误、文本里却不带它的错误，模拟驱动自定义的错误类型。
+type hiddenCauseError struct{ cause error }
+
+func (e hiddenCauseError) Error() string { return "驱动自己的取消说明" }
+
+func (e hiddenCauseError) Unwrap() error { return e.cause }
+
+// TestCallerCancelledWrapsDatabaseError 是数据库返回的错误包装了上下文的错误时的三种形状：文本以上下文的错误结尾
+// （驱动给取消加的说明）、上下文的错误写在句子中间（Go 迁移给上下文错误加的说明）、文本里没有上下文的错误（自定义
+// 的错误类型）。返回的错误都包装数据库返回的错误（文本里没有上下文的错误时包装上下文的错误），上下文的错误在文本里
+// 只出现一次。
+func TestCallerCancelledWrapsDatabaseError(t *testing.T) {
+	const prefix = "执行main 轨道的版本 3（backfill）时这次迁移被调用方取消（数据库返回的错误："
+	for _, c := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"文本以上下文的错误结尾", fmt.Errorf("driver canceled the query: %w", context.Canceled), prefix + "driver canceled the query: context canceled）"},
+		{"上下文的错误在句子中间", fmt.Errorf("分批处理第 3 批时中止（%w），这一批已经回滚", context.Canceled), prefix + "分批处理第 3 批时中止（context canceled），这一批已经回滚）"},
+		{"文本里没有上下文的错误", hiddenCauseError{cause: context.Canceled}, prefix + "驱动自己的取消说明）: context canceled"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := callerCancelled("执行main 轨道的版本 3（backfill）", c.err, context.Canceled)
+
+			if err.Error() != c.want {
+				t.Errorf("报错 = %q, want %q", err, c.want)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("报错 %q 没有包装上下文的错误", err)
+			}
+			if wraps := errors.Is(err, c.err); wraps == (c.name == "文本里没有上下文的错误") {
+				t.Errorf("报错 %q 包装数据库返回的错误 = %v", err, wraps)
+			}
+		})
+	}
+}
+
+// TestStepsBeforeVersionsCancelledByCaller 是取到迁移锁之后、执行版本之前的步骤被调用方取消（取消上下文，或者调用方
+// 给定的期限已到）：取出执行迁移语句的连接，在它上面设置等锁上限与读取设置用的会话信息，确认系统表是否存在、建系统表，
+// 读取版本行，判定全新库还是存量库，写入基线行，写入直接记为已应用的版本行。被打断的语句的报错一律包装上下文的错误，写明被取消的步骤与
+// 数据库返回的错误，不是 ErrLockHeld、ErrLockLost，后面不附带收尾的报错；上下文结束之后不再执行语句。
+func TestStepsBeforeVersionsCancelledByCaller(t *testing.T) {
+	const (
+		tables   = "SELECT 1 FROM information_schema.tables"
+		versions = "SELECT version, name, checksum, rollback_safe FROM schema_migrations"
+		insert   = "INSERT INTO schema_migrations"
+		// cancelled 是 PostgreSQL 系的驱动对被取消的语句返回的错误：它不带上下文的错误。
+		cancelled = "canceling statement due to user request"
+	)
+	reconcile := GoVersion{Track: TrackMain, Number: 3, Name: "reconcile", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes, LegacyOnly: true, Run: noopMigration}
+	cases := []struct {
+		name string
+		kind dialect.Kind
+		// pin 为 true 时执行的是取出执行迁移语句的连接并设置等锁上限这一步，其余步骤在 migrate 里执行。
+		pin bool
+		// arrange 给脚本驱动安排回答与被挡住的语句。
+		arrange func(t *testing.T, d *lockScriptDriver, plan *Plan)
+		// step 是被取消的步骤，detail 是错误里写出的数据库返回的错误，空串表示不写；<上下文错误> 换成上下文错误的文本。
+		step, detail string
+	}{
+		{"设置等锁上限", dialect.PostgreSQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.blockOn = "SET lock_timeout"
+		}, "在执行迁移语句的连接上设置等锁上限（SET lock_timeout = 30000）", ""},
+		{"设置等锁上限", dialect.MySQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.blockOn = "SET SESSION lock_wait_timeout"
+		}, "在执行迁移语句的连接上设置等锁上限（SET SESSION lock_wait_timeout = 30）", ""},
+		{"设置等锁上限", dialect.Dameng, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer("SELECT SF_GET_SESSION_PARA_VALUE", "10")
+			d.blockOn = "CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', 30)"
+		}, "在执行迁移语句的连接上设置等锁上限（CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', 30)）", ""},
+		{"读取会话号", dialect.PostgreSQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.blockOn = "SELECT pg_backend_pid()"
+		}, "读取执行迁移语句的连接的会话号", ""},
+		{"读取连接号", dialect.MySQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.blockOn = "SELECT CONNECTION_ID()"
+		}, "读取执行迁移语句的 MySQL 连接号", ""},
+		{"读取模式名", dialect.Dameng, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.blockOn = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
+		}, "读取达梦当前模式名", ""},
+		{"读取等锁上限的取值", dialect.Dameng, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.blockOn = "SELECT SF_GET_SESSION_PARA_VALUE"
+		}, "读取达梦 DDL_WAIT_TIME 的取值", ""},
+		{"确认系统表是否存在", dialect.PostgreSQL, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.blockOn, d.blockArg, d.blockErr = tables, MigrationsTable, errors.New(cancelled)
+		}, "确认系统表 schema_migrations 是否存在", "数据库返回的错误：查询表 schema_migrations 是否存在失败: " + cancelled},
+		{"建系统表", dialect.MySQL, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer(tables)
+			d.blockOn = "CREATE TABLE schema_migrations"
+		}, "建系统表 schema_migrations", ""},
+		{"读取版本行", dialect.Kingbase, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer(tables, int64(1))
+			d.setAnswer(versions)
+			d.blockOn, d.blockArg = versions, string(TrackMain)
+		}, "读取轨道 main 的版本行", ""},
+		{"判定全新库还是存量库", dialect.Dameng, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer("SELECT 1 FROM all_tables", int64(1))
+			d.setAnswer(versions)
+			d.blockOn, d.blockArg = "SELECT 1 FROM all_tables", "sample_tokens"
+		}, "判定 main 轨道是全新库还是存量库", "数据库返回的错误：确认应用表 sample_tokens 是否存在失败: 查询表 sample_tokens 是否存在失败: <上下文错误>"},
+		{"写入基线行的事务", dialect.PostgreSQL, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer(tables, int64(1))
+			d.setAnswer(versions)
+			d.blockOn = "SET LOCAL lock_timeout"
+		}, "写入基线行", "数据库返回的错误：在事务里设置等锁上限失败: <上下文错误>"},
+		{"写入基线行", dialect.SQLite, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer("SELECT 1 FROM sqlite_master", int64(1))
+			d.setAnswer(versions)
+			d.blockOn, d.blockArg = insert, string(TrackMain)
+		}, "写入轨道 main 的版本 0（baseline）的版本行", ""},
+		{"写入直接记为已应用的版本行", dialect.MySQL, false, func(t *testing.T, d *lockScriptDriver, plan *Plan) {
+			d.setAnswer(tables)
+			// 库里已经有版本 1 与版本 2 的版本行；版本 3 只对存量库执行，在全新库上直接记为已应用。
+			var applied [][]driver.Value
+			for _, v := range plan.Versions(dialect.MySQL, TrackMain) {
+				if v.Number <= 2 {
+					applied = append(applied, []driver.Value{int64(v.Number), v.Name, v.Checksum, int64(1)})
+				}
+			}
+			d.setRows(versions, applied...)
+			d.blockOn, d.blockArg = insert, string(TrackMain)
+		}, "写入轨道 main 的版本 3（reconcile）的版本行", ""},
+	}
+	for _, end := range callerEnds {
+		t.Run("取出执行迁移语句的连接，"+end.name, func(t *testing.T) {
+			d := &lockScriptDriver{}
+			pool := scriptedLockPool(t, d)
+			ctx, endCaller := end.start()
+			endCaller()
+			r := &migrationRun{kind: dialect.PostgreSQL, pool: pool, logf: nopLogf, runCtx: ctx}
+			assertCallerEnded(t, r.pinWorkConn(), end, "取出执行迁移语句的连接", "")
+			if executed, inUse := d.statements(), pool.Stats().InUse; len(executed) != 0 || inUse != 0 {
+				t.Errorf("上下文已经结束，执行的语句 = %q，连接池里在用的连接 = %d, want 没有语句与 0", executed, inUse)
+			}
+		})
+	}
+	for _, c := range cases {
+		for _, end := range callerEnds {
+			t.Run(c.name+"，"+string(c.kind)+"，"+end.name, func(t *testing.T) {
+				plan := samplePlan(t, reconcile)
+				d := &lockScriptDriver{entered: make(chan struct{}, 1)}
+				c.arrange(t, d, plan)
+				pool := scriptedLockPool(t, d)
+				r := &migrationRun{
+					kind: c.kind, pool: pool, logf: nopLogf, plan: plan, schema: "NMLX_TEST", sameDatabase: true,
+					opts: Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, StatementWait: 30 * time.Second},
+				}
+				if !c.pin {
+					conn, err := pool.Conn(context.Background())
+					if err != nil {
+						t.Fatalf("取出执行迁移语句的连接失败: %v", err)
+					}
+					t.Cleanup(func() { _ = conn.Close() })
+					r.work = conn
+				}
+				ctx, endCaller := end.start()
+				defer endCaller()
+				r.runCtx = ctx
+				done := make(chan error, 1)
+				go func() {
+					if c.pin {
+						done <- r.pinWorkConn()
+						return
+					}
+					done <- r.migrate()
+				}()
+				awaitBlocked(t, d)
+				endCaller()
+				assertCallerEnded(t, awaitError(t, done), end, c.step, strings.ReplaceAll(c.detail, "<上下文错误>", end.want.Error()))
+
+				if executed := d.statements(); d.cancelledCalls() != 0 {
+					t.Errorf("上下文结束之后又执行了语句：%q", executed)
+				}
+				if c.pin && pool.Stats().InUse != 0 {
+					t.Errorf("设置等锁上限失败之后，执行迁移语句的连接没有被归还或者丢弃：%q", d.statements())
+				}
+			})
+		}
+	}
+}
+
+// TestSQLiteDataTxStartCancelledByCaller 是 SQLite 上单事务的数据版本开头的保存点被调用方取消打断：报错按调用方取消
+// 归类，写明被取消的版本与建立保存点的报错，包装上下文的错误，不是 ErrLockLost；上下文结束之后不再执行语句。
+func TestSQLiteDataTxStartCancelledByCaller(t *testing.T) {
+	dataTx := GoVersion{Track: TrackMain, Number: 3, Name: "backfill", Kind: KindDataTx, RollbackSafe: RollbackSafeYes, Run: noopMigration}
+	for _, end := range callerEnds {
+		t.Run(end.name, func(t *testing.T) {
+			d := &lockScriptDriver{entered: make(chan struct{}, 1), blockOn: "SAVEPOINT "}
+			pool := scriptedLockPool(t, d)
+			conn, err := pool.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("取出执行迁移语句的连接失败: %v", err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			plan := samplePlan(t, dataTx)
+			r := &migrationRun{kind: dialect.SQLite, pool: pool, work: conn, logf: nopLogf, plan: plan, opts: Options{Tracks: bothTracks()}}
+			ctx, endCaller := end.start()
+			defer endCaller()
+			r.runCtx = ctx
+			done := make(chan error, 1)
+			go func() {
+				for _, v := range plan.Versions(dialect.SQLite, TrackMain) {
+					if v.Number == dataTx.Number {
+						done <- r.apply(TrackMain, v)
+						return
+					}
+				}
+				done <- fmt.Errorf("计划里没有版本 %d", dataTx.Number)
+			}()
+			awaitBlocked(t, d)
+			endCaller()
+			assertCallerEnded(t, awaitError(t, done), end, "执行main 轨道的版本 3（backfill）",
+				"数据库返回的错误：建立保存点 dbschema_sp1 失败: "+end.want.Error())
+			if executed := d.statements(); d.cancelledCalls() != 0 || len(executed) != 1 {
+				t.Errorf("建立保存点被取消之后执行的语句 = %q, want 只有建立保存点这一条", executed)
+			}
+		})
+	}
+}
+
+// TestGuardEvaluationCancelledByCaller 是执行版本时求值守卫的查询被中断时的归类。守卫在每条语句执行之前求值，它的查询
+// 出错与语句本身出错按同一个规则归类：
+//   - 保活语句出过错（迁移锁丢失）时按迁移锁丢失归类；
+//   - 调用方取消上下文，或者调用方给定的期限已到时按调用方取消归类：错误包装上下文的错误，写明正在执行的语句与数据库
+//     返回的错误，不是 ErrStatementBlocked。数据库返回的错误是驱动对取消的说明时（openGauss）说明写在括号里，括号后面
+//     带着上下文的错误；驱动原样返回上下文的错误时，求值守卫失败的错误包装它并以它的文本结尾，错误的末尾没有重复写出它；
+//   - 上下文没有结束、迁移锁没有丢失时，错误写明求值守卫失败并包装它。
+//
+// 守卫查询被中断时它所在的语句没有下发，PostgreSQL 系上版本的事务回滚，上下文结束之后不执行语句。
+func TestGuardEvaluationCancelledByCaller(t *testing.T) {
+	const guard = "SELECT 1 FROM information_schema.columns"
+	// 版本 2 只有一条语句，它处在 hasColumn 守卫之内。
+	plan, err := NewPlan(fstest.MapFS{
+		scriptPath("postgres", TrackMain, 1, "init"):   &fstest.MapFile{Data: []byte(script("true", "CREATE TABLE sample_tokens (id INTEGER PRIMARY KEY)"))},
+		scriptPath("postgres", TrackMain, 2, "change"): &fstest.MapFile{Data: []byte(script("true", "{{- if not (hasColumn \"sample_tokens\" \"expired_at\")}}\nALTER TABLE sample_tokens ADD COLUMN expired_at TIMESTAMP\n{{- end }}"))},
+	}, nil)
+	if err != nil {
+		t.Fatalf("构造计划失败: %v", err)
+	}
+	version := plan.Versions(dialect.PostgreSQL, TrackMain)[1]
+	step := fmt.Sprintf("执行%s 轨道的版本 %d（%s）的第 1 条语句", version.Track, version.Number, version.Name)
+	// work 给出执行版本 2 用的执行器：语句都落在脚本驱动 d 的一条连接上。
+	work := func(t *testing.T, kind dialect.Kind, d *lockScriptDriver) (*migrationRun, *sql.Conn) {
+		t.Helper()
+		pool := scriptedLockPool(t, d)
+		conn, err := pool.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("取出执行迁移语句的连接失败: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		r := &migrationRun{
+			kind: kind, pool: pool, work: conn, logf: nopLogf, sameDatabase: true,
+			opts: Options{Tracks: bothTracks(), StatementWait: 30 * time.Second},
+		}
+		return r, conn
+	}
+	// guardFailure 给出第 1 条语句的守卫查询以 guardErr 出错时「求值守卫失败」的错误文本。
+	guardFailure := func(t *testing.T, kind dialect.Kind, guardErr error) string {
+		t.Helper()
+		d := &lockScriptDriver{}
+		d.setFailure(guard, guardErr)
+		_, conn := work(t, kind, d)
+		_, failure := version.Script.render(0, &guardQueries{kind: kind, q: conn, ctx: context.Background()})
+		if failure == nil {
+			t.Fatalf("守卫查询出错时求值守卫没有报错")
+		}
+		return failure.Error()
+	}
+	// assertInterrupted 核对守卫查询被中断之后没有下发语句，版本的事务已经回滚，上下文结束之后没有再执行语句。
+	assertInterrupted := func(t *testing.T, d *lockScriptDriver) {
+		t.Helper()
+		executed := d.statements()
+		if hasPrefix(executed, "ALTER TABLE") || hasPrefix(executed, "CREATE INDEX") {
+			t.Errorf("守卫查询被中断之后仍然下发了语句：%q", executed)
+		}
+		if !slices.Contains(executed, "ROLLBACK") {
+			t.Errorf("守卫查询被中断之后版本的事务没有回滚：%q", executed)
+		}
+		if n := d.cancelledCalls(); n != 0 {
+			t.Errorf("上下文结束之后又执行了 %d 条语句：%q", n, executed)
+		}
+	}
+
+	cancelled := errors.New("canceling statement due to user request")
+	for _, c := range []struct {
+		name string
+		kind dialect.Kind
+		// guardErr 是守卫查询在上下文结束之后返回的错误，nil 表示驱动原样返回上下文的错误。
+		guardErr error
+		// described 表示数据库返回的错误是驱动对取消的说明，不包装上下文的错误。
+		described bool
+	}{
+		{"驱动原样返回上下文的错误", dialect.PostgreSQL, nil, false},
+		{"驱动返回它对取消的说明", dialect.OpenGauss, cancelled, true},
+	} {
+		for _, end := range callerEnds {
+			t.Run(c.name+"，"+end.name, func(t *testing.T) {
+				d := &lockScriptDriver{entered: make(chan struct{}, 1), blockOn: guard, blockErr: c.guardErr}
+				r, _ := work(t, c.kind, d)
+				ctx, endCaller := end.start()
+				defer endCaller()
+				r.runCtx = ctx
+				done := make(chan error, 1)
+				go func() { done <- r.apply(TrackMain, version) }()
+				awaitBlocked(t, d)
+				endCaller()
+				got := awaitError(t, done)
+				for _, absent := range []error{ErrLockLost, ErrStatementBlocked} {
+					if errors.Is(got, absent) {
+						t.Errorf("报错 %v 被归入了 %v", got, absent)
+					}
+				}
+				detail := c.guardErr
+				if detail == nil {
+					detail = end.want
+				}
+				want := step + "时" + end.what + "（数据库返回的错误：" + guardFailure(t, c.kind, detail) + "）"
+				if c.described {
+					want += ": " + end.want.Error()
+				}
+				if !errors.Is(got, end.want) || got.Error() != want {
+					t.Fatalf("报错 = %q, want %q", got, want)
+				}
+				assertInterrupted(t, d)
+			})
+		}
+	}
+	t.Run("迁移锁丢失", func(t *testing.T) {
+		d := &lockScriptDriver{entered: make(chan struct{}, 1), blockOn: guard}
+		r, _ := work(t, dialect.PostgreSQL, d)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r.runCtx = ctx
+		r.lock = &migrationLock{}
+		done := make(chan error, 1)
+		go func() { done <- r.apply(TrackMain, version) }()
+		awaitBlocked(t, d)
+		// 保活语句出错：执行器取消自己的上下文，正在求值的守卫查询随之停止。
+		r.lock.mu.Lock()
+		r.lock.lostErr = errors.New("在持有迁移锁的连接上执行 \"SELECT 1\" 失败: 连接已被关闭")
+		r.lock.mu.Unlock()
+		cancel()
+		got := awaitError(t, done)
+		want := "迁移锁在迁移期间丢失：" + step + "时保活语句出错（在持有迁移锁的连接上执行 \"SELECT 1\" 失败: 连接已被关闭），迁移已经中止"
+		if !errors.Is(got, ErrLockLost) || got.Error() != want {
+			t.Fatalf("报错 = %q, want 包装 ErrLockLost 的 %q", got, want)
+		}
+		if errors.Is(got, context.Canceled) {
+			t.Errorf("迁移锁丢失时取消上下文的是执行器自己，报错 %v 却被归入了调用方取消", got)
+		}
+		assertInterrupted(t, d)
+	})
+	t.Run("上下文没有结束", func(t *testing.T) {
+		cause := errors.New("模拟的守卫查询出错")
+		d := &lockScriptDriver{}
+		d.setFailure(guard, cause)
+		r, _ := work(t, dialect.PostgreSQL, d)
+		r.runCtx = context.Background()
+		got := r.apply(TrackMain, version)
+		want := fmt.Sprintf("%s 轨道的版本 %d（%s）的第 1 条语句求值守卫失败: %s", version.Track, version.Number, version.Name, guardFailure(t, dialect.PostgreSQL, cause))
+		if !errors.Is(got, cause) || got.Error() != want {
+			t.Fatalf("报错 = %q, want 写明求值守卫失败并包装守卫查询的错误 %q", got, want)
+		}
+		assertInterrupted(t, d)
+	})
 }

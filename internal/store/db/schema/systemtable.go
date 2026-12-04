@@ -75,17 +75,19 @@ var migrationsTableDDL = map[dialect.Kind]string{
 )`,
 }
 
-// ensureMigrationsTable 确认系统表不存在时才建出它。调用方已经持有迁移锁，并发启动的副本不会同时建表。
-func ensureMigrationsTable(ctx context.Context, x execer, guards *guardQueries) error {
+// ensureMigrationsTable 确认系统表不存在时才建出它。调用方已经持有迁移锁，并发启动的副本不会同时建表。failed 把
+// 一个步骤的出错写成错误：第一个实参说明这个步骤（确认系统表是否存在，或者建系统表），第二个实参是这个步骤里出错的
+// 语句返回的错误。
+func ensureMigrationsTable(ctx context.Context, x execer, guards *guardQueries, failed func(step string, err error) error) error {
 	exists, err := guards.HasTable(MigrationsTable)
 	if err != nil {
-		return fmt.Errorf("确认系统表 %s 是否存在失败: %w", MigrationsTable, err)
+		return failed("确认系统表 "+MigrationsTable+" 是否存在", err)
 	}
 	if exists {
 		return nil
 	}
 	if _, err := x.ExecContext(ctx, migrationsTableDDL[guards.kind]); err != nil {
-		return fmt.Errorf("建系统表 %s 失败: %w", MigrationsTable, err)
+		return failed("建系统表 "+MigrationsTable, err)
 	}
 	return nil
 }
@@ -112,16 +114,26 @@ func rollbackSafeValue(kind dialect.Kind, safe bool) any {
 	return int64(0)
 }
 
-// insertRow 把一行版本记录写进版本表。
+// versionRowStep 给出写入一行版本记录这个步骤的说明。
+func versionRowStep(track Track, row rowValue) string {
+	return fmt.Sprintf("写入轨道 %s 的版本 %d（%s）的版本行", track, row.version, row.name)
+}
+
+// insertRow 把一行版本记录写进版本表，出错时错误写明是哪一行。
 func insertRow(ctx context.Context, x execer, kind dialect.Kind, track Track, row rowValue) error {
+	if err := insertVersionRow(ctx, x, kind, track, row); err != nil {
+		return fmt.Errorf("%s失败: %w", versionRowStep(track, row), err)
+	}
+	return nil
+}
+
+// insertVersionRow 执行写入一行版本记录的语句，返回数据库的错误。
+func insertVersionRow(ctx context.Context, x execer, kind dialect.Kind, track Track, row rowValue) error {
 	_, err := x.ExecContext(ctx,
 		"INSERT INTO "+MigrationsTable+" (track, version, name, checksum, rollback_safe, applied_at, execution_ms) VALUES ("+
 			placeholders(kind, 7, ", ")+")",
 		string(track), row.version, row.name, row.checksum, rollbackSafeValue(kind, row.rollbackSafe), row.appliedAt, row.executionMs)
-	if err != nil {
-		return fmt.Errorf("写入轨道 %s 的版本 %d（%s）的版本行失败: %w", track, row.version, row.name, err)
-	}
-	return nil
+	return err
 }
 
 // boolValue 从 rollback_safe 列读出布尔值。各库的驱动给出的类型不同：PostgreSQL 系是布尔值，SQLite 与

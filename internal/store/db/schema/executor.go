@@ -33,7 +33,9 @@ type Options struct {
 	// MainDB 是主库的句柄，供独立部署的日志库上日志库轨道的 Go 迁移经 Context 的 MainDB 只读主库。日志库与
 	// 主库在同一个库上时（Tracks 含 TrackMain），Context 的 MainDB 给出的是执行迁移语句的专用句柄，不使用它。
 	MainDB *dbstore.Handle
-	// LockWait 是等迁移锁的上限，零值取 DefaultLockWait。到点时启动失败，错误包装 ErrLockHeld。
+	// LockWait 是等迁移锁的上限，零值取 DefaultLockWait。到点时启动失败，错误包装 ErrLockHeld；调用方取消 ctx
+	// 或者调用方给定的期限已到时迁移在等迁移锁期间被取消，错误包装 ctx 的错误（SQLite 上取写锁的等待不随取消
+	// 中断，到点时的错误仍是 ErrLockHeld）。
 	LockWait time.Duration
 	// StatementWait 是迁移语句的等锁上限，零值取 DefaultStatementWait。
 	StatementWait time.Duration
@@ -117,9 +119,10 @@ func (o *Options) validate() error {
 //  5. 收尾：释放迁移锁，复原连接上的设置。
 //
 // 执行器不做任何自动修复。返回的错误里，等迁移锁到期的包装 ErrLockHeld，迁移锁在迁移期间丢失的包装
-// ErrLockLost，迁移语句在等锁上限之内没有拿到锁的包装 ErrStatementBlocked，执行版本时语句因调用方取消 ctx
-// 或者调用方给定的期限已到而失败的包装 ctx 的错误（context.Canceled 或 context.DeadlineExceeded），被拒绝的
-// 包装 ErrChecksumMismatch、ErrNameMismatch 或 ErrUnknownVersion。
+// ErrLockLost，迁移语句在等锁上限之内没有拿到锁的包装 ErrStatementBlocked，被拒绝的包装 ErrChecksumMismatch、
+// ErrNameMismatch 或 ErrUnknownVersion。调用方取消 ctx 或者调用方给定的期限已到时，正在执行的那一步出错，错误包装
+// ctx 的错误（context.Canceled 或 context.DeadlineExceeded）并写明被取消的步骤：等迁移锁期间被取消时不按
+// ErrLockHeld 报告（SQLite 上取写锁的等待不随取消中断，到点时仍按 ErrLockHeld 报告）。
 func Run(ctx context.Context, plan *Plan, target *dbstore.Handle, opts Options) error {
 	if target == nil {
 		return ErrNoHandle
@@ -231,16 +234,17 @@ func (r *migrationRun) discardWork() {
 	_ = r.work.Raw(func(any) error { return driver.ErrBadConn })
 }
 
-// pinWorkConn 取出执行迁移语句的连接，在它上面设置迁移语句的等锁上限。
+// pinWorkConn 取出执行迁移语句的连接，在它上面设置迁移语句的等锁上限。这是取到迁移锁之后的第一个步骤：各条
+// 语句的出错经 stepFailure 归类，调用方取消了这次迁移时按调用方取消报告。
 func (r *migrationRun) pinWorkConn() error {
 	conn, err := r.pool.Conn(r.runCtx)
 	if err != nil {
-		return fmt.Errorf("取出执行迁移语句的连接失败: %w", err)
+		return r.stepFailure("取出执行迁移语句的连接", err)
 	}
 	r.work = conn
 	set := func(statement string) error {
 		if _, err := conn.ExecContext(r.runCtx, statement); err != nil {
-			return fmt.Errorf("在执行迁移语句的连接上设置等锁上限（%s）失败: %w", statement, err)
+			return r.stepFailure(fmt.Sprintf("在执行迁移语句的连接上设置等锁上限（%s）", statement), err)
 		}
 		return nil
 	}
@@ -259,7 +263,7 @@ func (r *migrationRun) pinWorkConn() error {
 		}
 		if err := conn.QueryRowContext(r.runCtx, "SELECT pg_backend_pid()").Scan(&r.blockerPID); err != nil {
 			r.discardWork()
-			return fmt.Errorf("读取执行迁移语句的连接的会话号失败: %w", err)
+			return r.stepFailure("读取执行迁移语句的连接的会话号", err)
 		}
 	case r.kind == dialect.MySQL:
 		// 等元数据锁的上限是 StatementWait，等行锁的上限是较长的 mysqlRowLockWait；两个都是会话级设置，收尾时
@@ -275,19 +279,19 @@ func (r *migrationRun) pinWorkConn() error {
 		}
 		if err := conn.QueryRowContext(r.runCtx, "SELECT CONNECTION_ID()").Scan(&r.connID); err != nil {
 			r.discardWork()
-			return fmt.Errorf("读取执行迁移语句的 MySQL 连接号失败: %w", err)
+			return r.stepFailure("读取执行迁移语句的 MySQL 连接号", err)
 		}
 	case r.kind == dialect.Dameng:
 		var schema string
 		if err := conn.QueryRowContext(r.runCtx, "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL").Scan(&schema); err != nil {
 			r.discardWork()
-			return fmt.Errorf("读取达梦当前模式名失败: %w", err)
+			return r.stepFailure("读取达梦当前模式名", err)
 		}
 		r.schema = strings.TrimSpace(schema)
 		var original string
 		if err := conn.QueryRowContext(r.runCtx, "SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME') FROM DUAL").Scan(&original); err != nil {
 			r.discardWork()
-			return fmt.Errorf("读取达梦 DDL_WAIT_TIME 的取值失败: %w", err)
+			return r.stepFailure("读取达梦 DDL_WAIT_TIME 的取值", err)
 		}
 		r.workResets = []string{fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', %s)", strings.TrimSpace(original))}
 		if err := set(fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', %d)", waitSeconds)); err != nil {
@@ -330,16 +334,16 @@ func (r *migrationRun) runSQLite(ctx context.Context) (err error) {
 	}
 	conn, err := r.pool.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("取出持有 SQLite 写锁的连接失败: %w", err)
+		return stepError(ctx, "取出持有 SQLite 写锁的连接", err)
 	}
 	var previous int64
 	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&previous); err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("读取 SQLite 连接的 busy_timeout 失败: %w", err)
+		return stepError(ctx, "读取 SQLite 连接的 busy_timeout", err)
 	}
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", r.opts.LockWait.Milliseconds())); err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("设置 SQLite 连接的 busy_timeout 失败: %w", err)
+		return stepError(ctx, "设置 SQLite 连接的 busy_timeout", err)
 	}
 	// 连接已经关闭时（执行迁移语句时驱动报告它不可再用）busy_timeout 随连接一起消失，不需要复原。
 	restore := func() {
@@ -356,7 +360,7 @@ func (r *migrationRun) runSQLite(ctx context.Context) (err error) {
 		if dbstore.IsLockWaitTimeout(r.kind, err) {
 			err = fmt.Errorf("%w，已等待 %d 秒：另一个进程正在迁移这个库", ErrLockHeld, int64(math.Ceil(r.opts.LockWait.Seconds())))
 		} else {
-			err = fmt.Errorf("取 SQLite 的写锁失败: %w", err)
+			err = stepError(ctx, "取 SQLite 的写锁", err)
 		}
 		restore()
 		return err
@@ -415,7 +419,7 @@ func (r *migrationRun) observe(track Track, v Version, index int, text string) {
 func (r *migrationRun) migrate() error {
 	auto := r.autocommitUnit()
 	guards := &guardQueries{kind: r.kind, q: auto.q, ctx: r.runCtx, schema: r.schema}
-	if err := ensureMigrationsTable(r.runCtx, auto.ex, guards); err != nil {
+	if err := ensureMigrationsTable(r.runCtx, auto.ex, guards, r.stepFailure); err != nil {
 		return err
 	}
 	for _, track := range r.opts.Tracks {
@@ -443,8 +447,9 @@ func (r *migrationRun) processTrack(track Track) error {
 			// 日志库与主库同库：两条轨道共用主库轨道的结论。
 			legacy = *r.mainLegacy
 		default:
-			if legacy, err = r.judgeLegacy(track); err != nil {
-				return err
+			legacy, err = r.judgeLegacy(track)
+			if err != nil {
+				return r.stepFailure(fmt.Sprintf("判定 %s 轨道是全新库还是存量库", track), err)
 			}
 		}
 		if legacy {
@@ -484,13 +489,15 @@ func (r *migrationRun) processTrack(track Track) error {
 	return nil
 }
 
-// readApplied 在执行迁移语句的连接上读出一条轨道的全部版本行，按版本号从小到大。
+// readApplied 在执行迁移语句的连接上读出一条轨道的全部版本行，按版本号从小到大。这是取到迁移锁之后、执行版本
+// 之前的步骤：出错经 stepFailure 归类。
 func (r *migrationRun) readApplied(track Track) ([]Applied, error) {
+	step := fmt.Sprintf("读取轨道 %s 的版本行", track)
 	rows, err := r.work.QueryContext(r.runCtx,
 		"SELECT version, name, checksum, rollback_safe FROM "+MigrationsTable+" WHERE track = "+placeholders(r.kind, 1, "")+" ORDER BY version",
 		string(track))
 	if err != nil {
-		return nil, fmt.Errorf("读取轨道 %s 的版本行失败: %w", track, err)
+		return nil, r.stepFailure(step, err)
 	}
 	defer rows.Close()
 	var applied []Applied
@@ -500,25 +507,21 @@ func (r *migrationRun) readApplied(track Track) ([]Applied, error) {
 			safe boolValue
 		)
 		if err := rows.Scan(&row.Version, &row.Name, &row.Checksum, &safe); err != nil {
-			return nil, fmt.Errorf("读取轨道 %s 的版本行失败: %w", track, err)
+			return nil, r.stepFailure(step, err)
 		}
 		row.RollbackSafe = bool(safe)
 		applied = append(applied, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("读取轨道 %s 的版本行失败: %w", track, err)
+		return nil, r.stepFailure(step, err)
 	}
 	return applied, nil
 }
 
-// judgeLegacy 按应用表判断目标库是全新库还是存量库。
+// judgeLegacy 按应用表判断目标库是全新库还是存量库：出错时返回守卫查询的错误，由调用方归类。
 func (r *migrationRun) judgeLegacy(track Track) (bool, error) {
 	guards := &guardQueries{kind: r.kind, q: r.work, ctx: r.runCtx, schema: r.schema}
-	legacy, err := judgeLegacy(r.opts.AppTables, guards.HasTable)
-	if err != nil {
-		return false, fmt.Errorf("判定 %s 轨道是全新库还是存量库失败: %w", track, err)
-	}
-	return legacy, nil
+	return judgeLegacy(r.opts.AppTables, guards.HasTable)
 }
 
 // noteUnmatchedMarkers 对没有对应数据版本的旧标记各记一条日志。调用方给出的标记是主库 options 表里的全部
@@ -543,8 +546,8 @@ func (r *migrationRun) writeBaseline(track Track, versions []Version) error {
 	}
 	return r.inRecordUnit(func(x execer) error {
 		for _, row := range rows {
-			if err := insertRow(r.runCtx, x, r.kind, track, row); err != nil {
-				return err
+			if err := insertVersionRow(r.runCtx, x, r.kind, track, row); err != nil {
+				return r.stepFailure(versionRowStep(track, row), err)
 			}
 		}
 		return nil
@@ -558,6 +561,9 @@ func (r *migrationRun) inRecordUnit(fn func(execer) error, what string) error {
 	}
 	u, err := r.beginTx()
 	if err != nil {
+		if ended := r.stepEnded("写入"+what, err); ended != nil {
+			return ended
+		}
 		return err
 	}
 	if err := fn(u.ex); err != nil {
@@ -571,10 +577,9 @@ func (r *migrationRun) inRecordUnit(fn func(execer) error, what string) error {
 
 // recordApplied 把一个没有执行、直接记为已应用的版本写入版本表；reason 写进进度日志。
 func (r *migrationRun) recordApplied(track Track, v Version, reason string) error {
-	if err := insertRow(r.runCtx, r.work, r.kind, track, rowValue{
-		version: v.Number, name: v.Name, checksum: v.Checksum, rollbackSafe: v.RollbackSafe, appliedAt: time.Now().Unix(),
-	}); err != nil {
-		return err
+	row := rowValue{version: v.Number, name: v.Name, checksum: v.Checksum, rollbackSafe: v.RollbackSafe, appliedAt: time.Now().Unix()}
+	if err := insertVersionRow(r.runCtx, r.work, r.kind, track, row); err != nil {
+		return r.stepFailure(versionRowStep(track, row), err)
 	}
 	r.logf("迁移：%s 轨道的版本 %d（%s）不执行，直接记为已应用（%s）", track, v.Number, v.Name, reason)
 	return nil
@@ -614,7 +619,8 @@ func versionRow(v Version, started time.Time) rowValue {
 //
 // PostgreSQL、openGauss、金仓、SQLite 上，一个版本的全部语句与记录它的版本行在同一个事务里执行（SQLite
 // 上是外层写事务），出错即回滚。MySQL 与达梦的 DDL 不随事务回滚，所以逐条执行，版本行在这个版本全部
-// 执行完之后写入。守卫在每条语句执行之前求值，渲染之后只剩空白或注释的语句不下发。
+// 执行完之后写入。守卫在每条语句执行之前求值，渲染之后只剩空白或注释的语句不下发。求值守卫的查询与语句本身
+// 出错时按同一个规则归类：迁移锁丢失、调用方结束了这次迁移时先按这两种情形归类，其余出错写明求值守卫失败。
 func (r *migrationRun) applyScript(track Track, v Version, started time.Time) error {
 	transactional := isPostgresFamily(r.kind)
 	u := r.autocommitUnit()
@@ -636,7 +642,11 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) er
 	for i := range v.Script.Statements() {
 		text, err := v.Script.render(i, guards)
 		if err != nil {
-			return fmt.Errorf("%s 轨道的版本 %d（%s）的第 %d 条语句求值守卫失败: %w", track, v.Number, v.Name, i+1, err)
+			where := fmt.Sprintf("%s 轨道的版本 %d（%s）的第 %d 条语句", track, v.Number, v.Name, i+1)
+			if ended := r.stepEnded("执行"+where, err); ended != nil {
+				return ended
+			}
+			return fmt.Errorf("%s求值守卫失败: %w", where, err)
 		}
 		if text == "" {
 			continue
@@ -681,7 +691,7 @@ func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) er
 	if r.kind == dialect.SQLite {
 		var err error
 		if u, err = r.savepointUnit(); err != nil {
-			return err
+			return r.statementFailure(track, v, 0, "", err, "")
 		}
 	} else {
 		var err error
@@ -729,13 +739,12 @@ func (r *migrationRun) statementFailure(track Track, v Version, index int, text 
 	if index > 0 {
 		where += fmt.Sprintf("的第 %d 条语句", index)
 	}
-	if r.lock != nil {
-		if lost := r.lock.lost(); lost != nil {
-			return fmt.Errorf("%w：执行%s时保活语句出错（%v），迁移已经中止", ErrLockLost, where, lost)
-		}
+	var notes []string
+	if index > 0 {
+		notes = []string{"语句：" + preview(text)}
 	}
-	if cause := r.runCtx.Err(); cause != nil {
-		return callerCancelled(where, index, text, err, cause)
+	if ended := r.stepEnded("执行"+where, err, notes...); ended != nil {
+		return ended
 	}
 	if dbstore.IsLockWaitTimeout(r.kind, err) {
 		what := fmt.Sprintf("语句在 %s 的等锁上限之内没有拿到锁", r.opts.StatementWait)
@@ -761,25 +770,108 @@ func (r *migrationRun) statementFailure(track Track, v Version, index int, text 
 	return fmt.Errorf("执行%s失败: %w", where, err)
 }
 
-// callerCancelled 给出调用方取消了这次迁移时的错误：where 说明出错的版本与语句，index 与 text 是出错语句在脚本里
-// 的序号与文本（没有语句时序号为 0），err 是数据库对被打断的语句返回的错误，cause 是执行器上下文的错误。错误包装
-// cause：调用方取消上下文时是 context.Canceled，调用方给定的期限已到时是 context.DeadlineExceeded。
-func callerCancelled(where string, index int, text string, err, cause error) error {
+// stepFailure 把取到迁移锁之后、执行版本之前的一个步骤的出错归类：step 说明这个步骤，err 是这个步骤里出错的语句
+// 返回的错误。迁移锁丢失时按迁移锁丢失归类，调用方取消了这次迁移时按调用方取消归类，其余情况错误写明步骤并包装 err。
+func (r *migrationRun) stepFailure(step string, err error) error {
+	if ended := r.stepEnded(step, err); ended != nil {
+		return ended
+	}
+	return fmt.Errorf("%s失败: %w", step, err)
+}
+
+// stepEnded 给出步骤 step 被打断时的错误，err 是这个步骤的出错，notes 是写在错误里的其它细节（出错语句的文本）。
+// 迁移锁丢失时取消上下文的是执行器自己，这一种按迁移锁丢失归类，先于调用方取消判断；调用方的上下文已经结束时按
+// 调用方取消归类。两种情形都没有时返回 nil。
+func (r *migrationRun) stepEnded(step string, err error, notes ...string) error {
+	if lost := r.lockLost(); lost != nil {
+		return fmt.Errorf("%w：%s时保活语句出错（%v），迁移已经中止", ErrLockLost, step, lost)
+	}
+	return callerEnded(r.runCtx, step, err, notes...)
+}
+
+// lockLost 给出保活语句记录下的错误：迁移锁在迁移期间丢失。执行器还没有持有迁移锁（取锁之前出错的步骤）、或者
+// 保活没有出错时返回 nil。
+func (r *migrationRun) lockLost() error {
+	if r.lock == nil {
+		return nil
+	}
+	return r.lock.lost()
+}
+
+// stepError 给出一个步骤出错时的错误：step 说明这个步骤，err 是这个步骤里出错的语句返回的错误。调用方的上下文已经
+// 结束时按调用方取消归类，否则错误写明步骤并包装 err。
+func stepError(ctx context.Context, step string, err error) error {
+	if ended := callerEnded(ctx, step, err); ended != nil {
+		return ended
+	}
+	return fmt.Errorf("%s失败: %w", step, err)
+}
+
+// stepEnded 与 stepError 的归类相同，用在 err 已经写明步骤的场合：调用方的上下文没有结束时原样返回 err。
+func stepEnded(ctx context.Context, step string, err error) error {
+	if ended := callerEnded(ctx, step, err); ended != nil {
+		return ended
+	}
+	return err
+}
+
+// callerEnded 在调用方的上下文 ctx 已经结束时给出按调用方取消归类的错误：step 说明被取消的步骤，err 是被打断的步骤
+// 返回的错误（没有出错的语句时为 nil），notes 是写在错误里的其它细节。上下文没有结束时返回 nil。
+func callerEnded(ctx context.Context, step string, err error, notes ...string) error {
+	return callerEndedAt(ctx.Err(), step, err, notes...)
+}
+
+// callerEndedAt 给出调用方在 cause 这一刻已经结束这次迁移时的错误：cause 是那一刻的上下文错误，为 nil 时返回 nil。
+// 出错的语句与归类之间还隔着别的步骤（例如复原连接上的设置）时，调用方把语句返回时的 ctx.Err() 记下来传进来，
+// 归类以那一刻为准。
+func callerEndedAt(cause error, step string, err error, notes ...string) error {
+	if cause == nil {
+		return nil
+	}
+	return callerCancelled(step, err, cause, notes...)
+}
+
+// callerCancelled 给出调用方结束了这次迁移时的错误：step 说明被取消的步骤，err 是数据库对被打断的步骤返回的错误
+// （没有时为 nil），cause 是上下文的错误，notes 是写在错误里的其它细节（出错语句的文本）。错误包装 cause：调用方
+// 取消上下文时是 context.Canceled，调用方给定的期限已到时是 context.DeadlineExceeded。
+//
+// 数据库返回的错误不带上下文错误之外的内容时不写出（见 errorDetail），其余情况写出它的文本。它不包装上下文的错误时
+// 写在说明里，错误以上下文的错误结尾。它包装了上下文的错误时（Go 迁移给上下文错误加上了说明，或者 PostgreSQL 的驱动
+// 在期限已到时返回「timeout: context deadline exceeded」），返回的错误包装这个数据库返回的错误，上下文的错误在文本里
+// 只出现一次：数据库返回的错误的文本里有它时说明里只写数据库返回的错误；没有时（自定义的错误类型）补在说明的后面。
+func callerCancelled(step string, err, cause error, notes ...string) error {
 	what := "这次迁移被调用方取消"
 	if errors.Is(cause, context.DeadlineExceeded) {
 		what = "调用方给定的期限已到，这次迁移被取消"
 	}
-	var detail []string
-	if index > 0 {
-		detail = append(detail, "语句："+preview(text))
+	detail := errorDetail(err, cause)
+	if detail != "" {
+		if errors.Is(err, cause) {
+			leading := ""
+			if len(notes) > 0 {
+				leading = strings.Join(notes, "；") + "；"
+			}
+			if strings.Contains(err.Error(), cause.Error()) {
+				return fmt.Errorf("%s时%s（%s数据库返回的错误：%w）", step, what, leading, err)
+			}
+			return fmt.Errorf("%s时%s（%s数据库返回的错误：%v）: %w", step, what, leading, err, cause)
+		}
+		notes = append(slices.Clone(notes), detail)
 	}
-	// 数据库对被打断的语句返回的错误就是上下文的错误时，它已经写在错误的末尾，不重复写出。
-	if !errors.Is(err, cause) {
-		detail = append(detail, fmt.Sprintf("数据库返回的错误：%v", err))
+	note := ""
+	if len(notes) > 0 {
+		note = "（" + strings.Join(notes, "；") + "）"
 	}
-	notes := ""
-	if len(detail) > 0 {
-		notes = "（" + strings.Join(detail, "；") + "）"
+	return fmt.Errorf("%s时%s%s: %w", step, what, note, cause)
+}
+
+// errorDetail 给出要写进「调用方取消」的错误里的数据库错误。err 不带上下文错误 cause 之外的内容时返回空串：它就是
+// 上下文的错误，或者两者的文本相同，错误的末尾已经写着它。其余情况给出「数据库返回的错误：」与错误的文本：驱动给
+// 取消加上的说明（例如 openGauss 的「canceling statement due to user request」）、Go 迁移给上下文错误加上的说明，都从
+// 这里带出来。
+func errorDetail(err, cause error) string {
+	if err == nil || err == cause || err.Error() == cause.Error() {
+		return ""
 	}
-	return fmt.Errorf("执行%s时%s%s: %w", where, what, notes, cause)
+	return "数据库返回的错误：" + err.Error()
 }

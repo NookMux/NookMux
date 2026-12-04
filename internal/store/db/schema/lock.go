@@ -88,6 +88,13 @@ func quoteName(name string) string {
 // logFunc 接收执行器的进度日志与提示日志。
 type logFunc func(format string, args ...any)
 
+// stepWaitLock 与 stepLockSettings 是取迁移锁的两个阶段在「调用方取消」的错误里的说明：等迁移锁是设置等待上限与执行
+// 取锁语句，设置持有迁移锁的连接是取到锁之后确认持有者、设置会话参数。
+const (
+	stepWaitLock     = "等迁移锁"
+	stepLockSettings = "设置持有迁移锁的连接"
+)
+
 // lockSettings 是取一次迁移锁用的设置。
 type lockSettings struct {
 	// wait 是取锁的等待上限。
@@ -134,11 +141,16 @@ type migrationLock struct {
 // 之后在这条连接上设置保活用的空闲超时并启动保活：保活语句出错时调用 onLost（可以为 nil），之后 Release 返回
 // 包装了 ErrLockLost 的错误。
 //
-// 失败时复原连接上的设置并把它归还连接池；带着锁或者带着无法复原的设置的连接直接丢弃，不回连接池。
+// 取锁的任何一步出错时先看调用方的上下文：上下文已经结束（调用方在等迁移锁期间取消了上下文，或者调用方给定的
+// 期限已到）时按调用方取消归类，错误包装上下文的错误，不按 ErrLockHeld 报告。上下文没有结束时按步骤出错的
+// 原因报告。
+//
+// 失败时复原连接上的设置并把它归还连接池；带着锁或者带着无法复原的设置的连接直接丢弃，不回连接池。复原用
+// 不带取消的上下文执行。
 func acquireMigrationLock(ctx context.Context, pool *sql.DB, kind dialect.Kind, settings lockSettings, logf logFunc, onLost func(error)) (lock *migrationLock, err error) {
 	conn, err := pool.Conn(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("取出持有迁移锁的连接失败: %w", err)
+		return nil, stepError(ctx, "取出持有迁移锁的连接", err)
 	}
 	l := &migrationLock{
 		kind: kind, conn: conn, keepAlive: settings.keepAlive, logf: logf, onLost: onLost,
@@ -184,6 +196,25 @@ func (l *migrationLock) discard() {
 	l.discarded = true
 }
 
+// restore 在持锁连接上用不带取消的上下文执行一条复原语句。调用方的上下文已经结束时不带着它执行复原语句：带着它
+// 执行的复原语句同样被取消，连接上会留下已经设置的会话参数。驱动报告这条连接不可再用、或者这条连接已经被关闭时，
+// 它上面的设置随连接一起消失：丢弃这条连接，复原不报错。
+func (l *migrationLock) restore(statement string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), lockReleaseTimeout)
+	defer cancel()
+	_, err := l.conn.ExecContext(ctx, statement)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, sql.ErrConnDone), errors.Is(err, driver.ErrBadConn):
+		l.discard()
+		return nil
+	default:
+		l.discard()
+		return fmt.Errorf("在持有迁移锁的连接上执行 %q 失败: %w", statement, err)
+	}
+}
+
 // reset 执行持锁连接上的复原语句。
 func (l *migrationLock) reset(ctx context.Context) error {
 	for _, statement := range l.resets {
@@ -213,7 +244,8 @@ func (l *migrationLock) abandon(held bool) error {
 		l.discard()
 		return err
 	}
-	if err := l.conn.Close(); err != nil {
+	// 驱动报告这条连接不可再用之后，database/sql 已经关闭它并且不让它回到连接池。
+	if err := l.conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
 		return fmt.Errorf("归还持有迁移锁的连接失败: %w", err)
 	}
 	return nil
@@ -225,6 +257,10 @@ func (l *migrationLock) abandon(held bool) error {
 // 取锁语句只按它是否出错判断成败，不读取返回值。取到之后在同一条连接上查一次 pg_locks，确认这把锁的
 // 持有者是本会话；然后把 application_name 设成调用方给的标识，把自己的空闲超时设成保活间隔的 3 倍。
 // idle_session_timeout 从 PostgreSQL 14 起才有：参数不存在时不设置，并记一条日志。
+//
+// 取锁语句出错时先撤掉等待上限，再按取锁语句返回那一刻调用方的上下文归类：那一刻上下文已经结束时按调用方取消
+// 归类，之后（撤掉等待上限期间）才结束的不改变归类；没有结束时，等待上限到点的错误按 ErrLockHeld 报告，撤掉等待
+// 上限的报错与它并列返回。
 func (l *migrationLock) acquirePostgres(ctx context.Context, pool *sql.DB, settings lockSettings) (bool, error) {
 	var limit, undo string
 	if l.kind == dialect.OpenGauss {
@@ -235,29 +271,44 @@ func (l *migrationLock) acquirePostgres(ctx context.Context, pool *sql.DB, setti
 		undo = "RESET lock_timeout"
 	}
 	if err := l.exec(ctx, limit); err != nil {
-		return false, err
+		return false, stepEnded(ctx, stepWaitLock, err)
 	}
 	rows, err := l.conn.QueryContext(ctx, fmt.Sprintf("SELECT pg_advisory_lock(%d)", pgAdvisoryKey))
 	if err == nil {
 		err = rows.Close()
 	}
 	if err != nil {
-		if resetErr := l.exec(ctx, undo); resetErr != nil {
-			l.discard()
-			return false, errors.Join(err, resetErr)
+		// 取锁语句返回的那一刻调用方的上下文是否已经结束，决定这一步按谁归类。
+		cause := ctx.Err()
+		// 撤掉等待上限的报错与取锁语句的报错一起给出：调用方已经结束时写在按调用方取消归类的错误里；没有结束时，等待
+		// 到期的错误（包装 ErrLockHeld）或者取锁失败的错误在前，撤掉等待上限的报错在后。
+		var notes []string
+		resetErr := l.restore(undo)
+		if resetErr != nil {
+			notes = []string{resetErr.Error()}
 		}
-		if dbstore.IsLockWaitTimeout(l.kind, err) {
-			return false, l.heldError(ctx, pool, settings)
+		if ended := callerEndedAt(cause, stepWaitLock, err, notes...); ended != nil {
+			return false, ended
 		}
-		return false, fmt.Errorf("取迁移锁失败: %w", err)
+		failure := err
+		switch {
+		case dbstore.IsLockWaitTimeout(l.kind, err):
+			failure = l.heldError(ctx, cause, pool, settings)
+		case resetErr == nil:
+			failure = fmt.Errorf("取迁移锁失败: %w", err)
+		}
+		if resetErr != nil {
+			return false, errors.Join(failure, resetErr)
+		}
+		return false, failure
 	}
 	if err := l.exec(ctx, undo); err != nil {
 		l.discard()
-		return false, err
+		return false, stepEnded(ctx, stepLockSettings, err)
 	}
 	var pid int64
 	if err := l.conn.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-		return true, fmt.Errorf("读取持有迁移锁的连接的会话号失败: %w", err)
+		return true, stepError(ctx, "读取持有迁移锁的连接的会话号", err)
 	}
 	l.identity = fmt.Sprintf("键 %d，会话号 %d", pgAdvisoryKey, pid)
 
@@ -269,11 +320,14 @@ func (l *migrationLock) acquirePostgres(ctx context.Context, pool *sql.DB, setti
 		if err == nil {
 			err = errors.New("没有持有这把锁的行")
 		}
+		if ended := callerEnded(ctx, stepLockSettings, err); ended != nil {
+			return true, ended
+		}
 		return true, fmt.Errorf("%w：%w", ErrLockPooler, err)
 	}
 
 	if err := l.exec(ctx, "SET application_name = '"+quoteName(settings.applicationName)+"'"); err != nil {
-		return true, err
+		return true, stepEnded(ctx, stepLockSettings, err)
 	}
 	// application_name 一经设置就登记它的复原语句：它是否复原不取决于下面有没有设置空闲超时。
 	l.resets = append(l.resets, "RESET application_name")
@@ -300,60 +354,69 @@ func (l *migrationLock) acquirePostgres(ctx context.Context, pool *sql.DB, setti
 		}
 	}
 	if idleErr != nil {
-		return true, fmt.Errorf("设置持有迁移锁的连接的空闲超时失败: %w", idleErr)
+		return true, stepError(ctx, "设置持有迁移锁的连接的空闲超时", idleErr)
 	}
 	return true, nil
 }
 
 // acquireMySQL 是 MySQL 上的取锁步骤，返回是否已经取到锁。GET_LOCK 自带等待秒数：返回 1 表示取到，
-// 0 表示等待到期，NULL 与其它取值都是错误。
+// 0 表示等待到期，NULL 与其它取值都是错误。GET_LOCK 出错时先看调用方的上下文：上下文已经结束时按调用方取消归类。
+// 调用方取消上下文不中断服务端的等待：留在服务端的 GET_LOCK 在取消之后自行结束，不耽误别的会话取锁。
 func (l *migrationLock) acquireMySQL(ctx context.Context, pool *sql.DB, settings lockSettings, seconds int64) (bool, error) {
 	var database sql.NullString
 	if err := l.conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&database); err != nil {
-		return false, fmt.Errorf("读取 MySQL 当前库名失败: %w", err)
+		return false, stepError(ctx, "读取 MySQL 当前库名", err)
 	}
 	l.mysqlName = mysqlLockName(database.String)
 	l.identity = "MySQL 锁名 " + l.mysqlName
 	var got sql.NullInt64
 	if err := l.conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", l.mysqlName, seconds).Scan(&got); err != nil {
+		if ended := callerEnded(ctx, stepWaitLock, err); ended != nil {
+			return false, ended
+		}
 		return false, fmt.Errorf("取迁移锁失败: %w", err)
 	}
 	switch {
 	case !got.Valid:
 		return false, fmt.Errorf("取迁移锁失败：GET_LOCK 返回了 NULL")
 	case got.Int64 == 0:
-		return false, l.heldError(ctx, pool, settings)
+		return false, l.heldError(ctx, ctx.Err(), pool, settings)
 	case got.Int64 != 1:
 		return false, fmt.Errorf("取迁移锁失败：GET_LOCK 返回了 %d", got.Int64)
 	}
 	var connID int64
 	if err := l.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err != nil {
-		return true, fmt.Errorf("读取 MySQL 连接号失败: %w", err)
+		return true, stepError(ctx, "读取 MySQL 连接号", err)
 	}
 	l.identity += fmt.Sprintf("，连接号 %d", connID)
 	l.resets = append(l.resets, "SET SESSION wait_timeout = DEFAULT")
 	if err := l.exec(ctx, fmt.Sprintf("SET SESSION wait_timeout = %d", int64(math.Ceil(settings.idle.Seconds())))); err != nil {
-		return true, fmt.Errorf("设置持有迁移锁的连接的空闲超时失败: %w", err)
+		return true, stepError(ctx, "设置持有迁移锁的连接的空闲超时", err)
 	}
 	return true, nil
 }
 
 // acquireDameng 是达梦上的取锁步骤，返回是否已经取到锁。DBMS_LOCK.REQUEST 自带等待秒数：返回 0 表示取到，
-// 1 表示等待到期，4 表示本会话已经持有这把锁，其它取值都是错误。
+// 1 表示等待到期，4 表示本会话已经持有这把锁，其它取值都是错误。调用方取消上下文不中断 DBMS_LOCK.REQUEST 的
+// 等待：这条语句等到持锁的一方释放或者等待秒数到点才返回，返回时驱动报告这条连接不可再用；上下文已经结束时按
+// 调用方取消归类。
 func (l *migrationLock) acquireDameng(ctx context.Context, pool *sql.DB, settings lockSettings, seconds int64) (bool, error) {
 	var schema string
 	if err := l.conn.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL").Scan(&schema); err != nil {
-		return false, fmt.Errorf("读取达梦当前模式名失败: %w", err)
+		return false, stepError(ctx, "读取达梦当前模式名", err)
 	}
 	schema = strings.TrimSpace(schema)
 	l.damengKey = damengLockKey(schema)
 	var got int64
 	if err := l.conn.QueryRowContext(ctx, "SELECT DBMS_LOCK.REQUEST(?, 6, ?) FROM DUAL", l.damengKey, seconds).Scan(&got); err != nil {
+		if ended := callerEnded(ctx, stepWaitLock, err); ended != nil {
+			return false, ended
+		}
 		return false, fmt.Errorf("取迁移锁失败: %w", err)
 	}
 	switch got {
 	case 1:
-		return false, l.heldError(ctx, pool, settings)
+		return false, l.heldError(ctx, ctx.Err(), pool, settings)
 	case 4:
 		l.discard()
 		return false, fmt.Errorf("取迁移锁失败：本会话已经持有这把迁移锁（键 %d，模式 %s），这条连接已经关闭", l.damengKey, schema)
@@ -363,14 +426,18 @@ func (l *migrationLock) acquireDameng(ctx context.Context, pool *sql.DB, setting
 	}
 	var sessionID string
 	if err := l.conn.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV', 'SID') FROM DUAL").Scan(&sessionID); err != nil {
-		return true, fmt.Errorf("读取达梦会话标识失败: %w", err)
+		return true, stepError(ctx, "读取达梦会话标识", err)
 	}
 	l.identity = fmt.Sprintf("达梦键 %d，模式 %s，会话标识 %s", l.damengKey, schema, sessionID)
 	return true, nil
 }
 
-// heldError 给出等待到期时的错误，并尽量带出持锁会话。
-func (l *migrationLock) heldError(ctx context.Context, pool *sql.DB, settings lockSettings) error {
+// heldError 给出等待到期时的错误，并尽量带出持锁会话。cause 是取锁语句返回那一刻调用方的上下文错误（那时还没有
+// 结束时为 nil）：等待到期与调用方结束上下文同时发生时，那一刻上下文已经结束的按调用方取消归类。
+func (l *migrationLock) heldError(ctx context.Context, cause error, pool *sql.DB, settings lockSettings) error {
+	if ended := callerEndedAt(cause, stepWaitLock, nil); ended != nil {
+		return ended
+	}
 	seconds := int64(math.Ceil(settings.wait.Seconds()))
 	holder := l.describeHolder(ctx, pool)
 	if holder == "" {
