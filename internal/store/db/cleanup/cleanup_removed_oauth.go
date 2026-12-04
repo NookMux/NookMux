@@ -11,6 +11,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// RemovedOAuthTables 是已下线的自定义 OAuth 提供商留下的两张表。DropRemovedOAuthStructure 按这份清单删表；迁移的目标库
+// 不带 Force 做空库检查时按它认出这两张旧表（见 dbmigrate 的 legacyTablesDroppedOrRenamed）。
+var RemovedOAuthTables = []string{"custom_oauth_providers", "user_oauth_bindings"}
+
 // removedOAuthOptionKeys 是 Telegram 登录与 Discord OAuth 留在 options 表里的配置键。
 var removedOAuthOptionKeys = []string{
 	"TelegramOAuthEnabled",
@@ -74,7 +78,7 @@ func DropRemovedOAuthStructure(db *gorm.DB, user any) error {
 		common.SysLog("dropped column users." + column)
 	}
 
-	for _, table := range []string{"custom_oauth_providers", "user_oauth_bindings"} {
+	for _, table := range RemovedOAuthTables {
 		if !migrator.HasTable(table) {
 			continue
 		}

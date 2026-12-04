@@ -6,6 +6,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/i18n"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/db/cleanup"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/storetest"
@@ -100,6 +101,78 @@ func TestLivePremigrateTargetOnLegacyQuotaData(t *testing.T) {
 		if rows := targetRows(t, target.DB, &usedatastore.QuotaData{}); rows != 0 {
 			t.Errorf("带 Force 时就绪之后 quota_data 的行数 = %d，want 0", rows)
 		}
+		requireFreshTargetMain(t, target, target.Kind())
+	})
+}
+
+// openLegacyInstanceTarget 打开当前库充当迁移的目标库，按旧版本实例的样子准备：主库的应用表都在，只有音色表还是旧表
+// minimax_voices，另有已下线 OAuth 的两张表。应用表里没有数据；withRows 为 true 时三张旧表里各有一行数据。
+func openLegacyInstanceTarget(t *testing.T, withRows bool) *dbstore.Handle {
+	t.Helper()
+
+	target := openMainHandleForSeeding(t)
+	storetest.DropAllTables(t, target.DB)
+	if err := target.AutoMigrate(mainModelsBeforeVoiceRename()...); err != nil {
+		t.Fatalf("建旧版本实例的应用表失败: %v", err)
+	}
+	createLegacyTablesDroppedOrRenamed(t, target)
+	if withRows {
+		insertLegacyTableRows(t, target.DB)
+	}
+	return target
+}
+
+// TestLivePremigrateTargetOnLegacyTables 迁移的目标主库是旧版本实例的样子：应用表里没有数据，对账迁移会删除或改名的旧表
+// （旧表 minimax_voices 与已下线 OAuth 的两张表）也在库里。目标主库就绪步骤（readyTargetMainDB）按下面的规则处理：
+//   - 未带 Force、旧表里有数据：空库检查拒绝，错误里写明是这三张旧表里有数据、可以开启强制覆盖；应用表的结构、旧表与
+//     数据原样未动，库里没有版本表；
+//   - 未带 Force、旧表里没有数据：空库检查通过。库里有应用表，全新安装按存量库执行，留下基线行；对账迁移把旧表
+//     minimax_voices 改名为 voices、删除已下线 OAuth 的两张表；
+//   - 带 Force：不检查旧表，应用表删除后全新安装，旧表连同其中的数据保持不动，版本表记录的是全新库。
+func TestLivePremigrateTargetOnLegacyTables(t *testing.T) {
+	storetest.Boot(t)
+	ctx := context.Background()
+
+	t.Run("未带 Force、旧表里有数据", func(t *testing.T) {
+		target := openLegacyInstanceTarget(t, true)
+		armIndexTrigger(t, target.DB, &userstore.User{}, "idx_users_created_at")
+		before := snapshotTarget(t, target.DB, mainDBModels())
+
+		err := readyTargetMainDB(ctx, target, false, targetMainTracks)
+
+		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "custom_oauth_providers", "minimax_voices", "user_oauth_bindings")
+		requireSameSnapshot(t, "未带 Force 的目标主库", before, snapshotTarget(t, target.DB, mainDBModels()))
+		assertLegacyTableRowsKept(t, target.DB)
+		assertNoVersionTable(t, target, dbschema.TrackMain)
+	})
+
+	t.Run("未带 Force、旧表里没有数据", func(t *testing.T) {
+		target := openLegacyInstanceTarget(t, false)
+
+		if err := readyTargetMainDB(ctx, target, false, targetMainTracks); err != nil {
+			t.Fatalf("旧表里没有数据的目标主库应通过空库检查并完成就绪，得到 %v", err)
+		}
+
+		assertVersionRows(t, target, dbschema.TrackMain, target.Kind(),
+			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		if target.Migrator().HasTable(legacyMinimaxVoicesTable) || !target.Migrator().HasTable(voicesTable) {
+			t.Errorf("对账迁移应把旧表 %s 改名为 %s", legacyMinimaxVoicesTable, voicesTable)
+		}
+		for _, table := range dbcleanup.RemovedOAuthTables {
+			if target.Migrator().HasTable(table) {
+				t.Errorf("对账迁移应删除已下线 OAuth 的表 %s", table)
+			}
+		}
+	})
+
+	t.Run("带 Force", func(t *testing.T) {
+		target := openLegacyInstanceTarget(t, true)
+
+		if err := readyTargetMainDB(ctx, target, true, targetMainTracks); err != nil {
+			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
+		}
+
+		assertLegacyTableRowsKept(t, target.DB)
 		requireFreshTargetMain(t, target, target.Kind())
 	})
 }

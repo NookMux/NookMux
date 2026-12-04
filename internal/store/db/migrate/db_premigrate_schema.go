@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/db/cleanup"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 )
 
@@ -46,6 +47,12 @@ func targetMainInstallTracks(targetMainDB *dbstore.Handle, targetType string, ta
 // targetTables 是目标库里属于本应用的表：系统表 schema_migrations 与应用表清单 appTables。目标主库与独立的
 // 目标日志库按同一份清单清空。
 var targetTables = slices.Concat([]string{dbschema.MigrationsTable}, appTables)
+
+// legacyTablesDroppedOrRenamed 是对账迁移会删除或改名的旧表：旧表 minimax_voices（整表改名为 voices，见
+// renameLegacyVoiceTable）与已下线 OAuth 的两张表（见 dbcleanup.DropRemovedOAuthStructure）。不带 Force 的空库检查把它们
+// 算作目标主库里不能有数据的表（见 ensureTargetMainDBEmptyOrForce）：表里有数据时对账迁移会把这些数据改名带走或删除。
+// 它们不属于本应用的表，带 Force 时不在清空之列（targetTables）。
+var legacyTablesDroppedOrRenamed = slices.Concat([]string{legacyMinimaxVoicesTable}, dbcleanup.RemovedOAuthTables)
 
 // dropTargetTables 删除 target 里属于本应用的表（targetTables），不属于本应用的表与视图保持不动；依赖被删除
 // 的应用表的视图与外键不一定保留，PostgreSQL 系上它们随 DROP TABLE … CASCADE 一并删除。带 Force 的目标库在

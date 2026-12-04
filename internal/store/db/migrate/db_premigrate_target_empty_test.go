@@ -74,7 +74,7 @@ func insertTargetRows(t *testing.T, db *gorm.DB, table string, rows ...map[strin
 }
 
 // requireNotEmptyError 断言 err 是 key 指定的「目标库非空」错误，列出的非空表名正好是
-// tables，中英文信息里都带着这些表名。
+// tables，中英文信息里都带着这些表名，并提示可以开启强制覆盖。
 func requireNotEmptyError(t *testing.T, err error, key string, tables ...string) {
 	t.Helper()
 	if err == nil {
@@ -94,11 +94,38 @@ func requireNotEmptyError(t *testing.T, err error, key string, tables ...string)
 	if err := i18n.Init(); err != nil {
 		t.Fatalf("i18n.Init 失败: %v", err)
 	}
-	for lang, label := range map[string]string{i18n.LangZh: "中文", i18n.LangEn: "英文"} {
+	for lang, want := range map[string][2]string{
+		i18n.LangZh: {"中文", "强制覆盖"},
+		i18n.LangEn: {"英文", "Force overwrite"},
+	} {
 		message := notEmpty.TranslateLocalized(lang)
 		if !containsAll(message, tables...) {
-			t.Errorf("%s错误信息应列出全部非空表: %q", label, message)
+			t.Errorf("%s错误信息应列出全部非空表: %q", want[0], message)
 		}
+		if !strings.Contains(message, want[1]) {
+			t.Errorf("%s错误信息应提示可以开启强制覆盖: %q", want[0], message)
+		}
+	}
+}
+
+// TestEnsureTargetMainDBEmptyCountsLegacyTables 非 Force 时目标主库的空库检查覆盖对账迁移会删除或改名的旧表：应用表
+// 都没有数据（这里库里只有旧表）而旧表里有数据，也判为非空，错误里列出有数据的旧表；旧表里没有数据时判为空库。
+// Force 时不检查。
+func TestEnsureTargetMainDBEmptyCountsLegacyTables(t *testing.T) {
+	target := openTargetEmptyTestDB(t, "legacy-tables", func(db *dbstore.Handle) error {
+		createLegacyTablesDroppedOrRenamed(t, db)
+		return nil
+	})
+	ctx := context.Background()
+	if err := ensureTargetMainDBEmptyOrForce(ctx, target, false); err != nil {
+		t.Fatalf("旧表里没有数据的目标主库应判为空库，得到 %v", err)
+	}
+
+	insertLegacyTableRows(t, target)
+	err := ensureTargetMainDBEmptyOrForce(ctx, target, false)
+	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "custom_oauth_providers", "minimax_voices", "user_oauth_bindings")
+	if err := ensureTargetMainDBEmptyOrForce(ctx, target, true); err != nil {
+		t.Errorf("Force 时不检查旧表，得到 %v", err)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/db/cleanup"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
@@ -33,6 +34,8 @@ import (
 //   - 同库判定对 SQLite 源库不做比较，其余源库取不到连接标识时拒绝继续（TestCheckNotSameDB*）；
 //   - 目标库的同库校验覆盖两个源库：目标主库、独立的目标日志库各与源主库和源日志库比较，错误指出的是
 //     实际比较的那两个库（TestTargetChecksCompareBothSources）；
+//   - 不带 Force 的空库检查覆盖对账迁移会删除或改名的旧表：旧表里有数据时在改动之前拒绝，带 Force 时旧表保持不动
+//     （TestReadyTargetMainDBRejectsDataInLegacyTables、TestEnsureTargetMainDBEmptyCountsLegacyTables）；
 //   - 日志数据写入目标主库所在的库时，目标主库全新安装执行主库轨道与日志库轨道；迁移日志而日志目标库的连接串
 //     无法识别或类型与目标主库不同时返回错误（TestTargetMainInstallTracksWithoutSeparateLogTarget）。日志目标库是
 //     另一个库的情形要连接日志目标库判断，由真实库用例 TestLiveSameTypeLogTargetInSeparateSchema 覆盖。
@@ -350,6 +353,61 @@ func TestReadyTargetMainDBReturnsDropTableError(t *testing.T) {
 		t.Errorf("清空出错之后 users 的行数 = %d，want 3", rows)
 	}
 	assertNoVersionTable(t, copyTestHandle(target), dbschema.TrackMain)
+}
+
+// TestReadyTargetMainDBRejectsDataInLegacyTables 目标主库的应用表都是空的、对账迁移会删除或改名的旧表里有数据时，目标
+// 主库就绪步骤（readyTargetMainDB）按下面的规则处理：
+//   - 未带 Force、旧表里有数据：空库检查拒绝，错误是「目标主库不是空库」，信息里写明是哪几张旧表里有数据、可以开启
+//     强制覆盖；应用表的结构、旧表与数据原样未动，库里没有版本表；
+//   - 未带 Force、旧表里没有数据：空库检查通过。库里有应用表，全新安装按存量库执行，留下基线行；对账迁移把旧表
+//     minimax_voices 改名为 voices、删除已下线 OAuth 的两张表；
+//   - 带 Force：不检查旧表，应用表删除后全新安装，旧表连同其中的数据保持不动，版本表记录的是全新库。
+func TestReadyTargetMainDBRejectsDataInLegacyTables(t *testing.T) {
+	ctx := context.Background()
+	legacyTables := []string{"custom_oauth_providers", "minimax_voices", "user_oauth_bindings"}
+
+	t.Run("未带 Force、旧表里有数据", func(t *testing.T) {
+		target := openLegacyInstanceTargetTestDB(t, "legacy-tables-with-rows", true)
+		armIndexTrigger(t, target, &userstore.User{}, "idx_users_created_at")
+		before := snapshotTarget(t, target, mainDBModels())
+
+		err := readyTargetMainDB(ctx, copyTestHandle(target), false, targetMainTracks)
+
+		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, legacyTables...)
+		requireSameSnapshot(t, "未带 Force 的目标主库", before, snapshotTarget(t, target, mainDBModels()))
+		assertLegacyTableRowsKept(t, target)
+		assertNoVersionTable(t, copyTestHandle(target), dbschema.TrackMain)
+	})
+
+	t.Run("未带 Force、旧表里没有数据", func(t *testing.T) {
+		target := openLegacyInstanceTargetTestDB(t, "legacy-tables-without-rows", false)
+
+		if err := readyTargetMainDB(ctx, copyTestHandle(target), false, targetMainTracks); err != nil {
+			t.Fatalf("旧表里没有数据的目标主库应通过空库检查并完成就绪，得到 %v", err)
+		}
+
+		assertVersionRows(t, copyTestHandle(target), dbschema.TrackMain, dialect.SQLite,
+			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		if target.Migrator().HasTable(legacyMinimaxVoicesTable) || !target.Migrator().HasTable(voicesTable) {
+			t.Errorf("对账迁移应把旧表 %s 改名为 %s", legacyMinimaxVoicesTable, voicesTable)
+		}
+		for _, table := range dbcleanup.RemovedOAuthTables {
+			if target.Migrator().HasTable(table) {
+				t.Errorf("对账迁移应删除已下线 OAuth 的表 %s", table)
+			}
+		}
+	})
+
+	t.Run("带 Force", func(t *testing.T) {
+		target := openLegacyInstanceTargetTestDB(t, "legacy-tables-force", true)
+
+		if err := readyTargetMainDB(ctx, copyTestHandle(target), true, targetMainTracks); err != nil {
+			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
+		}
+
+		assertLegacyTableRowsKept(t, target)
+		requireFreshTargetMain(t, copyTestHandle(target), dialect.SQLite)
+	})
 }
 
 // TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL 独立的日志目标库的规则同目标主库，全新安装执行的是

@@ -204,7 +204,8 @@ func TestMigrateDBDropsRemovedColumnsBeforeAutoMigrate(t *testing.T) {
 
 // TestReadyTargetMainDBRebuildsLegacyTarget 迁移的目标主库里留着旧版本的结构与数据时，目标主库就绪步骤
 // （readyTargetMainDB）按下面的规则处理：
-//   - 未带 Force：目标库里有数据，空库检查拒绝，旧列、旧表与数据原样未动，库里没有版本表；
+//   - 未带 Force：目标库里有数据（错误里列出 users、quota_data 与已下线 OAuth 的两张旧表），空库检查拒绝，旧列、旧表与
+//     数据原样未动，库里没有版本表；
 //   - 带 Force：目标库里属于本应用的表删除后做全新安装，users 与 quota_data 没有旧列，索引与模型声明的一致，
 //     users 的唯一约束生效，旧数据不在，版本表记录的是全新库；已下线功能留下的两张旧表不属于本应用的表，
 //     连同其中的数据保持不动。
@@ -216,7 +217,7 @@ func TestReadyTargetMainDBRebuildsLegacyTarget(t *testing.T) {
 
 	err := readyTargetMainDB(ctx, copyTestHandle(handle), false, targetMainTracks)
 
-	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users", "quota_data")
+	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users", "quota_data", "custom_oauth_providers", "user_oauth_bindings")
 	requireSameSnapshot(t, "目标主库", before, snapshotTarget(t, handle, mainDBModels()))
 	for _, column := range []string{"discord_id", "telegram_id"} {
 		if !handle.Migrator().HasColumn(&userstore.User{}, column) {

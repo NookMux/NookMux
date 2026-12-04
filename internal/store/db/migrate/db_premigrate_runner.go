@@ -216,38 +216,59 @@ func readyTargetLogDB(ctx context.Context, target *dbstore.Handle, mainDB *dbsto
 }
 
 // ensureTargetMainDBEmptyOrForce 要求目标主库是空库：主库建表清单里的每张表（含与
-// 主库同库的日志表）都没有数据，尚未建出的表不算。带 Force 时不检查，目标库由就绪步骤清空后全新安装，
-// 拷贝每张表时再清空一次。
+// 主库同库的日志表）和对账迁移会删除或改名的旧表（legacyTablesDroppedOrRenamed）都没有数据，尚未建出的表不算。
+// 旧表里有数据时报目标主库不为空，错误里列出的非空表包含这些旧表。带 Force 时不检查，目标库由就绪步骤清空后全新
+// 安装，拷贝每张表时再清空一次；旧表不属于本应用的表，不被清空。
 func ensureTargetMainDBEmptyOrForce(ctx context.Context, target *gorm.DB, force bool) error {
-	return requireEmptyDB(ctx, target, mainDBModels(), force,
+	return requireEmptyDB(ctx, target, mainDBModels(), legacyTablesDroppedOrRenamed, force,
 		i18n.MsgDBMigrateCheckEmptyMainFail, i18n.MsgDBMigrateTargetMainNotEmpty)
 }
 
-// ensureTargetLogDBEmptyOrForce 要求独立的日志目标库是空库，规则同目标主库。
+// ensureTargetLogDBEmptyOrForce 要求独立的日志目标库是空库：日志表里没有数据。带 Force 时不检查。
 func ensureTargetLogDBEmptyOrForce(ctx context.Context, target *gorm.DB, force bool) error {
-	return requireEmptyDB(ctx, target, []any{&logstore.Log{}}, force,
+	return requireEmptyDB(ctx, target, []any{&logstore.Log{}}, nil, force,
 		i18n.MsgDBMigrateCheckEmptyLogFail, i18n.MsgDBMigrateTargetLogNotEmpty)
 }
 
-// requireEmptyDB 在非 Force 时要求 target 里 models 对应的表都没有数据，否则返回
-// 列出非空表名的 notEmpty 错误；检查本身出错时返回 checkFail 错误。
-func requireEmptyDB(ctx context.Context, target *gorm.DB, models []any, force bool, checkFail string, notEmpty string) error {
+// requireEmptyDB 在非 Force 时要求 target 里 models 对应的表与 tables 列出的表都没有数据，否则返回列出非空表名的
+// notEmpty 错误；检查本身出错时返回 checkFail 错误。
+func requireEmptyDB(ctx context.Context, target *gorm.DB, models []any, tables []string, force bool, checkFail string, notEmpty string) error {
 	if force {
 		return nil
 	}
-	tables, err := nonEmptyTables(ctx, target, models)
+	modelTables, err := modelTableNames(target, models)
 	if err != nil {
 		return i18n.NewError(checkFail).WithCause(err)
 	}
-	if len(tables) > 0 {
-		return i18n.NewError(notEmpty, map[string]any{"Tables": strings.Join(tables, ", ")})
+	nonEmpty, err := nonEmptyTables(ctx, target, slices.Concat(modelTables, tables))
+	if err != nil {
+		return i18n.NewError(checkFail).WithCause(err)
+	}
+	if len(nonEmpty) > 0 {
+		return i18n.NewError(notEmpty, map[string]any{"Tables": strings.Join(nonEmpty, ", ")})
 	}
 	return nil
 }
 
-// nonEmptyTables 按 models 的顺序返回有数据的表名，软删行也算数据。空库检查在目标库被改动之前
-// 执行，目标库尚未建出的表没有数据，不在返回之列。
-func nonEmptyTables(ctx context.Context, target *gorm.DB, models []any) ([]string, error) {
+// modelTableNames 把 models 解析成表名，顺序与 models 相同。
+func modelTableNames(target *gorm.DB, models []any) ([]string, error) {
+	if target == nil {
+		return nil, errors.New("db 不能为空")
+	}
+	tables := make([]string, 0, len(models))
+	for _, model := range models {
+		stmt := &gorm.Statement{DB: target}
+		if err := stmt.Parse(model); err != nil {
+			return nil, fmt.Errorf("解析模型 %T 失败: %w", model, err)
+		}
+		tables = append(tables, stmt.Schema.Table)
+	}
+	return tables, nil
+}
+
+// nonEmptyTables 按 tables 的顺序返回有数据的表名，软删行也算数据。空库检查在目标库被改动之前
+// 执行，目标库里尚未建出的表没有数据，不在返回之列。
+func nonEmptyTables(ctx context.Context, target *gorm.DB, tables []string) ([]string, error) {
 	if target == nil {
 		return nil, errors.New("db 不能为空")
 	}
@@ -255,24 +276,20 @@ func nonEmptyTables(ctx context.Context, target *gorm.DB, models []any) ([]strin
 	if err != nil {
 		return nil, fmt.Errorf("列出目标库的数据表失败: %w", err)
 	}
-	var tables []string
-	for _, model := range models {
-		stmt := &gorm.Statement{DB: target}
-		if err := stmt.Parse(model); err != nil {
-			return nil, fmt.Errorf("解析模型 %T 失败: %w", model, err)
-		}
-		if !slices.Contains(existing, stmt.Schema.Table) {
+	var nonEmpty []string
+	for _, table := range tables {
+		if !slices.Contains(existing, table) {
 			continue
 		}
-		has, err := hasAnyRow(ctx, target, stmt.Schema.Table)
+		has, err := hasAnyRow(ctx, target, table)
 		if err != nil {
-			return nil, fmt.Errorf("检查表 %s 是否为空失败: %w", stmt.Schema.Table, err)
+			return nil, fmt.Errorf("检查表 %s 是否为空失败: %w", table, err)
 		}
 		if has {
-			tables = append(tables, stmt.Schema.Table)
+			nonEmpty = append(nonEmpty, table)
 		}
 	}
-	return tables, nil
+	return nonEmpty, nil
 }
 
 // prepareTargetLogDB 给出日志表的迁移目标：不拷贝日志、或目标日志库与目标主库是同一个库（连接串相同，

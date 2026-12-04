@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/NookMux/NookMux/internal/store/user"
+	"github.com/NookMux/NookMux/internal/store/voice"
 	"gorm.io/gorm"
 )
 
@@ -147,6 +148,82 @@ func openLegacyQuotaDataTargetTestDB(t *testing.T, withRow bool) *gorm.DB {
 		}
 		return nil
 	})
+}
+
+// legacyVoiceId 是写进旧表 minimax_voices 的一行的音色标识。
+const legacyVoiceId = "voice-legacy"
+
+// createLegacyTablesDroppedOrRenamed 在 handle 所连的库里建出对账迁移会删除或改名的旧表（legacyTablesDroppedOrRenamed）：
+// 旧表 minimax_voices 与已下线 OAuth 的两张表，表里没有数据。
+func createLegacyTablesDroppedOrRenamed(t *testing.T, handle *dbstore.Handle) {
+	t.Helper()
+
+	models := []any{&legacyMinimaxVoice{}, &legacyCustomOAuthProvider{}, &legacyUserOAuthBinding{}}
+	if err := normalizeDMBoolDefaults(handle, models); err != nil {
+		t.Fatalf("归一旧表里布尔列的默认值失败: %v", err)
+	}
+	if err := handle.AutoMigrate(models...); err != nil {
+		t.Fatalf("建旧版本留下的表失败: %v", err)
+	}
+}
+
+// insertLegacyTableRows 给对账迁移会删除或改名的三张旧表各写入一行，行的先后与 legacyTablesDroppedOrRenamed 一致。
+func insertLegacyTableRows(t *testing.T, handle *gorm.DB) {
+	t.Helper()
+
+	for i, row := range []map[string]any{
+		{"voice_id": legacyVoiceId, "type": "created"},
+		{"slug": "legacy-provider", "client_id": "client-legacy"},
+		{"user_id": 1, "provider_id": 1, "provider_user_id": "provider-user-legacy"},
+	} {
+		insertLegacyRow(t, handle, legacyTablesDroppedOrRenamed[i], row)
+	}
+}
+
+// mainModelsBeforeVoiceRename 给出旧版本实例建出的主库应用表的模型：主库模型里去掉 voices 表的模型，旧版本实例的音色
+// 表还是旧表 minimax_voices。
+func mainModelsBeforeVoiceRename() []any {
+	models := make([]any, 0, len(mainDBModels()))
+	for _, model := range mainDBModels() {
+		if _, isVoice := model.(*voicestore.Voice); isVoice {
+			continue
+		}
+		models = append(models, model)
+	}
+	return models
+}
+
+// openLegacyInstanceTargetTestDB 打开一个内存 SQLite 库当作迁移的目标库，按旧版本实例的样子准备：主库的应用表都在，
+// 只有音色表还是旧表 minimax_voices，另有已下线 OAuth 的两张表。应用表里没有数据；withRows 为 true 时三张旧表里各有
+// 一行数据。
+func openLegacyInstanceTargetTestDB(t *testing.T, role string, withRows bool) *gorm.DB {
+	t.Helper()
+
+	return openTargetEmptyTestDB(t, role, func(db *dbstore.Handle) error {
+		if err := db.AutoMigrate(mainModelsBeforeVoiceRename()...); err != nil {
+			return err
+		}
+		createLegacyTablesDroppedOrRenamed(t, db)
+		if withRows {
+			insertLegacyTableRows(t, db.DB)
+		}
+		return nil
+	})
+}
+
+// assertLegacyTableRowsKept 断言对账迁移会删除或改名的三张旧表都还在，各带着写入的一行。
+func assertLegacyTableRowsKept(t *testing.T, handle *gorm.DB) {
+	t.Helper()
+
+	for _, table := range legacyTablesDroppedOrRenamed {
+		var rows int64
+		if err := handle.Table(table).Count(&rows).Error; err != nil {
+			t.Fatalf("统计旧表 %s 的行数失败: %v", table, err)
+		}
+		if rows != 1 {
+			t.Errorf("旧表 %s 的行数 = %d，want 1", table, rows)
+		}
+	}
 }
 
 // TestReadyTargetMainDBOnLegacyQuotaDataTarget 迁移的目标库里只有一张旧结构的 quota_data 表时，目标主库就绪步骤
