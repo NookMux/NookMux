@@ -115,7 +115,7 @@ func TestLivePremigrateTargetOnLegacyUniqueIndexes(t *testing.T) {
 		}
 
 		assertVersionRows(t, target, dbschema.TrackMain, target.Kind(),
-			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+			legacyRows(dbschema.TrackMain))
 		if dialectName == infradb.DatabaseTypeDM {
 			assertLegacyIndexesRemainOnDameng(t, target.DB)
 		} else {

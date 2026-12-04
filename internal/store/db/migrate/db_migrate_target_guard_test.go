@@ -106,7 +106,7 @@ func requireFreshTargetMain(t *testing.T, handle *dbstore.Handle, kind dialect.K
 	t.Helper()
 
 	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
-		assertVersionRows(t, handle, track, kind, []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, handle, track, kind, freshRows(track))
 	}
 }
 
@@ -115,7 +115,7 @@ func requireFreshTargetMain(t *testing.T, handle *dbstore.Handle, kind dialect.K
 func requireFreshTargetLog(t *testing.T, handle *dbstore.Handle, kind dialect.Kind) {
 	t.Helper()
 
-	assertVersionRows(t, handle, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackLog, kind, freshRows(dbschema.TrackLog))
 	assertVersionRows(t, handle, dbschema.TrackMain, kind, nil)
 }
 
@@ -370,7 +370,7 @@ func TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetLogNotEmpty, "logs")
 	requireSameSnapshot(t, "目标日志库", before, snapshotTarget(t, target, models))
-	assertVersionRows(t, copyTestHandle(target), dbschema.TrackLog, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, copyTestHandle(target), dbschema.TrackLog, dialect.SQLite, freshRows(dbschema.TrackLog))
 
 	if err := readyTargetLogDB(ctx, copyTestHandle(target), mainDB, true); err != nil {
 		t.Fatalf("带 Force 时目标日志库就绪失败: %v", err)

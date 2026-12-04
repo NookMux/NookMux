@@ -308,7 +308,7 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 
 		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetLogNotEmpty, "logs")
 		requireSameSnapshot(t, "未带 Force 的目标日志库", before, snapshotTarget(t, logTarget.DB, models))
-		assertVersionRows(t, logTarget, dbschema.TrackLog, logTarget.Kind(), []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, logTarget, dbschema.TrackLog, logTarget.Kind(), freshRows(dbschema.TrackLog))
 
 		forceJob := newDBPreMigrateJob("", sourceType, logType, DBPreMigrateStartParams{IncludeLogs: true, Force: true})
 		if err := prepareOpenedTargetLogDB(context.Background(), forceJob, sources, logTarget, logType, target, true); err != nil {

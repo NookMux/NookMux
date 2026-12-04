@@ -66,8 +66,8 @@ func freshInstallTracks() FreshInstallOptions {
 }
 
 // TestInstallFreshSameDatabase 是日志库与主库同库的全新安装：空的 SQLite 库上执行两条轨道的全部版本之后，结构与
-// 对主库模型执行 AutoMigrate 建出的结构逐项一致，另有记录已应用版本的版本表；两条轨道的版本行都是版本 1 的
-// init 与版本 2 的 reconcile_legacy，没有基线行。紧接着再执行一次时不报错，结构与版本行都不变。
+// 对主库模型执行 AutoMigrate 建出的结构逐项一致，另有记录已应用版本的版本表；两条轨道上版本 1 的脚本与全部 Go
+// 迁移（对账迁移与数据版本）都记为已应用，没有基线行。紧接着再执行一次时不报错，结构与版本行都不变。
 func TestInstallFreshSameDatabase(t *testing.T) {
 	handle := openFreshInstallSQLite(t)
 
@@ -78,7 +78,7 @@ func TestInstallFreshSameDatabase(t *testing.T) {
 	want := autoMigratedSQLiteStructure(t, mainDBModels()...)
 	assertSameStructure(t, "全新安装的结构与对主库模型执行 AutoMigrate 的结构", want, readAppStructure(t, handle.DB, dialect.SQLite))
 	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
-		assertVersionRows(t, handle, track, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, handle, track, dialect.SQLite, freshRows(track))
 	}
 
 	before := readInitStructure(t, handle.DB, dialect.SQLite)
@@ -87,7 +87,7 @@ func TestInstallFreshSameDatabase(t *testing.T) {
 	}
 	assertSameStructure(t, "再次执行前后的结构", before, readInitStructure(t, handle.DB, dialect.SQLite))
 	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
-		assertVersionRows(t, handle, track, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, handle, track, dialect.SQLite, freshRows(track))
 	}
 }
 
@@ -109,8 +109,8 @@ func TestInstallFreshIndependentLog(t *testing.T) {
 		autoMigratedSQLiteStructure(t, mainDBModels()...), readAppStructure(t, main.DB, dialect.SQLite))
 	assertSameStructure(t, "日志库全新安装的结构与对 logs 模型执行 AutoMigrate 的结构",
 		autoMigratedSQLiteStructure(t, &logstore.Log{}), readAppStructure(t, log.DB, dialect.SQLite))
-	assertVersionRows(t, main, dbschema.TrackMain, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
-	assertVersionRows(t, log, dbschema.TrackLog, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, main, dbschema.TrackMain, dialect.SQLite, freshRows(dbschema.TrackMain))
+	assertVersionRows(t, log, dbschema.TrackLog, dialect.SQLite, freshRows(dbschema.TrackLog))
 }
 
 // TestInstallFreshMainTrackOnly 只执行主库轨道时，日志库轨道没有版本行；logs 表已经由主库轨道的版本 1 建出。
@@ -120,7 +120,7 @@ func TestInstallFreshMainTrackOnly(t *testing.T) {
 	if err := InstallFresh(context.Background(), handle, FreshInstallOptions{Tracks: []dbschema.Track{dbschema.TrackMain}}); err != nil {
 		t.Fatalf("主库轨道全新安装失败: %v", err)
 	}
-	assertVersionRows(t, handle, dbschema.TrackMain, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackMain, dialect.SQLite, freshRows(dbschema.TrackMain))
 	assertVersionRows(t, handle, dbschema.TrackLog, dialect.SQLite, nil)
 	if !handle.Migrator().HasTable(&logstore.Log{}) {
 		t.Fatalf("只执行主库轨道之后没有 logs 表")
@@ -129,7 +129,7 @@ func TestInstallFreshMainTrackOnly(t *testing.T) {
 	if err := InstallFresh(context.Background(), handle, freshInstallTracks()); err != nil {
 		t.Fatalf("补执行两条轨道失败: %v", err)
 	}
-	assertVersionRows(t, handle, dbschema.TrackLog, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackLog, dialect.SQLite, freshRows(dbschema.TrackLog))
 }
 
 // TestInstallFreshOnDatabaseWithAppTables 库里已经有应用表而没有版本行时，全新安装的入口不把它当作空库：
@@ -145,7 +145,7 @@ func TestInstallFreshOnDatabaseWithAppTables(t *testing.T) {
 	}
 
 	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
-		assertVersionRows(t, handle, track, dialect.SQLite, []wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		assertVersionRows(t, handle, track, dialect.SQLite, legacyRows(track))
 	}
 }
 

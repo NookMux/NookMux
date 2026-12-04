@@ -251,7 +251,7 @@ func TestReadyTargetMainDBOnLegacyUniqueIndexes(t *testing.T) {
 			assertIndexesComplete(t, target, legacy.model)
 		}
 		assertVersionRows(t, copyTestHandle(target), dbschema.TrackMain, dialect.SQLite,
-			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+			legacyRows(dbschema.TrackMain))
 	})
 
 	t.Run("带 Force", func(t *testing.T) {

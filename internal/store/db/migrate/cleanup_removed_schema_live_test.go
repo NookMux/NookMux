@@ -83,7 +83,7 @@ func TestLivePremigrateTargetOnLegacyQuotaData(t *testing.T) {
 		}
 
 		assertVersionRows(t, target, dbschema.TrackMain, target.Kind(),
-			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+			legacyRows(dbschema.TrackMain))
 		assertLegacyQuotaDataColumns(t, target.DB, false)
 		assertIndexesComplete(t, target.DB, &usedatastore.QuotaData{})
 	})

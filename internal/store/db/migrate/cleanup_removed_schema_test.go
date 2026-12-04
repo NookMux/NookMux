@@ -178,7 +178,7 @@ func TestReadyTargetMainDBOnLegacyQuotaDataTarget(t *testing.T) {
 		}
 
 		assertVersionRows(t, copyTestHandle(handle), dbschema.TrackMain, dialect.SQLite,
-			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+			legacyRows(dbschema.TrackMain))
 		assertLegacyQuotaDataColumns(t, handle, false)
 		assertIndexesComplete(t, handle, &usedatastore.QuotaData{})
 	})
