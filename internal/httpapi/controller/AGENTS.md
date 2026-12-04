@@ -6,7 +6,7 @@
 
 - 按资源垂直拆分独立子包（`channel/`、`user/`、`token/`、`billing/`、`topup/`、`relay/`、`option/`、`misc/` 等），包名统一增加 `controller` 后缀（如 `channelcontroller`/`usercontroller`），规避调用方局部变量名（`channel`/`user`/`token` 等）与包名遮蔽冲突。
 - 新增资源接口必须置于对应的资源子包；跨资源交互通过显式包 import 完成（例如 passkey → secure_verification、billing → token/channel），禁止重新合流为单包。
-- `testsupport/` 承载跨子包测试共享 fixture，仅允许被 `_test.go` 文件导入，严禁在生产代码中引用，且不得塞入 mock 伪造数据。控制器的失败路径用它的故障注入复现：`OpenTestDB`（临时 SQLite 库）、`FailReads` / `FailUpdates` / `FailCreates` / `FailDeletes` 与 `AfterRead`（按表、按第几次读取让语句失败或改写数据）、`SessionPoison`（让会话保存失败）、`FailUserCacheInvalidation`、`FailAuthVersionBump`；`BootLive` 让同一套用例在真实库上运行（`TestLive*`）。改写全局量（库句柄、缓存开关、Redis 客户端、日志输出端）的辅助函数在切换与复原前都先排空后台任务（`runtime.WaitRelayTasks`），后台协程不会遇到切换中的全局量；新增这类辅助函数时照此办理。
+- `testsupport/` 承载跨子包测试共享 fixture，仅允许被 `_test.go` 文件导入，严禁在生产代码中引用，且不得塞入 mock 伪造数据。控制器的失败路径用它的故障注入复现：`OpenTestDB`（临时 SQLite 库，表结构由 `dbmigrate.InstallFresh` 全新安装建出，调用时不传模型清单）、`FailReads` / `FailUpdates` / `FailCreates` / `FailDeletes` 与 `AfterRead`（按表、按第几次读取让语句失败或改写数据）、`SessionPoison`（让会话保存失败）、`FailUserCacheInvalidation`、`FailAuthVersionBump`；`BootLive` 让同一套用例在真实库上运行（`TestLive*`）。改写全局量（库句柄、缓存开关、Redis 客户端、日志输出端）的辅助函数在切换与复原前都先排空后台任务（`runtime.WaitRelayTasks`），后台协程不会遇到切换中的全局量；新增这类辅助函数时照此办理。
 
 ## 规则
 
