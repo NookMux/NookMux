@@ -11,6 +11,7 @@ var (
 	// ErrLockPooler 表示取锁的连接前后对应的不是同一个数据库会话：连接经过了事务级连接池。
 	ErrLockPooler = errors.New("取到迁移锁的连接不是持有它的数据库会话，连接经过了事务级连接池，迁移锁要求直连数据库或者经过会话级连接池")
 	// ErrStatementBlocked 表示一条迁移语句在等锁上限之内没有拿到锁，或者（openGauss）没有在等锁上限之内执行完。
+	// 调用方取消上下文而中止的语句不属于这一种：那样的错误包装上下文的错误。
 	ErrStatementBlocked = errors.New("迁移语句被其它会话的锁挡住")
 	// ErrChecksumMismatch 表示库里已应用版本的校验和与程序里的脚本不一致。
 	ErrChecksumMismatch = errors.New("已应用的脚本与程序里的脚本不一致")

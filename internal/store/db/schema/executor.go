@@ -117,8 +117,9 @@ func (o *Options) validate() error {
 //  5. 收尾：释放迁移锁，复原连接上的设置。
 //
 // 执行器不做任何自动修复。返回的错误里，等迁移锁到期的包装 ErrLockHeld，迁移锁在迁移期间丢失的包装
-// ErrLockLost，迁移语句在等锁上限之内没有拿到锁的包装 ErrStatementBlocked，被拒绝的包装
-// ErrChecksumMismatch、ErrNameMismatch 或 ErrUnknownVersion。
+// ErrLockLost，迁移语句在等锁上限之内没有拿到锁的包装 ErrStatementBlocked，执行版本时语句因调用方取消 ctx
+// 或者调用方给定的期限已到而失败的包装 ctx 的错误（context.Canceled 或 context.DeadlineExceeded），被拒绝的
+// 包装 ErrChecksumMismatch、ErrNameMismatch 或 ErrUnknownVersion。
 func Run(ctx context.Context, plan *Plan, target *dbstore.Handle, opts Options) error {
 	if target == nil {
 		return ErrNoHandle
@@ -715,9 +716,14 @@ func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) er
 	return nil
 }
 
-// statementFailure 把执行一个版本时的出错归类：迁移锁丢失、迁移语句等锁到期，或者带位置信息的普通错误。
-// index 是出错语句在脚本里的序号，text 是它的文本；Go 迁移上、开始版本的事务与写入版本行出错时两者为空。
-// blocker 是执行期间查到的挡住迁移语句的会话，没有查到时为空串。
+// statementFailure 把执行一个版本时的出错归类：迁移锁丢失、调用方取消了这次迁移、迁移语句等锁到期，或者带位置
+// 信息的普通错误。index 是出错语句在脚本里的序号，text 是它的文本；Go 迁移上、开始版本的事务与写入版本行
+// 出错时两者为空。blocker 是执行期间查到的挡住迁移语句的会话，没有查到时为空串。
+//
+// 判断等锁到期之前先看执行器的上下文：上下文已经结束时，出错的语句是被取消打断的，按调用方取消归类，不按
+// 数据库的错误码归类。openGauss 上被取消的语句与等锁到期的语句是同一个错误码（SQLSTATE 57014），只按错误码
+// 判断时，调用方取消的语句会被报成迁移语句被其它会话挡住。迁移锁丢失时取消上下文的是执行器自己，这一种按
+// 迁移锁丢失归类，先于调用方取消判断。
 func (r *migrationRun) statementFailure(track Track, v Version, index int, text string, err error, blocker string) error {
 	where := fmt.Sprintf("%s 轨道的版本 %d（%s）", track, v.Number, v.Name)
 	if index > 0 {
@@ -727,6 +733,9 @@ func (r *migrationRun) statementFailure(track Track, v Version, index int, text 
 		if lost := r.lock.lost(); lost != nil {
 			return fmt.Errorf("%w：执行%s时保活语句出错（%v），迁移已经中止", ErrLockLost, where, lost)
 		}
+	}
+	if cause := r.runCtx.Err(); cause != nil {
+		return callerCancelled(where, index, text, err, cause)
 	}
 	if dbstore.IsLockWaitTimeout(r.kind, err) {
 		what := fmt.Sprintf("语句在 %s 的等锁上限之内没有拿到锁", r.opts.StatementWait)
@@ -750,4 +759,27 @@ func (r *migrationRun) statementFailure(track Track, v Version, index int, text 
 		return fmt.Errorf("执行%s失败（语句：%s）: %w", where, preview(text), err)
 	}
 	return fmt.Errorf("执行%s失败: %w", where, err)
+}
+
+// callerCancelled 给出调用方取消了这次迁移时的错误：where 说明出错的版本与语句，index 与 text 是出错语句在脚本里
+// 的序号与文本（没有语句时序号为 0），err 是数据库对被打断的语句返回的错误，cause 是执行器上下文的错误。错误包装
+// cause：调用方取消上下文时是 context.Canceled，调用方给定的期限已到时是 context.DeadlineExceeded。
+func callerCancelled(where string, index int, text string, err, cause error) error {
+	what := "这次迁移被调用方取消"
+	if errors.Is(cause, context.DeadlineExceeded) {
+		what = "调用方给定的期限已到，这次迁移被取消"
+	}
+	var detail []string
+	if index > 0 {
+		detail = append(detail, "语句："+preview(text))
+	}
+	// 数据库对被打断的语句返回的错误就是上下文的错误时，它已经写在错误的末尾，不重复写出。
+	if !errors.Is(err, cause) {
+		detail = append(detail, fmt.Sprintf("数据库返回的错误：%v", err))
+	}
+	notes := ""
+	if len(detail) > 0 {
+		notes = "（" + strings.Join(detail, "；") + "）"
+	}
+	return fmt.Errorf("执行%s时%s%s: %w", where, what, notes, cause)
 }

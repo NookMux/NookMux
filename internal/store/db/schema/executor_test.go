@@ -14,6 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	ogpq "gitcode.com/opengauss/openGauss-connector-go-pq"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"gorm.io/gorm"
@@ -1105,6 +1106,107 @@ func TestRunWritesVersionRowAfterGoVersion(t *testing.T) {
 			}
 			if got, want := appliedRows(t, handle), append(slices.Clone(wantFreshRows), "main:3:probe:1"); !slices.Equal(got, want) {
 				t.Errorf("版本行 = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// endedContext 给出一个已经结束的上下文：deadline 为 true 时是期限已到的上下文，否则是被取消的上下文。
+func endedContext(deadline bool) (context.Context, context.CancelFunc) {
+	if deadline {
+		return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx, cancel
+}
+
+// TestStatementFailureClassifiesErrors 是执行一个版本时的出错的归类，按先后的顺序：
+//   - 保活语句出过错（迁移锁丢失）时按迁移锁丢失归类，即使执行器的上下文同时已经结束、语句的错误码是等锁到期；
+//   - 执行器的上下文已经结束而迁移锁没有丢失时按调用方结束这次迁移归类，错误包装上下文的错误，即使语句的错误码是
+//     等锁到期：openGauss 上被取消的语句与等锁到期的语句是同一个错误码（SQLSTATE 57014）；
+//   - 上下文没有结束时，等锁到期的错误码按迁移语句被挡住归类；
+//   - 其余出错带位置信息返回。
+func TestStatementFailureClassifiesErrors(t *testing.T) {
+	const statement = "ALTER TABLE sample_tokens ADD COLUMN cancelled_col INT"
+	addColumn := Version{Track: TrackMain, Number: 3, Name: "add_column"}
+	// cancelled 是 openGauss 上被取消的语句与等锁到期的语句共有的错误。
+	cancelled := &ogpq.Error{Code: "57014", Message: "canceling statement due to user request"}
+	syntax := errors.New("ERROR: syntax error at or near \"ADD\"")
+	cases := []struct {
+		name     string
+		locked   bool
+		ended    bool
+		deadline bool
+		// index 与 text 是出错语句在脚本里的序号与文本，0 与空串表示没有出错语句的文本。
+		index int
+		text  string
+		err   error
+		want  error
+		// notes 是错误里必须出现的内容，absent 是错误不得归入的错误。
+		notes  []string
+		absent []error
+	}{
+		{
+			name: "迁移锁丢失", locked: true, ended: true, index: 1, text: statement, err: cancelled, want: ErrLockLost,
+			notes:  []string{"执行main 轨道的版本 3（add_column）的第 1 条语句时保活语句出错", "连接已被关闭"},
+			absent: []error{ErrStatementBlocked, context.Canceled},
+		},
+		{
+			name: "调用方取消上下文，语句的错误码是等锁到期", ended: true, index: 1, text: statement, err: cancelled, want: context.Canceled,
+			notes: []string{
+				"执行main 轨道的版本 3（add_column）的第 1 条语句时这次迁移被调用方取消",
+				"（语句：" + statement + "；数据库返回的错误：pq: canceling statement due to user request）: context canceled",
+			},
+			absent: []error{ErrStatementBlocked, ErrLockLost, context.DeadlineExceeded},
+		},
+		{
+			name: "调用方给定的期限已到", ended: true, deadline: true, index: 1, text: statement, err: cancelled, want: context.DeadlineExceeded,
+			notes:  []string{"执行main 轨道的版本 3（add_column）的第 1 条语句时调用方给定的期限已到，这次迁移被取消"},
+			absent: []error{ErrStatementBlocked, ErrLockLost, context.Canceled},
+		},
+		{
+			name: "数据库返回的错误就是上下文的错误", ended: true, err: context.Canceled, want: context.Canceled,
+			notes: []string{"执行main 轨道的版本 3（add_column）时这次迁移被调用方取消: context canceled"},
+		},
+		{
+			name: "上下文没有结束，语句的错误码是等锁到期", index: 1, text: statement, err: cancelled, want: ErrStatementBlocked,
+			notes:  []string{"main 轨道的版本 3（add_column）的第 1 条语句，语句超过 2s 没有完成（可能被其它会话的锁挡住）", "语句：" + statement},
+			absent: []error{ErrLockLost, context.Canceled, context.DeadlineExceeded},
+		},
+		{
+			name: "上下文没有结束的其它出错", index: 1, text: statement, err: syntax, want: syntax,
+			notes:  []string{"执行main 轨道的版本 3（add_column）的第 1 条语句失败（语句：" + statement + "）: "},
+			absent: []error{ErrStatementBlocked, ErrLockLost},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			if c.ended {
+				ctx, cancel = endedContext(c.deadline)
+			}
+			defer cancel()
+			r := &migrationRun{kind: dialect.OpenGauss, runCtx: ctx, opts: Options{StatementWait: 2 * time.Second}}
+			if c.locked {
+				r.lock = &migrationLock{lostErr: errors.New("在持有迁移锁的连接上执行 \"SELECT 1\" 失败: 连接已被关闭")}
+			}
+			got := r.statementFailure(addColumn.Track, addColumn, c.index, c.text, c.err, "")
+			if !errors.Is(got, c.want) {
+				t.Fatalf("报错 = %v, want 包装 %v", got, c.want)
+			}
+			for _, absent := range c.absent {
+				if errors.Is(got, absent) {
+					t.Errorf("报错 %v 被归入了 %v", got, absent)
+				}
+			}
+			for _, note := range c.notes {
+				if !strings.Contains(got.Error(), note) {
+					t.Errorf("报错里没有 %q：%v", note, got)
+				}
+			}
+			if strings.Contains(got.Error(), "\n") {
+				t.Errorf("报错后面附带了收尾的报错：%v", got)
 			}
 		})
 	}

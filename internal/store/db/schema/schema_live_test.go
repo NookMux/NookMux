@@ -882,14 +882,14 @@ func killLockDuringRun(t *testing.T, handle *dbstore.Handle, kind dialect.Kind, 
 	return done
 }
 
-// awaitRun 等待执行器结束并返回它的错误；持锁会话被结束之后超过 40 秒还没有结束时判测试失败。
+// awaitRun 等待执行器结束并返回它的错误；超过 40 秒还没有结束时判测试失败。
 func awaitRun(t *testing.T, done <-chan error) error {
 	t.Helper()
 	select {
 	case err := <-done:
 		return err
 	case <-time.After(40 * time.Second):
-		t.Fatalf("持锁会话被结束之后执行器没有停止")
+		t.Fatalf("执行器在 40 秒之内没有返回")
 		return nil
 	}
 }
@@ -1190,6 +1190,111 @@ func TestLiveStatementBlocked(t *testing.T) {
 	}
 	if columns := sampleColumns(t, conn, kind); !slices.Contains(columns, "blocked_col") {
 		t.Errorf("再一次执行之后结构里没有 blocked_col：%v", columns)
+	}
+}
+
+// awaitTableLockWaiter 等到有会话在等表 table 上的锁：每 50 毫秒从 conn 上查一次 pg_locks，这张表上出现没有获准的
+// 锁时返回。20 秒之内没有出现时判测试失败。
+func awaitTableLockWaiter(t *testing.T, conn *sql.Conn, table string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		waiting := liveString(t, conn, "SELECT count(*) FROM pg_locks WHERE locktype = 'relation' AND relation = $1::regclass AND NOT granted", table)
+		if waiting != "0" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("20 秒之内没有会话在等表 %s 上的锁", table)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestLiveOpenGaussCallerCancelsWaitingStatement 是 openGauss 上迁移语句等锁期间调用方取消上下文时的归类。openGauss
+// 上被取消的语句与等锁到期的语句是同一个错误码（SQLSTATE 57014）：另一个会话的事务挡住迁移语句期间调用方取消
+// 上下文，执行器的错误包装 context.Canceled，写明这次迁移被调用方取消，不是 ErrStatementBlocked，也不是
+// ErrLockLost，后面不附带收尾的报错。被打断的版本没有版本行、没有改动结构；迁移结束后连接池里连接上的设置与迁移
+// 之前相同，迁移锁可以重新取到；挡住它的会话结束之后再执行迁移成功。
+func TestLiveOpenGaussCallerCancelsWaitingStatement(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind != dialect.OpenGauss {
+		t.Skip("只有 openGauss 把被取消的语句与等锁到期的语句报成同一个错误码，这个用例只在 openGauss 上执行")
+	}
+	pool := livePool(t, handle)
+	pool.SetMaxOpenConns(2)
+	if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("准备一个已经迁移过的库失败: %v", err)
+	}
+	before := pooledSettings(t, pool, kind)
+
+	// 挡住迁移语句的会话：一个读过表、还没有结束的事务，它持有表上的锁，与 ALTER TABLE 冲突。
+	rival := openRival(t, kind)
+	observer := liveConn(t, rival)
+	blocker, err := rival.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("开启事务失败: %v", err)
+	}
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.ExecContext(context.Background(), "SELECT count(*) FROM sample_tokens"); err != nil {
+		t.Fatalf("读取失败: %v", err)
+	}
+
+	addColumn := GoVersion{Track: TrackMain, Number: 3, Name: "add_column", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			return c.DB().Exec("ALTER TABLE sample_tokens ADD COLUMN cancelled_col INT").Error
+		}}
+	opts := liveOptions(handle)
+	opts.Tracks, opts.LockWait, opts.StatementWait = []Track{TrackMain}, 20*time.Second, 20*time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, samplePlan(t, addColumn), handle, opts) }()
+	awaitTableLockWaiter(t, observer, "sample_tokens")
+	cancel()
+	err = awaitRun(t, done)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("调用方取消上下文之后执行器的错误 = %v, want 包装 context.Canceled", err)
+	}
+	if errors.Is(err, ErrStatementBlocked) || errors.Is(err, ErrLockLost) {
+		t.Errorf("调用方取消了这次迁移，执行器的错误却被归成了迁移语句被挡住或者迁移锁丢失：%v", err)
+	}
+	for _, want := range []string{
+		"main 轨道的版本 3（add_column）", "这次迁移被调用方取消",
+		// 数据库对这条语句报的是应用请求的取消：它与等锁到期时的取消是同一个错误码，只在原因上不同。
+		"数据库返回的错误：pq: canceling statement due to user request",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("执行器的错误里没有 %q：%v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Errorf("执行器的错误后面附带了收尾的报错：%v", err)
+	}
+
+	if err := blocker.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("结束挡住迁移语句的事务失败: %v", err)
+	}
+	if got, want := liveRows(t, observer, kind), freshRows(kind); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+	if columns := sampleColumns(t, observer, kind); slices.Contains(columns, "cancelled_col") {
+		t.Errorf("被取消的迁移语句改动了结构：%v", columns)
+	}
+	if after := pooledSettings(t, pool, kind); !slices.Equal(before, after) {
+		t.Errorf("迁移结束之后连接上的设置与迁移之前不同：迁移前 %q，迁移后 %q", before, after)
+	}
+	lock := takeLiveLock(t, openRival(t, kind), kind, probeLockSettings(3*time.Second), nil)
+	if err := lock.Release(); err != nil {
+		t.Errorf("迁移结束之后迁移锁仍然被持有，或者释放它失败：%v", err)
+	}
+	if err := Run(context.Background(), samplePlan(t, addColumn), handle, opts); err != nil {
+		t.Fatalf("挡住它的会话结束之后执行迁移失败: %v", err)
+	}
+	if got, want := liveRows(t, observer, kind), append(slices.Clone(freshRows(kind)), "main:3:add_column:1"); !slices.Equal(got, want) {
+		t.Errorf("版本行 = %v, want %v", got, want)
+	}
+	if columns := sampleColumns(t, observer, kind); !slices.Contains(columns, "cancelled_col") {
+		t.Errorf("再一次执行之后结构里没有 cancelled_col：%v", columns)
 	}
 }
 
