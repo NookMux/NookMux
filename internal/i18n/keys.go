@@ -905,5 +905,7 @@ const (
 	MsgDBMigrateLogPGSeqLogDone        = "db_migrate.log_pg_seq_log_done"
 	MsgDBMigrateUnsupportedDBType      = "db_migrate.unsupported_db_type"
 	MsgDBMigrateGetMaxValueFail        = "db_migrate.get_max_value_failed"
+	MsgDBMigrateListPGSequencesFail    = "db_migrate.list_pg_sequences_failed"
+	MsgDBMigrateResetPGSequenceFail    = "db_migrate.reset_pg_sequence_failed"
 	MsgDBMigrateRowCountMismatch       = "db_migrate.row_count_mismatch"
 )

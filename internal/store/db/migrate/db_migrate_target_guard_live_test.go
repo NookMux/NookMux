@@ -36,6 +36,9 @@ import (
 //     目标主库在同一个库、由模式区分（日志连接的 search_path 指向另一个模式）时，日志目标库按独立的库准备，日志表与
 //     日志库轨道的版本行建在日志连接的当前模式里，目标主库所在模式里的表与数据不受影响。
 //
+// 迁移作业末尾修复自增序列的用例在 db_premigrate_postgres_sequences_live_test.go，共用这里的目标库选择
+// （guardRotateTarget）。
+//
 // 往当前库之外的数据库写入数据的用例由 NOOKMUX_TEST_CROSS_KINDS=1 打开。
 
 // requireCrossKinds 要求设置 NOOKMUX_TEST_CROSS_KINDS=1：用例会往当前库之外的数据库写入数据。
@@ -477,8 +480,9 @@ func TestLivePremigrateRejectsTargetSameAsOtherSource(t *testing.T) {
 // TestLivePremigrateLogTargetSameAsMainTarget 数据库预迁移的目标日志库连接串与目标主库写法不同、指向同一个库：
 // 日志随主库写入目标主库，这个库不作为独立的日志目标库再准备一次。未带 Force 与带 Force 各迁移一次，带 Force 的
 // 一次面对的是上一次迁移留下数据的目标库；两次之后目标库里主库的表齐全，用户与日志的行数都与源库相同。
-// 目标库取 MySQL 或 PostgreSQL 库（storetest.PickLogPeer）。
+// 目标库取可以作为迁移目标库的几种数据库里当前库的下一种（guardJobTargetKinds、guardRotateTarget）。
 func TestLivePremigrateLogTargetSameAsMainTarget(t *testing.T) {
+	initGuardI18n(t)
 	current := storetest.Boot(t)
 	storetest.RunAsMaster(t)
 	if err := InitDB(); err != nil {
@@ -491,9 +495,9 @@ func TestLivePremigrateLogTargetSameAsMainTarget(t *testing.T) {
 	seedGuardRows(t, dbstore.LOG_DB.DB, &logstore.Log{}, 2)
 	wantUsers := targetRows(t, dbstore.DB.DB, &userstore.User{})
 	wantLogs := targetRows(t, dbstore.LOG_DB.DB, &logstore.Log{})
-	target, ok := storetest.PickLogPeer(t)
+	target, ok := guardRotateTarget(t, current, guardJobTargetKinds)
 	if !ok {
-		t.Skip("没有 MySQL 或 PostgreSQL 库可以充当目标库")
+		t.Skip("没有可以作为迁移目标库的数据库")
 	}
 	targetType := guardDBType(t, target)
 	targetHandle := guardOpenTarget(t, target)
@@ -627,27 +631,34 @@ func TestLiveSameTypeLogTargetSameAsMainTarget(t *testing.T) {
 const guardLogSchema = "nookmux_test_log_schema"
 
 // guardSchemaTargetKinds 是「目标日志库与目标主库同库、以模式区分」的整个迁移作业用例可以充当目标库的数据库：PostgreSQL
-// 与 openGauss。金仓不在其中：迁移作业末尾修复自增序列的一步（resetPostgresOwnedSequences）会列出金仓系统模式里的序列，
-// 读取它们时被拒绝，作业在那一步失败。
-var guardSchemaTargetKinds = []storetest.Kind{storetest.KindPostgres, storetest.KindOpenGauss}
+// 系的三种，当前模式只在这些库上成立。
+var guardSchemaTargetKinds = []storetest.Kind{storetest.KindPostgres, storetest.KindOpenGauss, storetest.KindKingbase}
 
-// guardSchemaTarget 给出整个迁移作业用例的目标库：guardSchemaTargetKinds 里当前库的下一种（当前库不在其中时取第一种），
-// 按这个顺序循环。PostgreSQL 系的三种库各作为当前库跑一遍时，PostgreSQL 与 openGauss 各充当一次目标库。
-func guardSchemaTarget(t *testing.T, current storetest.Target) (storetest.Target, bool) {
+// guardJobTargetKinds 是「目标日志库的连接串与目标主库写法不同、指向同一个库」的整个迁移作业用例可以充当目标库的数据库：
+// 可以作为迁移目标库的四种（SQLite 只能作迁移的源）。
+var guardJobTargetKinds = []storetest.Kind{
+	storetest.KindMySQL, storetest.KindPostgres, storetest.KindOpenGauss, storetest.KindKingbase,
+}
+
+// guardRotateTarget 给出整个迁移作业用例的目标库：kinds 里当前库的下一种（当前库不在 kinds 里时取第一种），按这个顺序
+// 循环，从进程内可用的其它数据库里找出它。kinds 里的各种数据库各作为当前库跑一遍时，每种库各充当一次目标库。没有可用
+// 的数据库时返回 false。
+func guardRotateTarget(t *testing.T, current storetest.Target, kinds []storetest.Kind) (storetest.Target, bool) {
 	t.Helper()
 
 	start := 0
-	for i, kind := range guardSchemaTargetKinds {
+	for i, kind := range kinds {
 		if kind == current.Kind {
 			start = i + 1
 		}
 	}
-	for step := 0; step < len(guardSchemaTargetKinds); step++ {
-		kind := guardSchemaTargetKinds[(start+step)%len(guardSchemaTargetKinds)]
+	peers := storetest.Peers(t)
+	for step := 0; step < len(kinds); step++ {
+		kind := kinds[(start+step)%len(kinds)]
 		if kind == current.Kind {
 			continue
 		}
-		for _, peer := range storetest.Peers(t) {
+		for _, peer := range peers {
 			if peer.Kind == kind {
 				return peer, true
 			}
@@ -909,9 +920,11 @@ func TestLiveSameTypeLogTargetInSeparateSchema(t *testing.T) {
 //   - 两个模式里不属于本应用的表连同数据保持不动：带 Force 时清空的只是应用表与版本表，并且只在日志连接的当前
 //     模式里。
 //
-// 目标库是 PostgreSQL 或 openGauss（见 guardSchemaTarget），源库是当前库。用例往当前库之外的数据库写入数据。
+// 目标库取 PostgreSQL 系的三种库里当前库的下一种（见 guardSchemaTargetKinds、guardRotateTarget），源库是当前库。用例往
+// 当前库之外的数据库写入数据。
 func TestLivePremigrateLogTargetInSeparateSchema(t *testing.T) {
 	requireCrossKinds(t)
+	initGuardI18n(t)
 	current := storetest.Boot(t)
 	storetest.RunAsMaster(t)
 	if err := InitDB(); err != nil {
@@ -924,9 +937,9 @@ func TestLivePremigrateLogTargetInSeparateSchema(t *testing.T) {
 	seedGuardRows(t, dbstore.LOG_DB.DB, &logstore.Log{}, 2)
 	wantUsers := targetRows(t, dbstore.DB.DB, &userstore.User{})
 	wantLogs := targetRows(t, dbstore.LOG_DB.DB, &logstore.Log{})
-	target, ok := guardSchemaTarget(t, current)
+	target, ok := guardRotateTarget(t, current, guardSchemaTargetKinds)
 	if !ok {
-		t.Skip("没有 PostgreSQL 或 openGauss 库可以充当目标库")
+		t.Skip("没有 PostgreSQL 系的库可以充当目标库")
 	}
 	targetType := guardDBType(t, target)
 	targetHandle := guardOpenTarget(t, target)

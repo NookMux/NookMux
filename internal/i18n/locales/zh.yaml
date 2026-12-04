@@ -807,4 +807,6 @@ db_migrate.log_pg_seq_main_done: "[{{.Time}}] 目标主库自增序列已修复�
 db_migrate.log_pg_seq_log_done: "[{{.Time}}] 目标日志库自增序列已修复：{{.Count}} 个"
 db_migrate.unsupported_db_type: "不支持的数据库类型"
 db_migrate.get_max_value_failed: "获取 {{.Target}} 最大值失败：{{.Error}}"
+db_migrate.list_pg_sequences_failed: "列出当前模式 {{.Schema}} 里的自增序列失败：{{.Error}}"
+db_migrate.reset_pg_sequence_failed: "重置自增序列 {{.Sequence}}（{{.Owner}}）失败：{{.Error}}"
 db_migrate.row_count_mismatch: "表 {{.Table}} 迁移后行数不一致：源库 {{.Source}} 行，目标库 {{.Target}} 行。迁移期间源库如有写入，请停止写入后重新迁移"

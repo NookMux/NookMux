@@ -806,4 +806,6 @@ db_migrate.log_pg_seq_main_done: "[{{.Time}}] Fixed sequences on target main dat
 db_migrate.log_pg_seq_log_done: "[{{.Time}}] Fixed sequences on target log database: {{.Count}}"
 db_migrate.unsupported_db_type: "Unsupported database type"
 db_migrate.get_max_value_failed: "Failed to query max value for {{.Target}}: {{.Error}}"
+db_migrate.list_pg_sequences_failed: "Failed to list the sequences in the current schema {{.Schema}}: {{.Error}}"
+db_migrate.reset_pg_sequence_failed: "Failed to reset sequence {{.Sequence}} ({{.Owner}}): {{.Error}}"
 db_migrate.row_count_mismatch: "Row count of table {{.Table}} differs after migration: source {{.Source}}, target {{.Target}}. If the source was being written during migration, stop the writes and migrate again"
