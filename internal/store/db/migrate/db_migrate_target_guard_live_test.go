@@ -3,7 +3,9 @@ package dbmigrate
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,7 +31,10 @@ import (
 //   - TestLivePremigrateRejectsNonEmptyTargetBeforeDDL：另一种数据库作目标库，空库通过检查后做全新安装；
 //     有数据而未带 Force 时被拒绝，结构与数据不变；带 Force 时目标库清空后全新安装，原有数据不在；
 //   - TestLiveSameDBCheckAcrossPGFamilyLabels：PostgreSQL 系各库之间两两判定为不同的库；
-//   - TestLiveSameTypeTargetRejectsNonEmptyBeforeDDL：同类型迁移的目标主库先查空库、后就绪。
+//   - TestLiveSameTypeTargetRejectsNonEmptyBeforeDDL：同类型迁移的目标主库先查空库、后就绪；
+//   - TestLiveSameTypeLogTargetInSeparateSchema、TestLivePremigrateLogTargetInSeparateSchema：PostgreSQL 系上目标日志库与
+//     目标主库在同一个库、由模式区分（日志连接的 search_path 指向另一个模式）时，日志目标库按独立的库准备，日志表与
+//     日志库轨道的版本行建在日志连接的当前模式里，目标主库所在模式里的表与数据不受影响。
 //
 // 往当前库之外的数据库写入数据的用例由 NOOKMUX_TEST_CROSS_KINDS=1 打开。
 
@@ -208,7 +213,7 @@ func TestLivePremigrateRejectsTargetSameAsSource(t *testing.T) {
 
 		for _, force := range []bool{false, true} {
 			job := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{Force: force})
-			err := prepareOpenedTargetMainDB(context.Background(), job, guardSources(source.DB, sourceType), target, targetType, force)
+			err := prepareOpenedTargetMainDB(context.Background(), job, guardSources(source.DB, sourceType), target, targetType, force, targetMainTracks)
 
 			requireSameDBError(t, err, i18n.MsgDBMigrateMainLabel, i18n.MsgDBMigrateMainLabel)
 			requireSameSnapshot(t, fmt.Sprintf("Force=%t 时被拒绝之后的源主库", force), before, snapshotTarget(t, source.DB, mainDBModels()))
@@ -238,7 +243,7 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	t.Run("主库", func(t *testing.T) {
 		job := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{})
 		storetest.DropAllTables(t, target.DB)
-		if err := prepareOpenedTargetMainDB(context.Background(), job, sources, target, targetType, false); err != nil {
+		if err := prepareOpenedTargetMainDB(context.Background(), job, sources, target, targetType, false, targetMainTracks); err != nil {
 			t.Fatalf("空的目标主库应通过检查并完成全新安装，得到 %v", err)
 		}
 		for _, model := range mainDBModels() {
@@ -256,14 +261,14 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 		armIndexTrigger(t, target.DB, &userstore.User{}, "idx_users_created_at")
 		before := snapshotTarget(t, target.DB, mainDBModels())
 
-		err := prepareOpenedTargetMainDB(context.Background(), job, sources, target, targetType, false)
+		err := prepareOpenedTargetMainDB(context.Background(), job, sources, target, targetType, false, targetMainTracks)
 
 		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users")
 		requireSameSnapshot(t, "未带 Force 的目标主库", before, snapshotTarget(t, target.DB, mainDBModels()))
 		assertNoVersionTable(t, target, dbschema.TrackMain)
 
 		forceJob := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{Force: true})
-		if err := prepareOpenedTargetMainDB(context.Background(), forceJob, sources, target, targetType, true); err != nil {
+		if err := prepareOpenedTargetMainDB(context.Background(), forceJob, sources, target, targetType, true, targetMainTracks); err != nil {
 			t.Fatalf("带 Force 时目标主库应通过检查并完成全新安装，得到 %v", err)
 		}
 		for _, model := range mainDBModels() {
@@ -286,7 +291,7 @@ func TestLivePremigrateRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 		models := []any{&logstore.Log{}}
 		storetest.DropAllTables(t, target.DB)
 		mainJob := newDBPreMigrateJob("", sourceType, targetType, DBPreMigrateStartParams{IncludeLogs: true})
-		if err := prepareOpenedTargetMainDB(context.Background(), mainJob, sources, target, targetType, false); err != nil {
+		if err := prepareOpenedTargetMainDB(context.Background(), mainJob, sources, target, targetType, false, targetMainTracks); err != nil {
 			t.Fatalf("目标日志库所在实例的目标主库就绪失败: %v", err)
 		}
 		logTarget := guardOpenTarget(t, logPeer)
@@ -439,7 +444,7 @@ func TestLivePremigrateRejectsTargetSameAsOtherSource(t *testing.T) {
 
 		for _, force := range []bool{false, true} {
 			job := newDBPreMigrateJob("", currentType, peerType, DBPreMigrateStartParams{IncludeLogs: true, Force: force})
-			err := prepareOpenedTargetMainDB(context.Background(), job, sources, target, peerType, force)
+			err := prepareOpenedTargetMainDB(context.Background(), job, sources, target, peerType, force, targetMainTracks)
 
 			requireSameDBError(t, err, i18n.MsgDBMigrateMainLabel, i18n.MsgDBMigrateLogLabel)
 			requireSameSnapshot(t, fmt.Sprintf("Force=%t 时被拒绝之后的源日志库", force), before, snapshotTarget(t, sourceLog.DB, models))
@@ -616,4 +621,366 @@ func TestLiveSameTypeLogTargetSameAsMainTarget(t *testing.T) {
 		t.Fatalf("日志目标库与目标主库是同一个库，应沿用目标主库的句柄且不予关闭，得到的是另一个句柄=%t、needClose=%t", logTarget != targetMain, needClose)
 	}
 	requireSameSnapshot(t, "日志目标库指向目标主库时的目标主库", before, snapshotTarget(t, targetMain.DB, mainDBModels()))
+}
+
+// guardLogSchema 是日志目标库所在的模式名：与目标主库在同一个库里，由模式区分。
+const guardLogSchema = "nookmux_test_log_schema"
+
+// guardSchemaTargetKinds 是「目标日志库与目标主库同库、以模式区分」的整个迁移作业用例可以充当目标库的数据库：PostgreSQL
+// 与 openGauss。金仓不在其中：迁移作业末尾修复自增序列的一步（resetPostgresOwnedSequences）会列出金仓系统模式里的序列，
+// 读取它们时被拒绝，作业在那一步失败。
+var guardSchemaTargetKinds = []storetest.Kind{storetest.KindPostgres, storetest.KindOpenGauss}
+
+// guardSchemaTarget 给出整个迁移作业用例的目标库：guardSchemaTargetKinds 里当前库的下一种（当前库不在其中时取第一种），
+// 按这个顺序循环。PostgreSQL 系的三种库各作为当前库跑一遍时，PostgreSQL 与 openGauss 各充当一次目标库。
+func guardSchemaTarget(t *testing.T, current storetest.Target) (storetest.Target, bool) {
+	t.Helper()
+
+	start := 0
+	for i, kind := range guardSchemaTargetKinds {
+		if kind == current.Kind {
+			start = i + 1
+		}
+	}
+	for step := 0; step < len(guardSchemaTargetKinds); step++ {
+		kind := guardSchemaTargetKinds[(start+step)%len(guardSchemaTargetKinds)]
+		if kind == current.Kind {
+			continue
+		}
+		for _, peer := range storetest.Peers(t) {
+			if peer.Kind == kind {
+				return peer, true
+			}
+		}
+	}
+	return storetest.Target{}, false
+}
+
+// guardLogSchemaDSN 给出日志目标库的连接串：target 的连接串加上 search_path=searchPath。日志连接的当前模式是
+// search_path 上的第一个模式。
+func guardLogSchemaDSN(t *testing.T, target storetest.Target, searchPath string) string {
+	t.Helper()
+
+	separator := "?"
+	if strings.Contains(target.DSN, "?") {
+		separator = "&"
+	}
+	return target.DSN + separator + "search_path=" + url.QueryEscape(searchPath)
+}
+
+// guardResetLogSchema 在 main 所连的库里把模式 guardLogSchema 重建为空的模式，上一次运行留下的表一并删掉；测试结束时
+// 删除这个模式。
+func guardResetLogSchema(t *testing.T, main *dbstore.Handle) {
+	t.Helper()
+
+	drop := func() error {
+		return main.Exec("DROP SCHEMA IF EXISTS " + guardLogSchema + " CASCADE").Error
+	}
+	if err := drop(); err != nil {
+		t.Fatalf("删除模式 %s 失败: %v", guardLogSchema, err)
+	}
+	if err := main.Exec("CREATE SCHEMA " + guardLogSchema).Error; err != nil {
+		t.Fatalf("建模式 %s 失败: %v", guardLogSchema, err)
+	}
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("删除模式 %s 失败: %v", guardLogSchema, err)
+		}
+	})
+}
+
+// guardConnectDSN 按迁移目标库的方式打开 dsn 所指的库（dbType 是它按连接串识别出的类型），只连接、不动库里的表，
+// 测试结束时关闭。库里的表由另一个连接所在的用例负责清理。
+func guardConnectDSN(t *testing.T, dsn string, dbType string) *dbstore.Handle {
+	t.Helper()
+
+	handle, err := openDBByType(dsn, dbType)
+	if err != nil {
+		t.Fatalf("打开日志目标库失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := closeTarget(handle); err != nil {
+			t.Errorf("关闭日志目标库失败: %v", err)
+		}
+	})
+	return handle
+}
+
+// requireSeparateLogSchema 断言「目标日志库与目标主库同库、以模式区分」的用例前提：logHandle 与 main 的连接标识
+// 相同，是同一个库；logHandle 的当前模式是 guardLogSchema，与 main 的当前模式不同。两个连接因此不算同一个库
+// （sameDatabase），main 与它自己是同一个库。
+func requireSeparateLogSchema(t *testing.T, main *dbstore.Handle, logHandle *dbstore.Handle, dbType string) {
+	t.Helper()
+
+	mainID, mainErr := dbstore.GetDBIdentity(main.DB, dbType)
+	logID, logErr := dbstore.GetDBIdentity(logHandle.DB, dbType)
+	if mainErr != nil || logErr != nil {
+		t.Fatalf("读取连接标识失败：目标主库 %v，日志目标库 %v", mainErr, logErr)
+	}
+	if mainID != logID {
+		t.Fatalf("用例前提不成立：目标日志库（%s）与目标主库（%s）不是同一个库", logID, mainID)
+	}
+	mainSchema, err := currentSchema(main.DB)
+	if err != nil {
+		t.Fatalf("读取目标主库连接的当前模式失败: %v", err)
+	}
+	logSchema, err := currentSchema(logHandle.DB)
+	if err != nil {
+		t.Fatalf("读取日志目标库连接的当前模式失败: %v", err)
+	}
+	if logSchema != guardLogSchema || mainSchema == guardLogSchema {
+		t.Fatalf("用例前提不成立：日志目标库连接的当前模式 = %q（want %s），目标主库连接的当前模式 = %q", logSchema, guardLogSchema, mainSchema)
+	}
+	if same, err := sameDatabase(logHandle.DB, main.DB, dbType); err != nil || same {
+		t.Errorf("日志目标库与目标主库的当前模式不同（%s 与 %s），sameDatabase = %t（错误 %v），want false", logSchema, mainSchema, same, err)
+	}
+	if same, err := sameDatabase(main.DB, main.DB, dbType); err != nil || !same {
+		t.Errorf("目标主库与它自己是同一个库，sameDatabase = %t（错误 %v），want true", same, err)
+	}
+}
+
+// guardCreateUnrelatedTable 在 handle 所连连接的当前模式里建一张不属于本应用的表 unrelated_table，写入一行。
+func guardCreateUnrelatedTable(t *testing.T, handle *gorm.DB, note string) {
+	t.Helper()
+
+	if err := handle.Exec("CREATE TABLE unrelated_table (id integer primary key, note text)").Error; err != nil {
+		t.Fatalf("建不属于本应用的表失败: %v", err)
+	}
+	if err := handle.Exec("INSERT INTO unrelated_table (id, note) VALUES (1, ?)", note).Error; err != nil {
+		t.Fatalf("写入不属于本应用的表失败: %v", err)
+	}
+}
+
+// guardRequireUnrelatedRow 断言 handle 所连连接的当前模式里不属于本应用的表 unrelated_table 还在，带着写入的一行。
+func guardRequireUnrelatedRow(t *testing.T, handle *gorm.DB, note string) {
+	t.Helper()
+
+	if !handle.Migrator().HasTable("unrelated_table") {
+		t.Fatal("不属于本应用的表 unrelated_table 应保持不动，它已不在")
+	}
+	var got string
+	if err := handle.Raw("SELECT note FROM unrelated_table WHERE id = 1").Row().Scan(&got); err != nil {
+		t.Fatalf("读取不属于本应用的表失败: %v", err)
+	}
+	if got != note {
+		t.Errorf("unrelated_table 里原有的数据 = %q，want %q", got, note)
+	}
+}
+
+// TestLiveSameTypeLogTargetInSeparateSchema PostgreSQL 系上目标日志库与目标主库在同一个库、由模式区分（日志连接的
+// search_path 指向另一个模式）时，同类型迁移把日志目标库当作独立的库：
+//   - 目标主库全新安装只执行主库轨道（targetMainInstallTracks）；不迁移日志、没有单独给出日志目标库、日志目标库的
+//     连接串与目标主库相同时，执行的仍是主库轨道与日志库轨道；
+//   - openAndCheckTargetLogDB 带 Force 时返回另行连接的日志目标库：日志表与日志库轨道的版本行建在日志连接的当前
+//     模式里，这个模式里没有主库的应用表，也没有主库轨道的版本行；清空的只是这个模式里的应用表与版本表。目标主库
+//     所在模式里的表、数据与不属于本应用的表原样未动，里面没有版本表；
+//   - 日志连接的 search_path 只含日志模式，或在日志模式之后还带着目标主库所在的模式，结果相同。
+//
+// 源库与目标库之间的同库校验（checkNotSameDB）不比较模式：日志目标库所在的库就是源库时照样报同库错误。
+// 目标主库是当前库；源库取另一个种类的数据库，只读取它的连接标识。
+func TestLiveSameTypeLogTargetInSeparateSchema(t *testing.T) {
+	initGuardI18n(t)
+	current := storetest.Boot(t)
+	targetType := guardDBType(t, current)
+	if !inPostgreSQLFamily(targetType) {
+		t.Skipf("目标日志库以模式与目标主库区分只在 PostgreSQL 系上成立，当前是 %s 库", current.Kind)
+	}
+	peers := storetest.Peers(t)
+	if len(peers) == 0 {
+		t.Skip("没有其它种类的数据库可以充当源库")
+	}
+	source := guardConnect(t, peers[0])
+	sourceType := guardDBType(t, peers[0])
+	sources := migrateSources{main: source.DB, mainType: sourceType, log: source.DB, logType: sourceType}
+
+	targetMain := openMainHandleForSeeding(t)
+	if err := targetMain.AutoMigrate(&userstore.User{}, &logstore.Log{}); err != nil {
+		t.Fatalf("准备目标主库失败: %v", err)
+	}
+	seedGuardRows(t, targetMain.DB, &userstore.User{}, 3)
+	seedGuardRows(t, targetMain.DB, &logstore.Log{}, 2)
+	armIndexTrigger(t, targetMain.DB, &userstore.User{}, "idx_users_created_at")
+	guardCreateUnrelatedTable(t, targetMain.DB, "main")
+	before := snapshotTarget(t, targetMain.DB, mainDBModels())
+	mainSchema, err := currentSchema(targetMain.DB)
+	if err != nil {
+		t.Fatalf("读取目标主库连接的当前模式失败: %v", err)
+	}
+
+	for _, c := range []struct {
+		name       string
+		searchPath string
+	}{
+		{name: "search_path 只含日志模式", searchPath: guardLogSchema},
+		{name: "search_path 在日志模式之后带着目标主库所在的模式", searchPath: guardLogSchema + ", " + mainSchema},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			guardResetLogSchema(t, targetMain)
+			logDSN := guardLogSchemaDSN(t, current, c.searchPath)
+			logHandle := guardConnectDSN(t, logDSN, targetType)
+			requireSeparateLogSchema(t, targetMain, logHandle, targetType)
+			guardCreateUnrelatedTable(t, logHandle.DB, "log")
+
+			params := DBSameTypeMigrateStartParams{TargetDSN: current.DSN, TargetLogDSN: logDSN, IncludeLogs: true, Force: true}
+			tracks, err := targetMainInstallTracks(targetMain, targetType, params.TargetDSN, params.TargetLogDSN, params.IncludeLogs)
+			if err != nil {
+				t.Fatalf("判断目标主库全新安装执行的轨道失败: %v", err)
+			}
+			if !slices.Equal(tracks, targetMainOnlyTracks) {
+				t.Errorf("日志目标库是另一个模式时目标主库全新安装执行的轨道 = %v，want %v", tracks, targetMainOnlyTracks)
+			}
+			// 连接串里带着口令，用例名称不写出参数本身。
+			for _, logsInMain := range []struct {
+				name         string
+				targetLogDSN string
+				includeLogs  bool
+			}{
+				{name: "不迁移日志", includeLogs: false},
+				{name: "没有单独给出日志目标库", includeLogs: true},
+				{name: "日志目标库的连接串与目标主库相同", targetLogDSN: current.DSN, includeLogs: true},
+			} {
+				tracks, err := targetMainInstallTracks(targetMain, targetType, current.DSN, logsInMain.targetLogDSN, logsInMain.includeLogs)
+				if err != nil {
+					t.Fatalf("%s时判断目标主库全新安装执行的轨道失败: %v", logsInMain.name, err)
+				}
+				if !slices.Equal(tracks, targetMainTracks) {
+					t.Errorf("%s时日志数据写入目标主库所在的库，目标主库全新安装执行的轨道 = %v，want %v", logsInMain.name, tracks, targetMainTracks)
+				}
+			}
+
+			job := newDBSameTypeMigrateJob("", targetType, params)
+			logTarget, needClose, err := openAndCheckTargetLogDB(context.Background(), job, sources, params, targetMain, targetType)
+
+			if err != nil {
+				t.Fatalf("带 Force 时准备另一个模式里的日志目标库失败: %v", err)
+			}
+			if logTarget == targetMain || !needClose {
+				t.Fatalf("日志目标库与目标主库是两个库，应返回另行连接的日志目标库并由调用方关闭，得到另一个句柄=%t、needClose=%t", logTarget != targetMain, needClose)
+			}
+			t.Cleanup(func() {
+				if err := closeTarget(logTarget); err != nil {
+					t.Errorf("关闭日志目标库失败: %v", err)
+				}
+			})
+
+			kind := logTarget.Kind()
+			if !logTarget.Migrator().HasTable(&logstore.Log{}) {
+				t.Error("日志目标库就绪之后，日志连接的当前模式里没有日志表")
+			}
+			assertIndexesComplete(t, logTarget.DB, &logstore.Log{})
+			assertVersionRows(t, logTarget, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+			assertVersionRows(t, logTarget, dbschema.TrackMain, kind, nil)
+			for _, model := range mainDBModels() {
+				if _, isLog := model.(*logstore.Log); isLog {
+					continue
+				}
+				if logTarget.Migrator().HasTable(model) {
+					t.Errorf("日志连接的当前模式里不应有主库的应用表 %T", model)
+				}
+			}
+			guardRequireUnrelatedRow(t, logTarget.DB, "log")
+
+			requireSameSnapshot(t, "日志目标库就绪之后的目标主库", before, snapshotTarget(t, targetMain.DB, mainDBModels()))
+			assertNoVersionTable(t, targetMain, dbschema.TrackMain)
+			guardRequireUnrelatedRow(t, targetMain.DB, "main")
+		})
+	}
+
+	t.Run("源库与目标库之间的同库校验不比较模式", func(t *testing.T) {
+		guardResetLogSchema(t, targetMain)
+		logHandle := guardConnectDSN(t, guardLogSchemaDSN(t, current, guardLogSchema), targetType)
+		requireSeparateLogSchema(t, targetMain, logHandle, targetType)
+		// 日志目标库所在的库同时充当源主库与源日志库。
+		sameDatabaseSources := migrateSources{main: targetMain.DB, mainType: targetType, log: targetMain.DB, logType: targetType}
+		job := newDBSameTypeMigrateJob("", targetType, DBSameTypeMigrateStartParams{IncludeLogs: true})
+
+		err := checkTargetLogDBNotSource(job, sameDatabaseSources, logHandle.DB, targetType)
+
+		requireSameDBError(t, err, i18n.MsgDBMigrateLogLabel, i18n.MsgDBMigrateLogLabel)
+	})
+}
+
+// TestLivePremigrateLogTargetInSeparateSchema 数据库预迁移的目标日志库与目标主库在同一个库、由模式区分（PostgreSQL
+// 系），未带 Force 与带 Force 各迁移一次，是整个迁移作业；带 Force 的一次面对的是上一次迁移留下数据的两个模式。
+// 两次之后：
+//   - 日志连接的当前模式里有日志表，行数与源日志库相同；版本表里只有日志库轨道的版本行，记录的是全新库；
+//   - 目标主库所在模式里主库的表齐全，拷贝过来的数据都在，日志表里没有数据；版本表里只有主库轨道的版本行，记录的
+//     是全新库；
+//   - 两个模式里不属于本应用的表连同数据保持不动：带 Force 时清空的只是应用表与版本表，并且只在日志连接的当前
+//     模式里。
+//
+// 目标库是 PostgreSQL 或 openGauss（见 guardSchemaTarget），源库是当前库。用例往当前库之外的数据库写入数据。
+func TestLivePremigrateLogTargetInSeparateSchema(t *testing.T) {
+	requireCrossKinds(t)
+	current := storetest.Boot(t)
+	storetest.RunAsMaster(t)
+	if err := InitDB(); err != nil {
+		t.Fatalf("InitDB 失败: %v", err)
+	}
+	if err := InitLogDB(); err != nil {
+		t.Fatalf("InitLogDB 失败: %v", err)
+	}
+	seedGuardRows(t, dbstore.DB.DB, &userstore.User{}, 1)
+	seedGuardRows(t, dbstore.LOG_DB.DB, &logstore.Log{}, 2)
+	wantUsers := targetRows(t, dbstore.DB.DB, &userstore.User{})
+	wantLogs := targetRows(t, dbstore.LOG_DB.DB, &logstore.Log{})
+	target, ok := guardSchemaTarget(t, current)
+	if !ok {
+		t.Skip("没有 PostgreSQL 或 openGauss 库可以充当目标库")
+	}
+	targetType := guardDBType(t, target)
+	targetHandle := guardOpenTarget(t, target)
+	guardResetLogSchema(t, targetHandle)
+	logDSN := guardLogSchemaDSN(t, target, guardLogSchema)
+	logHandle := guardConnectDSN(t, logDSN, targetType)
+	requireSeparateLogSchema(t, targetHandle, logHandle, targetType)
+	t.Logf("源库 %s，目标主库与目标日志库所在的库 %s", current.Kind, target.Kind)
+	kind := targetHandle.Kind()
+
+	for _, force := range []bool{false, true} {
+		if force {
+			guardCreateUnrelatedTable(t, targetHandle.DB, "main")
+			guardCreateUnrelatedTable(t, logHandle.DB, "log")
+		}
+		params := DBPreMigrateStartParams{TargetDSN: target.DSN, TargetLogDSN: logDSN, IncludeLogs: true, Force: force}
+		job := newDBPreMigrateJob("", guardDBType(t, current), targetType, params)
+		if err := runDBPreMigrateJobWithContext(context.Background(), job, params); err != nil {
+			t.Fatalf("Force=%t 时迁移任务失败: %v", force, err)
+		}
+
+		for _, model := range mainDBModels() {
+			if !targetHandle.Migrator().HasTable(model) {
+				t.Errorf("Force=%t 时迁移结束后目标主库缺少表 %T", force, model)
+			}
+		}
+		if rows := targetRows(t, targetHandle.DB, &userstore.User{}); rows != wantUsers {
+			t.Errorf("Force=%t 时迁移结束后目标主库 users 的行数 = %d，want %d", force, rows, wantUsers)
+		}
+		if rows := targetRows(t, targetHandle.DB, &logstore.Log{}); rows != 0 {
+			t.Errorf("Force=%t 时迁移结束后目标主库里的日志表应没有数据，行数 = %d（日志只写入日志连接的当前模式）", force, rows)
+		}
+		assertVersionRows(t, targetHandle, dbschema.TrackMain, kind, []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, targetHandle, dbschema.TrackLog, kind, nil)
+
+		if !logHandle.Migrator().HasTable(&logstore.Log{}) {
+			t.Errorf("Force=%t 时迁移结束后日志连接的当前模式里没有日志表", force)
+		}
+		if rows := targetRows(t, logHandle.DB, &logstore.Log{}); rows != wantLogs {
+			t.Errorf("Force=%t 时迁移结束后日志连接的当前模式里 logs 的行数 = %d，want %d", force, rows, wantLogs)
+		}
+		assertVersionRows(t, logHandle, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, logHandle, dbschema.TrackMain, kind, nil)
+		for _, model := range mainDBModels() {
+			if _, isLog := model.(*logstore.Log); isLog {
+				continue
+			}
+			if logHandle.Migrator().HasTable(model) {
+				t.Errorf("Force=%t 时迁移结束后日志连接的当前模式里不应有主库的应用表 %T", force, model)
+			}
+		}
+		if force {
+			guardRequireUnrelatedRow(t, targetHandle.DB, "main")
+			guardRequireUnrelatedRow(t, logHandle.DB, "log")
+		}
+	}
 }

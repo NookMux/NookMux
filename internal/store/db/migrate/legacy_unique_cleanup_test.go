@@ -242,7 +242,7 @@ func TestReadyTargetMainDBOnLegacyUniqueIndexes(t *testing.T) {
 		target := openLegacyUniqueIndexesTargetTestDB(t)
 		assertLegacyIndexState(t, target, everyLegacyIndexName())
 
-		if err := readyTargetMainDB(ctx, copyTestHandle(target), false); err != nil {
+		if err := readyTargetMainDB(ctx, copyTestHandle(target), false, targetMainTracks); err != nil {
 			t.Fatalf("表里没有数据的目标库应通过空库检查，得到 %v", err)
 		}
 
@@ -258,7 +258,7 @@ func TestReadyTargetMainDBOnLegacyUniqueIndexes(t *testing.T) {
 		target := openLegacyUniqueIndexesTargetTestDB(t)
 		seedGuardRows(t, target, &passkeystore.PasskeyCredential{}, 2)
 
-		if err := readyTargetMainDB(ctx, copyTestHandle(target), true); err != nil {
+		if err := readyTargetMainDB(ctx, copyTestHandle(target), true, targetMainTracks); err != nil {
 			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 		}
 

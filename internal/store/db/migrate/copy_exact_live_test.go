@@ -171,7 +171,7 @@ func copyLiveOpenPeer(t *testing.T, peer storetest.Target) *dbstore.Handle {
 		copyLiveClose(t, "目标库 "+string(peer.Kind), handle.DB)
 	})
 	storetest.DropAllTables(t, handle.DB)
-	if err := readyTargetMainDB(context.Background(), handle, false); err != nil {
+	if err := readyTargetMainDB(context.Background(), handle, false, targetMainTracks); err != nil {
 		t.Fatalf("目标库 %s 全新安装失败: %v", peer.Kind, err)
 	}
 	if err := ensureTargetMainDBEmptyOrForce(context.Background(), handle.DB, false); err != nil {

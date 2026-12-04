@@ -80,14 +80,19 @@ func logDBPreMigrateStart(job *DBPreMigrateJob, targetType string, params DBPreM
 	appendMigrateLog(job, i18n.MsgDBMigrateLogOptions, map[string]any{"IncludeLogs": params.IncludeLogs, "Force": params.Force})
 }
 
-// prepareTargetMainDB 打开数据库预迁移的目标主库，让它按 prepareOpenedTargetMainDB 的顺序具备
-// 迁移条件，返回它的句柄。
+// prepareTargetMainDB 打开数据库预迁移的目标主库，让它按 prepareOpenedTargetMainDB 的顺序具备迁移条件，全新安装
+// 执行的轨道按日志数据写入哪个库决定（见 targetMainInstallTracks）。返回它的句柄。
 func prepareTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, params DBPreMigrateStartParams, targetType string) (*dbstore.Handle, error) {
 	targetMainDB, err := openDBByType(params.TargetDSN, targetType)
 	if err != nil {
 		return nil, i18n.NewError(i18n.MsgDBMigrateConnectTargetMainFail).WithCause(err)
 	}
-	if err := prepareOpenedTargetMainDB(ctx, job, sources, targetMainDB, targetType, params.Force); err != nil {
+	tracks, err := targetMainInstallTracks(targetMainDB, targetType, params.TargetDSN, params.TargetLogDSN, params.IncludeLogs)
+	if err != nil {
+		_ = closeTarget(targetMainDB)
+		return nil, err
+	}
+	if err := prepareOpenedTargetMainDB(ctx, job, sources, targetMainDB, targetType, params.Force, tracks); err != nil {
 		_ = closeTarget(targetMainDB)
 		return nil, err
 	}
@@ -95,13 +100,14 @@ func prepareTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sources migr
 }
 
 // prepareOpenedTargetMainDB 让已连接的目标主库具备迁移条件：先确认它不是任何一个源库（见
-// checkTargetMainDBNotSource）、是空库（或已带 Force），两项都通过之后才改动目标库。任何一项不通过
-// 都返回错误，此时目标库上没有发生任何 DDL。
-func prepareOpenedTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, targetMainDB *dbstore.Handle, targetType string, force bool) error {
+// checkTargetMainDBNotSource）、是空库（或已带 Force），两项都通过之后才改动目标库，对它执行全新安装的 tracks
+// 这几条轨道（取 targetMainTracks 或 targetMainOnlyTracks，见 targetMainInstallTracks）。任何一项不通过都返回错误，
+// 此时目标库上没有发生任何 DDL。
+func prepareOpenedTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, targetMainDB *dbstore.Handle, targetType string, force bool, tracks []dbschema.Track) error {
 	if err := checkTargetMainDBNotSource(job, sources, targetMainDB.DB, targetType); err != nil {
 		return err
 	}
-	return readyTargetMainDB(ctx, targetMainDB, force)
+	return readyTargetMainDB(ctx, targetMainDB, force, tracks)
 }
 
 // migrateJobRecorder 抽象预迁移与同类型迁移 job 的进度记录能力，使两个
@@ -172,11 +178,10 @@ func resetPGFamilyTargetSequences(job migrateJobRecorder, targetType string, mai
 
 // readyTargetMainDB 让已确认不是任何一个源库的目标主库就绪：先确认它是空库（已带 Force 时不检查），通过之后
 // 才改动目标库——带 Force 时先删掉目标库里属于本应用的表（dropTargetTables），再对它执行全新安装
-// （dbmigrate.InstallFresh，
-// 执行 targetMainTracks 里的两条轨道）。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。全新安装之后
-// 目标主库的结构由内嵌的版本 1 脚本建出，版本表记录的是全新库、全部已应用，与随后拷贝进来的数据一致。
-// 同类型迁移与数据库预迁移共用。
-func readyTargetMainDB(ctx context.Context, target *dbstore.Handle, force bool) error {
+// （dbmigrate.InstallFresh，执行 tracks 里的轨道）。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。
+// 全新安装之后目标主库的结构由内嵌的版本 1 脚本建出，版本表记录的是全新库、全部已应用，与随后拷贝进来的数据
+// 一致。同类型迁移与数据库预迁移共用。
+func readyTargetMainDB(ctx context.Context, target *dbstore.Handle, force bool, tracks []dbschema.Track) error {
 	if err := ensureTargetMainDBEmptyOrForce(ctx, target.DB, force); err != nil {
 		return err
 	}
@@ -185,7 +190,7 @@ func readyTargetMainDB(ctx context.Context, target *dbstore.Handle, force bool) 
 			return i18n.NewError(i18n.MsgDBMigrateSchemaTargetMainFail).WithCause(err)
 		}
 	}
-	if err := InstallFresh(ctx, target, FreshInstallOptions{Tracks: targetMainTracks}); err != nil {
+	if err := InstallFresh(ctx, target, FreshInstallOptions{Tracks: tracks}); err != nil {
 		return i18n.NewError(i18n.MsgDBMigrateSchemaTargetMainFail).WithCause(err)
 	}
 	return nil
@@ -271,30 +276,19 @@ func nonEmptyTables(ctx context.Context, target *gorm.DB, models []any) ([]strin
 }
 
 // prepareTargetLogDB 给出日志表的迁移目标：不拷贝日志、或目标日志库与目标主库是同一个库（连接串相同，
-// 或连接串写法不同但按连接标识判断是同一个库）时，它就是目标主库的句柄（needClose 为 false，不予关闭，
+// 或连接串写法不同但按连接标识与当前模式判断是同一个库）时，它就是目标主库的句柄（needClose 为 false，不予关闭，
 // 由调用方管理）；目标日志库是独立的库时打开它，并让它按 prepareOpenedTargetLogDB 的顺序具备迁移
 // 条件，返回它的句柄，由调用方关闭。
 func prepareTargetLogDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, params DBPreMigrateStartParams, targetMainDB *dbstore.Handle, targetType string) (*dbstore.Handle, bool, error) {
-	if !params.IncludeLogs {
-		return targetMainDB, false, nil
-	}
-
-	targetLogDSN := strings.TrimSpace(params.TargetLogDSN)
-	if targetLogDSN == "" {
-		targetLogDSN = strings.TrimSpace(params.TargetDSN)
-	}
-	logType, err := infradb.ParseDBTypeFromDSN(targetLogDSN)
+	spec, includeLogs, err := resolveTargetLogSpec(params.TargetDSN, params.TargetLogDSN, params.IncludeLogs, targetType)
 	if err != nil {
 		return nil, false, err
 	}
-	if logType != targetType {
-		return nil, false, i18n.NewError(i18n.MsgDBMigrateTargetLogTypeMismatch)
-	}
-	if targetLogDSN == strings.TrimSpace(params.TargetDSN) {
+	if !includeLogs || spec.dsn == strings.TrimSpace(params.TargetDSN) {
 		return targetMainDB, false, nil
 	}
 
-	targetLogDB, err := openTargetLogDB(targetLogDSN, logType, targetMainDB, targetType)
+	targetLogDB, err := openTargetLogDB(spec.dsn, spec.dbType, targetMainDB, targetType)
 	if err != nil {
 		return nil, false, err
 	}
@@ -303,7 +297,7 @@ func prepareTargetLogDB(ctx context.Context, job *DBPreMigrateJob, sources migra
 	}
 
 	appendMigrateLog(job, i18n.MsgDBMigrateLogSeparateLog)
-	if err := prepareOpenedTargetLogDB(ctx, job, sources, targetLogDB, logType, targetMainDB, params.Force); err != nil {
+	if err := prepareOpenedTargetLogDB(ctx, job, sources, targetLogDB, spec.dbType, targetMainDB, params.Force); err != nil {
 		_ = closeTarget(targetLogDB)
 		return nil, false, err
 	}

@@ -48,9 +48,36 @@ func openDBByType(dsn string, dbType string) (*dbstore.Handle, error) {
 	return target, nil
 }
 
-// openTargetLogDB 按连接串 targetLogDSN 打开日志目标库，它与目标主库是不是同一个库按连接标识判断
-// （sameDatabase）。是同一个库时日志随主库写入这个库：关闭刚打开的连接，返回目标主库的句柄
-// mainDB；是两个库时返回新打开的句柄，它是独立的日志目标库。连接失败与取不到连接标识都返回错误。
+// targetLogSpec 是迁移参数给出的日志目标库：连接串与按它识别出的类型。
+type targetLogSpec struct {
+	dsn    string
+	dbType string
+}
+
+// resolveTargetLogSpec 读出迁移参数里的日志目标库。不迁移日志时 found 为 false：日志表只是目标主库里的一张应用表，
+// 没有单独的日志目标库。迁移日志时取日志目标库的连接串，没有给出时它与目标主库相同；日志目标库的类型必须与目标
+// 主库（targetType）相同，连接串无法识别或类型不同都返回错误。
+func resolveTargetLogSpec(targetDSN string, targetLogDSN string, includeLogs bool, targetType string) (spec targetLogSpec, found bool, err error) {
+	if !includeLogs {
+		return targetLogSpec{}, false, nil
+	}
+	dsn := strings.TrimSpace(targetLogDSN)
+	if dsn == "" {
+		dsn = strings.TrimSpace(targetDSN)
+	}
+	dbType, err := db.ParseDBTypeFromDSN(dsn)
+	if err != nil {
+		return targetLogSpec{}, false, err
+	}
+	if dbType != targetType {
+		return targetLogSpec{}, false, i18n.NewError(i18n.MsgDBMigrateTargetLogTypeMismatch)
+	}
+	return targetLogSpec{dsn: dsn, dbType: dbType}, true, nil
+}
+
+// openTargetLogDB 按连接串 targetLogDSN 打开日志目标库，它与目标主库是不是同一个库由 sameDatabase 判定。是同一个库
+// 时日志随主库写入这个库：关闭刚打开的连接，返回目标主库的句柄 mainDB；是两个库时返回新打开的句柄，它是独立的日志
+// 目标库。连接失败、取不到连接标识或当前模式都返回错误。
 func openTargetLogDB(targetLogDSN string, logType string, mainDB *dbstore.Handle, targetType string) (*dbstore.Handle, error) {
 	targetLogDB, err := openDBByType(targetLogDSN, logType)
 	if err != nil {

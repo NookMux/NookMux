@@ -96,7 +96,7 @@ func TestLivePremigrateTargetOnLegacyUniqueIndexes(t *testing.T) {
 	t.Run("带 Force", func(t *testing.T) {
 		target := openTargetWithLegacyUniqueIndexes(t)
 
-		if err := readyTargetMainDB(ctx, target, true); err != nil {
+		if err := readyTargetMainDB(ctx, target, true, targetMainTracks); err != nil {
 			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 		}
 
@@ -110,7 +110,7 @@ func TestLivePremigrateTargetOnLegacyUniqueIndexes(t *testing.T) {
 	t.Run("未带 Force、表里没有数据", func(t *testing.T) {
 		target := openTargetWithLegacyUniqueIndexes(t)
 
-		if err := readyTargetMainDB(ctx, target, false); err != nil {
+		if err := readyTargetMainDB(ctx, target, false, targetMainTracks); err != nil {
 			t.Fatalf("表里没有数据的目标库应通过空库检查，得到 %v", err)
 		}
 

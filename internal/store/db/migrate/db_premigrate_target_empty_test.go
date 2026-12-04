@@ -39,7 +39,7 @@ func openTargetEmptyTestDB(t *testing.T, role string, prepare func(*dbstore.Hand
 
 // freshTargetMain 与迁移的目标主库走同一条路径：确认目标库是空库之后做全新安装，执行主库轨道与日志库轨道。
 func freshTargetMain(target *dbstore.Handle) error {
-	return readyTargetMainDB(context.Background(), target, false)
+	return readyTargetMainDB(context.Background(), target, false, targetMainTracks)
 }
 
 // openFreshTargetMain 打开一个按 freshTargetMain 建好全部表的目标主库，返回它的句柄，测试结束时关闭。

@@ -2,7 +2,9 @@ package dbmigrate
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"github.com/NookMux/NookMux/internal/i18n"
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
@@ -149,8 +151,10 @@ func checkNotSameDB(job migrateJobRecorder, src *gorm.DB, srcType string, dst *g
 	return nil
 }
 
-// sameDatabase 报告同属 dbType 这一种数据库的两个连接 a、b 是不是指向同一个库：按 dbType 取两个连接的
-// 标识后比较，取法与 checkNotSameDB 相同。取不到任一侧的标识时返回错误。
+// sameDatabase 报告同属 dbType 这一种数据库的两个连接 a、b 是不是指向同一个库：先按 dbType 取两个连接的标识
+// 后比较，取法与 checkNotSameDB 相同；标识相同而 dbType 属于 PostgreSQL 系时再比较两个连接的当前模式
+// （见 currentSchema）。同一个库用不同的 search_path 连接时当前模式不同，算作两个库：不带模式名建出的表各在
+// 各自的当前模式里，一个连接上的建表、清表不涉及另一个模式。取不到任一侧的标识或当前模式时返回错误。
 func sameDatabase(a *gorm.DB, b *gorm.DB, dbType string) (bool, error) {
 	identityType, _ := sameDBIdentityTypes(dbType, dbType)
 	aID, err := dbstore.GetDBIdentity(a, identityType)
@@ -161,7 +165,39 @@ func sameDatabase(a *gorm.DB, b *gorm.DB, dbType string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return aID == bID, nil
+	if aID != bID {
+		return false, nil
+	}
+	if !inPostgreSQLFamily(dbType) {
+		return true, nil
+	}
+	aSchema, err := currentSchema(a)
+	if err != nil {
+		return false, err
+	}
+	bSchema, err := currentSchema(b)
+	if err != nil {
+		return false, err
+	}
+	return aSchema == bSchema, nil
+}
+
+// inPostgreSQLFamily 报告 dbType 是否属于 PostgreSQL 系：PostgreSQL、openGauss、金仓。
+func inPostgreSQLFamily(dbType string) bool {
+	return dbType == infradb.DatabaseTypePostgreSQL || dbType == infradb.DatabaseTypeKingbase || dbType == infradb.DatabaseTypeOpenGauss
+}
+
+// currentSchema 返回 PostgreSQL 系连接的当前模式名（current_schema()）：不带模式名建出的表都在这个模式里。search_path
+// 上没有任何存在的模式时当前模式为空，这样的连接建不了表，按错误返回。
+func currentSchema(db *gorm.DB) (string, error) {
+	var name sql.NullString
+	if err := db.Raw("SELECT current_schema()").Row().Scan(&name); err != nil {
+		return "", fmt.Errorf("读取连接的当前模式失败: %w", err)
+	}
+	if !name.Valid || strings.TrimSpace(name.String) == "" {
+		return "", errors.New("连接的 search_path 上没有存在的模式，当前模式为空")
+	}
+	return name.String, nil
 }
 
 // checkTargetMainDBNotSource 确认目标主库不是任何一个源库：它与源主库、与源日志库分别是两个库。日志库
@@ -192,9 +228,6 @@ func checkTargetLogDBNotSource(job migrateJobRecorder, sources migrateSources, t
 // 而只有一侧是 openGauss 时都按 openGauss 取——openGauss 内核没有 system_identifier，它的实例
 // 指纹要由它支持的那组查询取得，这组查询在 PostgreSQL 系的各个内核上都能执行。
 func sameDBIdentityTypes(srcType, dstType string) (srcIdentityType string, dstIdentityType string) {
-	inPostgreSQLFamily := func(dbType string) bool {
-		return dbType == infradb.DatabaseTypePostgreSQL || dbType == infradb.DatabaseTypeKingbase || dbType == infradb.DatabaseTypeOpenGauss
-	}
 	if inPostgreSQLFamily(srcType) && inPostgreSQLFamily(dstType) &&
 		(srcType == infradb.DatabaseTypeOpenGauss) != (dstType == infradb.DatabaseTypeOpenGauss) {
 		return infradb.DatabaseTypeOpenGauss, infradb.DatabaseTypeOpenGauss
@@ -213,10 +246,16 @@ func openTargetMainDB(job *DBSameTypeMigrateJob, params DBSameTypeMigrateStartPa
 }
 
 // prepareSameTypeTargetMainDBAfterCheck 让已确认不是源库的目标主库就绪：先确认它是空库（或已带
-// Force），通过之后才改动目标库。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。
+// Force），通过之后才改动目标库，全新安装执行的轨道按日志数据写入哪个库决定（见
+// targetMainInstallTracks）。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。
 func prepareSameTypeTargetMainDBAfterCheck(ctx context.Context, job *DBSameTypeMigrateJob, targetMainDB *dbstore.Handle, params DBSameTypeMigrateStartParams) error {
 	appendMigrateLog(job, i18n.MsgDBMigrateLogSchemaMain)
-	if err := readyTargetMainDB(ctx, targetMainDB, params.Force); err != nil {
+	targetType := dbstore.KindToDBType(targetMainDB.Kind())
+	tracks, err := targetMainInstallTracks(targetMainDB, targetType, params.TargetDSN, params.TargetLogDSN, params.IncludeLogs)
+	if err != nil {
+		return err
+	}
+	if err := readyTargetMainDB(ctx, targetMainDB, params.Force, tracks); err != nil {
 		return err
 	}
 	appendMigrateLog(job, i18n.MsgDBMigrateLogMainReady)
@@ -224,32 +263,21 @@ func prepareSameTypeTargetMainDBAfterCheck(ctx context.Context, job *DBSameTypeM
 }
 
 // openAndCheckTargetLogDB 给出日志数据的写入目标：不迁移日志、或日志目标库与目标主库是同一个库
-// （连接串相同，或连接串写法不同但按连接标识判断是同一个库）时，就是目标主库的句柄（needClose 为 false）；
-// 否则连接独立的日志目标库，先校验它不是任何一个源库，再确认它是空库并做全新安装（带 Force 时先清空），
-// 返回它的句柄，由调用方关闭。
+// （连接串相同，或连接串写法不同但按连接标识与当前模式判断是同一个库）时，就是目标主库的句柄
+// （needClose 为 false）；否则连接独立的日志目标库，先校验它不是任何一个源库，再确认它是空库并做
+// 全新安装（带 Force 时先清空），返回它的句柄，由调用方关闭。
 func openAndCheckTargetLogDB(ctx context.Context, job *DBSameTypeMigrateJob, sources migrateSources, params DBSameTypeMigrateStartParams, targetMainDB *dbstore.Handle, targetType string) (*dbstore.Handle, bool, error) {
-	if !params.IncludeLogs {
-		return targetMainDB, false, nil
-	}
-
-	targetLogDSN := strings.TrimSpace(params.TargetLogDSN)
-	if targetLogDSN == "" {
-		targetLogDSN = strings.TrimSpace(params.TargetDSN)
-	}
-	logType, err := infradb.ParseDBTypeFromDSN(targetLogDSN)
+	spec, includeLogs, err := resolveTargetLogSpec(params.TargetDSN, params.TargetLogDSN, params.IncludeLogs, targetType)
 	if err != nil {
 		return nil, false, err
 	}
-	if logType != targetType {
-		return nil, false, i18n.NewError(i18n.MsgDBMigrateTargetLogTypeMismatch)
-	}
-	if targetLogDSN == strings.TrimSpace(params.TargetDSN) {
-		// 日志库与主库共用同一个目标库，主库已校验通过
+	if !includeLogs || spec.dsn == strings.TrimSpace(params.TargetDSN) {
+		// 不拷贝日志，或日志目标库与目标主库是同一个库：日志随主库写入它，主库已校验通过
 		return targetMainDB, false, nil
 	}
 
 	appendMigrateLog(job, i18n.MsgDBMigrateLogConnLog)
-	targetLogDB, err := openTargetLogDB(targetLogDSN, logType, targetMainDB, targetType)
+	targetLogDB, err := openTargetLogDB(spec.dsn, spec.dbType, targetMainDB, targetType)
 	if err != nil {
 		return nil, false, err
 	}

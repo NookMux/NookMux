@@ -67,7 +67,7 @@ func TestLivePremigrateTargetOnLegacyQuotaData(t *testing.T) {
 	t.Run("未带 Force、表里有数据", func(t *testing.T) {
 		target := openLegacyQuotaDataTarget(t, true)
 
-		err := readyTargetMainDB(ctx, target, false)
+		err := readyTargetMainDB(ctx, target, false, targetMainTracks)
 
 		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "quota_data")
 		assertLegacyQuotaDataColumns(t, target.DB, true)
@@ -78,7 +78,7 @@ func TestLivePremigrateTargetOnLegacyQuotaData(t *testing.T) {
 	t.Run("未带 Force、表里没有数据", func(t *testing.T) {
 		target := openLegacyQuotaDataTarget(t, false)
 
-		if err := readyTargetMainDB(ctx, target, false); err != nil {
+		if err := readyTargetMainDB(ctx, target, false, targetMainTracks); err != nil {
 			t.Fatalf("表里没有数据的目标库应通过空库检查，得到 %v", err)
 		}
 
@@ -91,7 +91,7 @@ func TestLivePremigrateTargetOnLegacyQuotaData(t *testing.T) {
 	t.Run("带 Force", func(t *testing.T) {
 		target := openLegacyQuotaDataTarget(t, true)
 
-		if err := readyTargetMainDB(ctx, target, true); err != nil {
+		if err := readyTargetMainDB(ctx, target, true, targetMainTracks); err != nil {
 			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 		}
 

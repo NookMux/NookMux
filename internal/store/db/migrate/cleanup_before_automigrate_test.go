@@ -214,7 +214,7 @@ func TestReadyTargetMainDBRebuildsLegacyTarget(t *testing.T) {
 	armIndexTrigger(t, handle, &userstore.User{}, "idx_users_created_at")
 	before := snapshotTarget(t, handle, mainDBModels())
 
-	err := readyTargetMainDB(ctx, copyTestHandle(handle), false)
+	err := readyTargetMainDB(ctx, copyTestHandle(handle), false, targetMainTracks)
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users", "quota_data")
 	requireSameSnapshot(t, "目标主库", before, snapshotTarget(t, handle, mainDBModels()))
@@ -230,7 +230,7 @@ func TestReadyTargetMainDBRebuildsLegacyTarget(t *testing.T) {
 	}
 	assertNoVersionTable(t, copyTestHandle(handle), dbschema.TrackMain)
 
-	if err := readyTargetMainDB(ctx, copyTestHandle(handle), true); err != nil {
+	if err := readyTargetMainDB(ctx, copyTestHandle(handle), true, targetMainTracks); err != nil {
 		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 	}
 

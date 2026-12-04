@@ -32,7 +32,10 @@ import (
 //     （TestReadyTargetMainDBReturnsDropTableError）；
 //   - 同库判定对 SQLite 源库不做比较，其余源库取不到连接标识时拒绝继续（TestCheckNotSameDB*）；
 //   - 目标库的同库校验覆盖两个源库：目标主库、独立的目标日志库各与源主库和源日志库比较，错误指出的是
-//     实际比较的那两个库（TestTargetChecksCompareBothSources）。
+//     实际比较的那两个库（TestTargetChecksCompareBothSources）；
+//   - 日志数据写入目标主库所在的库时，目标主库全新安装执行主库轨道与日志库轨道；迁移日志而日志目标库的连接串
+//     无法识别或类型与目标主库不同时返回错误（TestTargetMainInstallTracksWithoutSeparateLogTarget）。日志目标库是
+//     另一个库的情形要连接日志目标库判断，由真实库用例 TestLiveSameTypeLogTargetInSeparateSchema 覆盖。
 //
 // db_migrate_target_guard_live_test.go 在真实数据库上验证同一条路径，并共用这里的数据准备与断言。
 
@@ -259,13 +262,13 @@ func TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	armIndexTrigger(t, target, &userstore.User{}, "idx_users_created_at")
 	before := snapshotTarget(t, target, mainDBModels())
 
-	err := readyTargetMainDB(ctx, copyTestHandle(target), false)
+	err := readyTargetMainDB(ctx, copyTestHandle(target), false, targetMainTracks)
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users")
 	requireSameSnapshot(t, "目标主库", before, snapshotTarget(t, target, mainDBModels()))
 	assertNoVersionTable(t, copyTestHandle(target), dbschema.TrackMain)
 
-	if err := readyTargetMainDB(ctx, copyTestHandle(target), true); err != nil {
+	if err := readyTargetMainDB(ctx, copyTestHandle(target), true, targetMainTracks); err != nil {
 		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 	}
 	for _, model := range mainDBModels() {
@@ -298,7 +301,7 @@ func TestReadyTargetMainDBForceDropsVersionTable(t *testing.T) {
 	target := openTargetEmptyTestDB(t, "main", func(db *dbstore.Handle) error {
 		return db.AutoMigrate(&userstore.User{})
 	})
-	if err := readyTargetMainDB(ctx, copyTestHandle(target), false); err != nil {
+	if err := readyTargetMainDB(ctx, copyTestHandle(target), false, targetMainTracks); err != nil {
 		t.Fatalf("未带 Force 时目标主库就绪失败: %v", err)
 	}
 	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
@@ -306,7 +309,7 @@ func TestReadyTargetMainDBForceDropsVersionTable(t *testing.T) {
 	}
 	seedGuardRows(t, target, &userstore.User{}, 3)
 
-	if err := readyTargetMainDB(ctx, copyTestHandle(target), true); err != nil {
+	if err := readyTargetMainDB(ctx, copyTestHandle(target), true, targetMainTracks); err != nil {
 		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 	}
 
@@ -328,7 +331,7 @@ func TestReadyTargetMainDBReturnsDropTableError(t *testing.T) {
 	seedGuardRows(t, target, &userstore.User{}, 3)
 	failFirstStatementContaining(t, target, "DROP TABLE IF EXISTS `users`")
 
-	err := readyTargetMainDB(ctx, copyTestHandle(target), true)
+	err := readyTargetMainDB(ctx, copyTestHandle(target), true, targetMainTracks)
 
 	if !errors.Is(err, errTargetFault) {
 		t.Fatalf("清空目标库出错时应返回带注入错误的错误，得到 %v", err)
@@ -421,6 +424,43 @@ func TestSameTypeTargetRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 		t.Errorf("带 Force 时就绪之后 users 的行数 = %d，want 0", rows)
 	}
 	requireFreshTargetMain(t, copyTestHandle(target), dialect.SQLite)
+}
+
+// TestTargetMainInstallTracksWithoutSeparateLogTarget 日志数据写入目标主库所在的库时，目标主库全新安装执行主库轨道与
+// 日志库轨道（targetMainTracks）：不迁移日志（这时不看日志目标库的连接串）、没有单独给出日志目标库、日志目标库的
+// 连接串与目标主库相同。迁移日志而日志目标库的连接串无法识别时返回错误，类型与目标主库不同时返回「目标日志库类型
+// 必须与目标主库一致」的错误。这些情形都不连接日志目标库；目标主库的句柄在这里是一个 SQLite 连接。
+func TestTargetMainInstallTracksWithoutSeparateLogTarget(t *testing.T) {
+	initGuardI18n(t)
+	targetMain := copyTestHandle(openTargetEmptyTestDB(t, "tracks", func(*dbstore.Handle) error { return nil }))
+	const (
+		targetType = infradb.DatabaseTypePostgreSQL
+		mainDSN    = "postgres://user@host:5432/target"
+	)
+	for _, c := range []struct {
+		name         string
+		targetLogDSN string
+		includeLogs  bool
+	}{
+		{name: "不迁移日志", targetLogDSN: "无法识别的连接串", includeLogs: false},
+		{name: "没有单独给出日志目标库", targetLogDSN: "", includeLogs: true},
+		{name: "日志目标库的连接串与目标主库相同", targetLogDSN: " " + mainDSN + " ", includeLogs: true},
+	} {
+		tracks, err := targetMainInstallTracks(targetMain, targetType, " "+mainDSN+" ", c.targetLogDSN, c.includeLogs)
+		if err != nil {
+			t.Errorf("%s：应得到两条轨道，得到错误 %v", c.name, err)
+			continue
+		}
+		if !slices.Equal(tracks, targetMainTracks) {
+			t.Errorf("%s：目标主库全新安装执行的轨道 = %v，want %v", c.name, tracks, targetMainTracks)
+		}
+	}
+
+	if _, err := targetMainInstallTracks(targetMain, targetType, mainDSN, "无法识别的连接串", true); err == nil {
+		t.Error("迁移日志而日志目标库的连接串无法识别时应返回错误")
+	}
+	_, err := targetMainInstallTracks(targetMain, targetType, mainDSN, "mysql://user@host/logs", true)
+	_ = requireI18nError(t, err, i18n.MsgDBMigrateTargetLogTypeMismatch)
 }
 
 // TestCheckNotSameDBSkipsSQLiteSource 源库为 SQLite 时不比较连接标识：两个连接都是 nil 也照常通过。
