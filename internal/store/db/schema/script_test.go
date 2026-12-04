@@ -179,6 +179,7 @@ func TestLoadAcceptsRepeatableStatements(t *testing.T) {
 		{"PostgreSQL 的删索引语句带 CASCADE", "postgres", script("true", "DROP INDEX IF EXISTS i CASCADE")},
 		{"加列语句的类型带长度与小数位、默认值带括号", "postgres", script("true", "ALTER TABLE t ADD COLUMN IF NOT EXISTS c numeric(10, 2) DEFAULT (0)")},
 		{"行尾只有 -- 的注释", "postgres", "-- @rollback_safe true\n--\n-- @statement\n--\nCREATE TABLE IF NOT EXISTS t (a int) -- 说明 --\n--"},
+		{"头部的行注释后面是制表符", "postgres", "-- @rollback_safe true\n--\t说明：-- 的后面是制表符\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { loadOK(t, c.dir, 2, "change", c.body) })
@@ -407,7 +408,8 @@ func TestLoadRejectsMalformedFiles(t *testing.T) {
 		{"rollback_safe 缺少取值", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n"}, "无法识别"},
 		{"rollback_safe 重复声明", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe true\n-- @rollback_safe false\n"}, "重复声明了 rollback_safe"},
 		{"没有登记的声明", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @legacy_only true\n-- @rollback_safe true\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n"}, "无法识别"},
-		{"声明与短横线之间没有空白", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "--@rollback_safe true\n"}, "只能有注释与声明"},
+		{"声明与短横线之间没有空白", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "--@rollback_safe true\n"}, "行注释 -- 的后面必须跟空白或是行尾"},
+		{"头部的行注释后面直接接文字", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- 说明\n--注释\n-- @rollback_safe true\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n"}, "第一个标记行之前的注释 \"--注释\"：行注释 -- 的后面必须跟空白或是行尾"},
 		{"声明写在标记行之后", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe true\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n-- @rollback_safe false\n"}, "声明只能写在第一个标记行之前"},
 		{"标记行之前有语句", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe true\nSELECT 1\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n"}, "只能有注释与声明"},
 		{"没有语句块", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe true\n"}, "没有语句块"},

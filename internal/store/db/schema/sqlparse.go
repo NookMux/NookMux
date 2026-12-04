@@ -31,8 +31,8 @@ const (
 )
 
 // errDashComment 表示行注释 -- 的后面直接接着文字：MySQL 把这种写法当作语法错误。行注释的后面必须是空白
-// （换行也算空白）或者行尾。
-var errDashComment = fmt.Errorf("行注释 -- 的后面必须跟空白")
+// （换行也算空白）或者行尾。脚本头部与语句块里的行注释按同一个判断核对，报错都用它。
+var errDashComment = fmt.Errorf("行注释 -- 的后面必须跟空白或是行尾")
 
 // isSQLSpace 判断 c 是不是 SQL 文本里的空白字符：空格、制表符、换行、回车等。
 func isSQLSpace(c byte) bool {
