@@ -30,7 +30,7 @@
 
 ### GORM 整行保存、带 LIMIT 的删除与 SQLite 上删列
 **后果**:整行 `Save` 在 UPDATE 影响 0 行时回退成 INSERT,复活软删除的行;主键与零值时间进 SET,被达梦(-2664 修改自增列)与 MySQL(1292 零值时间)拒绝;带 `LIMIT` 的 `DELETE` 并非六库通用;SQLite 上 `DropColumn` 重建表后该表索引全部丢失。
-**规则**:`internal/store/AGENTS.md` 的「错误与写入约定」与多库兼容规范 — 更新用带主键条件的按列更新,主键只作 WHERE 条件;按范围删除用句柄的 `DeleteInBatches`;删旧列排在 `AutoMigrate` 之前。
+**规则**:`internal/store/AGENTS.md` 的「错误与写入约定」与多库兼容规范 — 更新用带主键条件的按列更新,主键只作 WHERE 条件;按范围删除用句柄的 `DeleteInBatches`;删旧列排在 `AutoMigrate` 之前,这个顺序在只对存量库执行的对账迁移 `reconcileLegacyMain` 里。
 **场景**:Passkey 登录成功后整行保存凭据,零值的登记时间被写进 SET,MySQL 以 1292 拒绝,登录无法完成;达梦上保存个人资料时主键进了 SET(-2664),保存失败。
 
 ---
