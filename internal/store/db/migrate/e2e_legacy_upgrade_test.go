@@ -135,13 +135,7 @@ func runLegacyUpgrade(t *testing.T, dsn, flavor string) {
 	}
 
 	// 列类型已变为 text。
-	var dataType string
-	if err := dbstore.DB.Raw(
-		`SELECT data_type FROM information_schema.columns WHERE table_name = 'tokens' AND column_name = 'model_limits'`,
-	).Row().Scan(&dataType); err != nil {
-		t.Fatalf("read model_limits type: %v", err)
-	}
-	if !strings.EqualFold(dataType, "text") {
+	if dataType := e2eColumnType(t, db, "tokens", "model_limits"); !strings.EqualFold(dataType, "text") {
 		t.Fatalf("model_limits type = %s, want text", dataType)
 	}
 
@@ -171,9 +165,12 @@ func runLegacyUpgrade(t *testing.T, dsn, flavor string) {
 		t.Fatalf("long model_limits not persisted: got %d chars", len(reloaded.ModelLimits))
 	}
 
-	// 幂等：重复迁移不再报错。
-	if err := migrateDB(); err != nil {
-		t.Fatalf("second migrateDB run must be idempotent: %v", err)
+	// 幂等：与重启后 InitDB 相同的迁移与每次启动的处理再执行一遍，不报错，结构不变。
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("second startup migration run must be idempotent: %v", err)
+	}
+	if dataType := e2eColumnType(t, db, "tokens", "model_limits"); !strings.EqualFold(dataType, "text") {
+		t.Fatalf("model_limits type after the second run = %s, want text", dataType)
 	}
 }
 
@@ -316,8 +313,8 @@ func runVoiceRollbackMerge(t *testing.T, dsn, flavor string) {
 	// 回滚窗口：旧版本重新建表写入。voice-shared 与 voices 重复，voice-rollback 为新增。
 	createE2ELegacyMinimaxVoicesTable(t, db, flavor, []string{legacySharedVoiceId, legacyRollbackVoiceId})
 
-	// 再次升级：合并后删除旧表，两侧数据均保留。
-	if err := migrateDB(); err != nil {
+	// 再次升级：每次启动的处理把旧表并入 voices 之后删除旧表，两侧数据均保留。
+	if err := runStartupMigration(); err != nil {
 		t.Fatalf("second upgrade after rollback on %s failed: %v", flavor, err)
 	}
 	if db.Migrator().HasTable("minimax_voices") {
@@ -339,10 +336,25 @@ func runVoiceRollbackMerge(t *testing.T, dsn, flavor string) {
 		t.Fatalf("shared voice should exist exactly once: count=%d err=%v", sharedCount, err)
 	}
 
-	// 幂等：重复迁移不再报错。
-	if err := migrateDB(); err != nil {
-		t.Fatalf("third migrateDB run must be idempotent: %v", err)
+	// 幂等：与重启后 InitDB 相同的迁移与每次启动的处理再执行一遍，不报错。
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("third startup migration run must be idempotent: %v", err)
 	}
+}
+
+// e2eColumnType 读回 tableName.columnName 在库里的数据类型。
+func e2eColumnType(t *testing.T, db *gorm.DB, tableName, columnName string) string {
+	t.Helper()
+
+	var dataType string
+	err := db.Raw(
+		`SELECT data_type FROM information_schema.columns WHERE table_name = ? AND column_name = ?`,
+		tableName, columnName,
+	).Row().Scan(&dataType)
+	if err != nil {
+		t.Fatalf("read %s.%s type: %v", tableName, columnName, err)
+	}
+	return dataType
 }
 
 func TestE2ELegacyUpgradeMySQL(t *testing.T) {

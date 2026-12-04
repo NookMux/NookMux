@@ -11,8 +11,8 @@ import (
 
 // TestLiveLegacyCleanupAfterBootKeepsCurrentIndexes 主节点走一遍生产启动路径之后，再执行一次旧版唯一
 // 约束清理：主库建表清单里的每张表上，现行模型声明的索引全部还在，各表的索引清单与清理前一致。
-// 旧约束清单里的名字只属于要清掉的旧索引，不与现行模型的任何索引同名，启动迁移之后的再次清理
-// 不会删掉模型声明的索引。
+// 旧约束清单里的名字只属于要清掉的旧索引，不与现行模型的任何索引同名，启动之后的再次清理不会
+// 删掉模型声明的索引。
 func TestLiveLegacyCleanupAfterBootKeepsCurrentIndexes(t *testing.T) {
 	storetest.Boot(t)
 	storetest.RunAsMaster(t)
@@ -27,8 +27,8 @@ func TestLiveLegacyCleanupAfterBootKeepsCurrentIndexes(t *testing.T) {
 	before := indexLists(t, dbstore.DB.DB, models)
 	requireCurrentIndexes(t, dbstore.DB.DB, models, before)
 
-	if err := cleanupLegacyUniqueIndexes(); err != nil {
-		t.Fatalf("启动迁移之后再次执行旧约束清理失败: %v", err)
+	if err := dropLegacyUniqueIndexes(dbstore.DB); err != nil {
+		t.Fatalf("启动之后再次执行旧约束清理失败: %v", err)
 	}
 
 	after := indexLists(t, dbstore.DB.DB, models)

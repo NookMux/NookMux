@@ -93,6 +93,16 @@ func pointGlobalsAwayFromData(t *testing.T) {
 	t.Cleanup(func() { dbstore.DB, dbstore.LOG_DB = previousDB, previousLogDB })
 }
 
+// mainTestContext 给出在主库句柄上执行主库轨道的数据版本的上下文：数据版本读主库也用主库句柄。
+func mainTestContext() *testContext {
+	return newTestContext(dbstore.DB, dbstore.DB)
+}
+
+// logTestContext 给出在日志库句柄上执行日志库轨道的数据版本的上下文：数据版本读主库用主库句柄。
+func logTestContext() *testContext {
+	return newTestContext(dbstore.LOG_DB, dbstore.DB)
+}
+
 // requireBatches 断言 ctx 上 Batch 一共被调用了 want 次。
 func requireBatches(t *testing.T, ctx *testContext, want int64) {
 	t.Helper()

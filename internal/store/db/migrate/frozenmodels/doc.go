@@ -14,7 +14,7 @@
 // 影响表结构，它们都不在副本里。
 package frozenmodels
 
-// Main 给出主库的 25 个模型（含 logs），先后顺序与启动迁移的 AutoMigrate 清单相同。
+// Main 给出主库的 25 个模型（含 logs），先后顺序与 dbmigrate 里主库模型清单的顺序相同。
 func Main() []any {
 	return []any{
 		&Channel{},

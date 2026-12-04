@@ -23,14 +23,14 @@ func bootPasskeyStore(t *testing.T) {
 	}
 }
 
-// dropPasskeyTable 删除 passkey_credentials 表，此后对它的读取以数据库自己的错误失败；
-// 返回的函数按迁移建表的方式把它建回来。
+// dropPasskeyTable 删除 passkey_credentials 表，此后对它的读取以数据库自己的错误失败；返回的函数按迁移建表的
+// 方式把它建回来：对冻结的模型结构里这张表的模型执行 AutoMigrate，与对账迁移建表的那一步相同。
 func dropPasskeyTable(t *testing.T) func() {
 	t.Helper()
 
 	require.NoError(t, dbstore.DB.Migrator().DropTable(&passkeystore.PasskeyCredential{}), "删除 passkey_credentials 表")
 	return func() {
-		require.NoError(t, dbstore.DB.AutoMigrate(&passkeystore.PasskeyCredential{}), "重建 passkey_credentials 表")
+		require.NoError(t, dbmigrate.AutoMigrateFrozenTables(passkeyTable), "重建 passkey_credentials 表")
 	}
 }
 

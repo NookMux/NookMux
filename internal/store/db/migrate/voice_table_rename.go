@@ -29,8 +29,8 @@ var legacyMinimaxVoiceIndexes = []string{
 }
 
 // renameLegacyMinimaxVoicesTable 把旧表 minimax_voices 的数据迁移到 voices 并删除旧表。
-// 定制音色不再绑定 MiniMax 单一供应商，表名同步去供应商化；列结构不变，仅表与索引改名。
-// 必须在 AutoMigrate(&voicestore.Voice{}) 之前执行，幂等可重复运行：
+// 定制音色不绑定 MiniMax 单一供应商，表名同步去供应商化；列结构不变，仅表与索引改名。
+// 由主节点在每次启动的处理里、迁移之后执行，幂等可重复运行：
 //   - 仅旧表存在：整表重命名，数据原样保留；
 //   - 新旧表并存（升级后回滚旧版本，旧版本重新建表写入）：以 voice_id 为合并键
 //     把旧表数据并入 voices，主键重新分配，完成后删除旧表；
@@ -47,10 +47,10 @@ func renameLegacyMinimaxVoicesTable() error {
 
 // renameLegacyVoiceTable 是音色表改名的结构部分：库里只有旧表 minimax_voices 而没有 voices 时，把旧表整表改名为
 // voices，数据原样保留；随后删除 voices 上旧名字的索引，由 AutoMigrate 按新模型重建。voice 是 voices 表的模型，
-// 旧索引是否存在的查询按它定位表。启动迁移每次执行的 renameLegacyMinimaxVoicesTable 与存量库的对账迁移共用这个
-// 函数，两处都先于 AutoMigrate(&voicestore.Voice{}) 执行。
+// 旧索引是否存在的查询按它定位表。它在两处被调用：存量库的对账迁移在 AutoMigrate(&voicestore.Voice{}) 之前
+// 对冻结的音色模型调用它，每次启动的处理里 renameLegacyMinimaxVoicesTable 在迁移之后对当前的音色模型调用它。
 //
-// 新旧表并存时不在这里处理：对账迁移只含结构变更，旧表数据的合并由启动迁移在 AutoMigrate 之后完成。
+// 新旧表并存时的数据合并不在这里处理：它由 renameLegacyMinimaxVoicesTable 在调用它之后完成。
 //
 // 旧名索引的清理不依赖旧表存在：RenameTable 成功后若删索引中途失败，下次执行时旧表已不存在，
 // 凭 voices 表上的残留旧名索引继续完成清理。voices 表尚未创建（全新安装）时无从清理索引，

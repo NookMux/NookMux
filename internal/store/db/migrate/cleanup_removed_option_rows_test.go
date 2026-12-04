@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"maps"
 	"slices"
 	"strings"
@@ -12,8 +14,6 @@ import (
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/store/channel"
-	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
@@ -23,10 +23,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// 本文件验证聊天广场与第三方多模态转文本两项数据版本里按键删配置行的这一步：下线功能的
-// 配置行被删除并记下日志，在用的配置行不动；删除失败时带着配置键返回错误，排在它后面的
-// 步骤不再执行；清理完整跑完一次之后留下标记，之后的启动不再触碰数据。本文件还放着这两个
-// 数据版本的用例共用的准备与断言。
+// 本文件验证聊天广场与第三方多模态转文本两个数据版本里按键删配置行的这一步：下线功能的配置行被删除并
+// 记下日志，在用的配置行不动；删除失败时带着配置键返回错误，排在它后面的配置行与数据归一都不再执行。
+// 两个版本的函数用测试里实现的 Context 执行（见 data_version_test.go）；一个版本执行成功与否记在版本表
+// 里，出错的版本不留版本行，由 migration_failure_test.go 的按步骤注入失败的用例在启动路径上验证。本文件
+// 还放着这两个数据版本的用例共用的准备与断言。
 
 // errFaultInjected 是故障注入让语句失败时返回的错误。
 var errFaultInjected = errors.New("注入的数据库错误")
@@ -98,34 +99,7 @@ func whereEqualsOptionKey(tx *gorm.DB, key string) bool {
 	return false
 }
 
-// countWrites 统计 handle 上发出的写语句：create、update、delete 三类回调与原生 Exec。
-// 返回的函数给出到目前为止的计数。
-func countWrites(t *testing.T, handle *gorm.DB) func() int64 {
-	t.Helper()
-
-	var count atomic.Int64
-	callbacks := handle.Callback()
-	slots := []callbackSlot{
-		{add: callbacks.Raw().Before("gorm:raw").Register, remove: callbacks.Raw().Remove},
-		{add: callbacks.Create().Before("gorm:create").Register, remove: callbacks.Create().Remove},
-		{add: callbacks.Update().Before("gorm:update").Register, remove: callbacks.Update().Remove},
-		{add: callbacks.Delete().Before("gorm:delete").Register, remove: callbacks.Delete().Remove},
-	}
-	for i, slot := range slots {
-		name := fmt.Sprintf("test:count_%d_%d", faultSequence.Add(1), i)
-		if err := slot.add(name, func(*gorm.DB) { count.Add(1) }); err != nil {
-			t.Fatalf("注册语句计数回调失败: %v", err)
-		}
-		t.Cleanup(func() {
-			if err := slot.remove(name); err != nil {
-				t.Errorf("移除语句计数回调失败: %v", err)
-			}
-		})
-	}
-	return count.Load
-}
-
-// requireFaultError 断言 err 带着注入的数据库错误，并且提到了 mention 指出的配置键或迁移标记。
+// requireFaultError 断言 err 带着注入的数据库错误，并且提到了 mention 指出的配置键。
 func requireFaultError(t *testing.T, err error, mention string) {
 	t.Helper()
 
@@ -137,8 +111,8 @@ func requireFaultError(t *testing.T, err error, mention string) {
 	}
 }
 
-// openOptionsTestDB 建一个内存 SQLite 库并让 dbstore.DB 指向它，测试结束后关闭并复原。
-// migrateOptions 为真时建好 options 表。
+// openOptionsTestDB 建一个内存 SQLite 库并让 dbstore.DB 指向它，测试结束后关闭并复原。migrateOptions 为真时
+// 建好 options 表；读回配置行的断言经 dbstore.DB 读。
 func openOptionsTestDB(t *testing.T, migrateOptions bool) *gorm.DB {
 	t.Helper()
 	handle, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
@@ -159,6 +133,12 @@ func openOptionsTestDB(t *testing.T, migrateOptions bool) *gorm.DB {
 		dbstore.DB = previousDB
 	})
 	return handle
+}
+
+// optionRowsContext 给出在 handle 上执行数据版本的上下文：这个句柄同时也是数据版本读主库用的句柄。
+func optionRowsContext(handle *gorm.DB) *testContext {
+	target := copyTestHandle(handle)
+	return newTestContext(target, target)
 }
 
 // createOptionRows 以 map 行写入 keys 列出的配置项，取值写成 value:<键>。
@@ -249,11 +229,11 @@ func openChatPlaygroundCleanupDB(t *testing.T) *gorm.DB {
 }
 
 // assertChatPlaygroundCleaned 断言聊天广场的配置行已删除、在用配置行不动、两个用户的 setting
-// 都不再带 sidebar_modules，options 表里只留下在用配置行与一次性迁移标记。
+// 都不再带 sidebar_modules，options 表里只留下在用配置行。
 func assertChatPlaygroundCleaned(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
-	assertOptionRowsExact(t, map[string]string{"Notice": "value:Notice", markerRemovedChatPlayground: "true"})
+	assertOptionRowsExact(t, map[string]string{"Notice": "value:Notice"})
 	for username, want := range map[string]string{
 		"with-sidebar":    "{\"quota_display_type\":\"tokens\"}",
 		"without-sidebar": "{\"quota_display_type\":\"tokens\"}",
@@ -264,16 +244,16 @@ func assertChatPlaygroundCleaned(t *testing.T, handle *gorm.DB) {
 	}
 }
 
-// TestCleanupRemovedChatPlaygroundDataRemovesOptionRows 聊天广场的三个配置行被删除并逐个记下
-// 日志，在用的配置行不动；用户的 sidebar_modules 同步清掉。清理完整跑完之后留下标记，再次
-// 执行不发出任何写语句。成功路径不输出 SysError。
-func TestCleanupRemovedChatPlaygroundDataRemovesOptionRows(t *testing.T) {
+// TestChatPlaygroundDataVersionRemovesOptionRows 聊天广场的三个配置行被删除并逐个记下日志，在用的配置行
+// 不动，用户的 sidebar_modules 同步清掉。再次执行时配置行已经不在、用户的 setting 已经清过，库里没有变化。
+// 成功路径不输出 SysError。
+func TestChatPlaygroundDataVersionRemovesOptionRows(t *testing.T) {
 	handle := openChatPlaygroundCleanupDB(t)
 	logs := captureSysLog(t)
 	errors := captureMigrateSysError(t)
 
-	if err := CleanupRemovedChatPlaygroundData(); err != nil {
-		t.Fatalf("CleanupRemovedChatPlaygroundData 失败: %v", err)
+	if err := removeChatPlaygroundData(optionRowsContext(handle)); err != nil {
+		t.Fatalf("removeChatPlaygroundData 失败: %v", err)
 	}
 	assertChatPlaygroundCleaned(t, handle)
 	for _, key := range removedChatPlaygroundOptionKeys {
@@ -282,38 +262,31 @@ func TestCleanupRemovedChatPlaygroundDataRemovesOptionRows(t *testing.T) {
 		}
 	}
 
-	writes := countWrites(t, handle)
-	if err := CleanupRemovedChatPlaygroundData(); err != nil {
-		t.Fatalf("标记已在时 CleanupRemovedChatPlaygroundData 失败: %v", err)
+	if err := removeChatPlaygroundData(optionRowsContext(handle)); err != nil {
+		t.Fatalf("再次执行 removeChatPlaygroundData 失败: %v", err)
 	}
-	if got := writes(); got != 0 {
-		t.Errorf("标记已在时清理发出了 %d 条写语句, want 0", got)
-	}
+	assertChatPlaygroundCleaned(t, handle)
 	assertNoSysError(t, errors)
 }
 
-// TestCleanupRemovedChatPlaygroundDataReturnsDeleteError 删除配置行失败时清理返回带着配置键与
-// 数据库错误本身的错误：排在它后面的配置行与用户 setting 的清理都没有执行，也不留下标记；
-// 故障解除之后再执行即可完成。
-func TestCleanupRemovedChatPlaygroundDataReturnsDeleteError(t *testing.T) {
+// TestChatPlaygroundDataVersionStopsWhenDeleteFails 删除配置行失败时数据版本返回带着配置键与数据库原因的错误：
+// 排在它后面的配置行与用户 setting 的清理都没有执行；故障解除之后再执行即可完成。
+func TestChatPlaygroundDataVersionStopsWhenDeleteFails(t *testing.T) {
 	handle := openChatPlaygroundCleanupDB(t)
 	errors := captureMigrateSysError(t)
 	stop := failDeletes(t, handle, deleteOfOptionRow("ChatLink"))
 
-	requireFaultError(t, CleanupRemovedChatPlaygroundData(), "ChatLink")
+	requireFaultError(t, removeChatPlaygroundData(optionRowsContext(handle)), "ChatLink")
 	// 出错即停：排在它前面的配置行已删，它自己与后面的都还在，用户 setting 没动。
 	assertOptionRows(t, []string{"ChatLink", "ChatLink2", "Notice"})
 	if got := loadValue(t, handle, "users", "setting", "username", "with-sidebar"); !strings.Contains(got.(string), "sidebar_modules") {
 		t.Errorf("删除失败后用户 with-sidebar 的 setting 被改成了 %v", got)
 	}
-	if _, ok := loadOptionRows(t)[markerRemovedChatPlayground]; ok {
-		t.Error("清理没有跑完却留下了标记")
-	}
 	assertNoSysError(t, errors)
 
 	stop()
-	if err := CleanupRemovedChatPlaygroundData(); err != nil {
-		t.Fatalf("故障解除后 CleanupRemovedChatPlaygroundData 失败: %v", err)
+	if err := removeChatPlaygroundData(optionRowsContext(handle)); err != nil {
+		t.Fatalf("故障解除后 removeChatPlaygroundData 失败: %v", err)
 	}
 	assertChatPlaygroundCleaned(t, handle)
 }
@@ -346,26 +319,26 @@ func channelSettings(t *testing.T, handle *gorm.DB) map[string]any {
 }
 
 // assertMultimodalCleaned 断言第三方多模态转文本的配置行已删除、在用配置行不动，渠道 settings
-// 里的旧开关换成了 MCP URL 模式，options 表里只留下在用配置行与一次性迁移标记。
+// 里的旧开关换成了 MCP URL 模式，options 表里只留下在用配置行。
 func assertMultimodalCleaned(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
-	assertOptionRowsExact(t, map[string]string{"Notice": "value:Notice", markerRemovedMultimodalTextMode: "true"})
+	assertOptionRowsExact(t, map[string]string{"Notice": "value:Notice"})
 	if settings := channelSettings(t, handle); !maps.Equal(settings, map[string]any{"keep": float64(1), "image_auto_convert_to_url_mode": "mcp"}) {
 		t.Errorf("清理之后渠道的 settings = %v", settings)
 	}
 }
 
-// TestCleanupRemovedMultimodalTextModeRemovesOptionRows 第三方多模态转文本的配置行被删除并逐个
-// 记下日志，在用的配置行不动；渠道 settings 归一到 MCP URL 模式。清理完整跑完之后留下标记，
-// 再次执行不发出任何写语句。成功路径不输出 SysError。
-func TestCleanupRemovedMultimodalTextModeRemovesOptionRows(t *testing.T) {
+// TestMultimodalTextModeDataVersionRemovesOptionRows 第三方多模态转文本的配置行被删除并逐个记下日志，在用的
+// 配置行不动；渠道 settings 归一到 MCP URL 模式。再次执行时配置行已经不在、渠道 settings 已经归一，库里没有
+// 变化。成功路径不输出 SysError。
+func TestMultimodalTextModeDataVersionRemovesOptionRows(t *testing.T) {
 	handle := openMultimodalCleanupDB(t)
 	logs := captureSysLog(t)
 	errors := captureMigrateSysError(t)
 
-	if err := CleanupRemovedMultimodalTextMode(); err != nil {
-		t.Fatalf("CleanupRemovedMultimodalTextMode 失败: %v", err)
+	if err := removeMultimodalTextMode(optionRowsContext(handle)); err != nil {
+		t.Fatalf("removeMultimodalTextMode 失败: %v", err)
 	}
 	assertMultimodalCleaned(t, handle)
 	for _, key := range removedThirdPartyMultimodalOptionKeys[:2] {
@@ -374,39 +347,32 @@ func TestCleanupRemovedMultimodalTextModeRemovesOptionRows(t *testing.T) {
 		}
 	}
 
-	writes := countWrites(t, handle)
-	if err := CleanupRemovedMultimodalTextMode(); err != nil {
-		t.Fatalf("标记已在时 CleanupRemovedMultimodalTextMode 失败: %v", err)
+	if err := removeMultimodalTextMode(optionRowsContext(handle)); err != nil {
+		t.Fatalf("再次执行 removeMultimodalTextMode 失败: %v", err)
 	}
-	if got := writes(); got != 0 {
-		t.Errorf("标记已在时清理发出了 %d 条写语句, want 0", got)
-	}
+	assertMultimodalCleaned(t, handle)
 	assertNoSysError(t, errors)
 }
 
-// TestCleanupRemovedMultimodalTextModeReturnsDeleteError 删除配置行失败时清理返回带着配置键与
-// 数据库错误本身的错误：排在它后面的配置行与渠道 settings 的归一都没有执行，也不留下标记；
-// 故障解除之后再执行即可完成。
-func TestCleanupRemovedMultimodalTextModeReturnsDeleteError(t *testing.T) {
+// TestMultimodalTextModeDataVersionStopsWhenDeleteFails 删除配置行失败时数据版本返回带着配置键与数据库原因的
+// 错误：排在它后面的配置行与渠道 settings 的归一都没有执行；故障解除之后再执行即可完成。
+func TestMultimodalTextModeDataVersionStopsWhenDeleteFails(t *testing.T) {
 	handle := openMultimodalCleanupDB(t)
 	errors := captureMigrateSysError(t)
 	removed := removedThirdPartyMultimodalOptionKeys
 	stop := failDeletes(t, handle, deleteOfOptionRow(removed[1]))
 
-	requireFaultError(t, CleanupRemovedMultimodalTextMode(), removed[1])
+	requireFaultError(t, removeMultimodalTextMode(optionRowsContext(handle)), removed[1])
 	// 出错即停：排在它前面的配置行已删，它自己、后面的配置行与渠道 settings 都没动。
 	assertOptionRows(t, []string{removed[1], "Notice"})
 	if settings := channelSettings(t, handle); settings["image_auto_convert_to_url"] != true {
 		t.Errorf("删除失败后渠道的 settings 被改成了 %v", settings)
 	}
-	if _, ok := loadOptionRows(t)[markerRemovedMultimodalTextMode]; ok {
-		t.Error("清理没有跑完却留下了标记")
-	}
 	assertNoSysError(t, errors)
 
 	stop()
-	if err := CleanupRemovedMultimodalTextMode(); err != nil {
-		t.Fatalf("故障解除后 CleanupRemovedMultimodalTextMode 失败: %v", err)
+	if err := removeMultimodalTextMode(optionRowsContext(handle)); err != nil {
+		t.Fatalf("故障解除后 removeMultimodalTextMode 失败: %v", err)
 	}
 	assertMultimodalCleaned(t, handle)
 }
@@ -478,8 +444,8 @@ func TestCleanupDataVersionsDeleteOptionRowsByKey(t *testing.T) {
 		handle := openChatPlaygroundCleanupDB(t)
 		conditions := recordOptionKeyDeletes(t, handle)
 
-		if err := CleanupRemovedChatPlaygroundData(); err != nil {
-			t.Fatalf("CleanupRemovedChatPlaygroundData 失败: %v", err)
+		if err := removeChatPlaygroundData(optionRowsContext(handle)); err != nil {
+			t.Fatalf("removeChatPlaygroundData 失败: %v", err)
 		}
 		assertSortedConditions(t, conditions(), inListDeletes(removedChatPlaygroundOptionKeys))
 	})
@@ -489,42 +455,9 @@ func TestCleanupDataVersionsDeleteOptionRowsByKey(t *testing.T) {
 		createOptionRows(t, handle, removedThirdPartyMultimodalOptionKeys[2:]...)
 		conditions := recordOptionKeyDeletes(t, handle)
 
-		if err := CleanupRemovedMultimodalTextMode(); err != nil {
-			t.Fatalf("CleanupRemovedMultimodalTextMode 失败: %v", err)
+		if err := removeMultimodalTextMode(optionRowsContext(handle)); err != nil {
+			t.Fatalf("removeMultimodalTextMode 失败: %v", err)
 		}
 		assertSortedConditions(t, conditions(), inListDeletes(removedThirdPartyMultimodalOptionKeys))
 	})
-}
-
-// withoutMainDatabase 让 dbstore.DB 处于主库连接尚未建立的状态，测试结束后复原。
-func withoutMainDatabase(t *testing.T) {
-	t.Helper()
-
-	previous := dbstore.DB
-	dbstore.DB = nil
-	t.Cleanup(func() { dbstore.DB = previous })
-}
-
-// TestCleanupDataVersionsRequireMainDatabase 主库连接尚未建立时，聊天广场与第三方多模态转文本两个数据版本
-// 在启动路径上都返回写明主库未连接的错误：清理没有执行，不能报告成清理完成。
-func TestCleanupDataVersionsRequireMainDatabase(t *testing.T) {
-	withoutMainDatabase(t)
-
-	cleanups := []struct {
-		name string
-		call func() error
-	}{
-		{"CleanupRemovedChatPlaygroundData", CleanupRemovedChatPlaygroundData},
-		{"CleanupRemovedMultimodalTextMode", CleanupRemovedMultimodalTextMode},
-	}
-	for _, tc := range cleanups {
-		err := tc.call()
-		if err == nil {
-			t.Errorf("没有主库连接时 %s 没有返回错误", tc.name)
-			continue
-		}
-		if !strings.Contains(err.Error(), "main database is not connected") {
-			t.Errorf("没有主库连接时 %s 返回 %q, want 写明主库未连接的错误", tc.name, err)
-		}
-	}
 }

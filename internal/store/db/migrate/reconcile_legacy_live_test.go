@@ -41,7 +41,8 @@ func openReconcileHandle(t *testing.T) (*dbstore.Handle, dialect.Kind) {
 // canonicalMainCache 是本进程所连那种库的规范结构；一个测试进程只连一种库，读出一次即可。
 var canonicalMainCache []string
 
-// canonicalMainStructure 给出规范结构：空库上以主节点身份执行生产启动路径 InitDB 之后读出的表、列、索引与约束。
+// canonicalMainStructure 给出规范结构：空库上以主节点身份执行生产启动路径 InitDB 之后读出的应用表的表、列、索引与
+// 约束。版本表 schema_migrations 是执行器的系统表，不在其中。
 func canonicalMainStructure(t *testing.T) []string {
 	t.Helper()
 	if canonicalMainCache != nil {
@@ -52,7 +53,7 @@ func canonicalMainStructure(t *testing.T) []string {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	canonicalMainCache = readInitStructure(t, dbstore.DB.DB, dbstore.DB.Kind())
+	canonicalMainCache = readAppStructure(t, dbstore.DB.DB, dbstore.DB.Kind())
 	return canonicalMainCache
 }
 
@@ -203,8 +204,8 @@ func TestLiveReconcileFreshInstallSameDatabase(t *testing.T) {
 		t.Fatalf("执行迁移失败: %v", err)
 	}
 	assertSameStructure(t, "全新安装的结构与规范结构", canonical, readAppStructure(t, handle.DB, kind))
-	assertVersionRows(t, handle, dbschema.TrackMain, kind, []wantApplied{initVersionRow, reconcileRow})
-	assertVersionRows(t, handle, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackMain, kind, freshRows(dbschema.TrackMain))
+	assertVersionRows(t, handle, dbschema.TrackLog, kind, freshRows(dbschema.TrackLog))
 	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
 		assertLogged(t, logs, fmt.Sprintf("迁移：%s 轨道的版本 2（%s）不执行，直接记为已应用（它只对存量库执行）", track, reconcileLegacyName))
 	}
@@ -268,8 +269,8 @@ func TestLiveReconcileFreshInstallIndependentLog(t *testing.T) {
 	}
 	assertSameStructure(t, "主库全新安装的结构与规范结构", canonical, readAppStructure(t, mainHandle.DB, mainKind))
 	assertSameStructure(t, "日志库全新安装的结构与 logs 表的规范结构", canonicalLog, readAppStructure(t, logHandle.DB, logKind))
-	assertVersionRows(t, mainHandle, dbschema.TrackMain, mainKind, []wantApplied{initVersionRow, reconcileRow})
-	assertVersionRows(t, logHandle, dbschema.TrackLog, logKind, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, mainHandle, dbschema.TrackMain, mainKind, freshRows(dbschema.TrackMain))
+	assertVersionRows(t, logHandle, dbschema.TrackLog, logKind, freshRows(dbschema.TrackLog))
 	assertLogged(t, logs, "迁移：log 轨道的版本 2（reconcile_legacy）不执行，直接记为已应用（它只对存量库执行）")
 }
 
@@ -300,8 +301,8 @@ func TestLiveReconcileKeepsFreshStructure(t *testing.T) {
 		t.Errorf("全新安装得到的库再对账一次之后结构变了：缺少 %d 项，多出 %d 项\n缺少:\n%s\n多出:\n%s",
 			len(missing), len(extra), strings.Join(missing, "\n"), strings.Join(extra, "\n"))
 	}
-	assertVersionRows(t, handle, dbschema.TrackMain, kind, []wantApplied{initVersionRow, reconcileRow})
-	assertVersionRows(t, handle, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackMain, kind, freshRows(dbschema.TrackMain))
+	assertVersionRows(t, handle, dbschema.TrackLog, kind, freshRows(dbschema.TrackLog))
 }
 
 // legacyOAuthProvider 与 legacyOAuthBinding 是已下线的自定义 OAuth 留下的两张表的模型，只供存量夹具建表。
@@ -837,8 +838,8 @@ func TestLiveReconcileLegacyVoiceTable(t *testing.T) {
 	got := readAppStructure(t, handle.DB, kind)
 	assertSameStructure(t, "旧表改名之后的 voices 表与规范结构里的 voices 表", canonicalVoice, initLinesOfTable(got, voicesTable))
 	assertLegacyVoiceRenamed(t, handle.DB, got, voice.Id)
-	assertVersionRows(t, handle, dbschema.TrackMain, kind, []wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
-	assertVersionRows(t, handle, dbschema.TrackLog, kind, []wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackMain, kind, legacyRows(dbschema.TrackMain))
+	assertVersionRows(t, handle, dbschema.TrackLog, kind, legacyRows(dbschema.TrackLog))
 }
 
 // TestLiveReconcileLegacyDatabase 是带历史漂移的存量库（日志库与主库同库）经执行器升级：收敛之后的结构与
@@ -928,7 +929,7 @@ func TestLiveReconcileLegacyIndependentLog(t *testing.T) {
 	}
 	assertSameStructure(t, "存量日志库升级之后的结构与 logs 表的规范结构", canonicalLog, readAppStructure(t, logHandle.DB, logKind))
 	assertVersionRows(t, logHandle, dbschema.TrackLog, logKind, append([]wantApplied{baselineVersionRow, initVersionRow, reconcileRow}, sampleLogRows...))
-	assertVersionRows(t, mainHandle, dbschema.TrackMain, mainKind, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, mainHandle, dbschema.TrackMain, mainKind, freshRows(dbschema.TrackMain))
 	// 主库是全新安装的库，日志库轨道的基线行里没有带旧标记的数据版本：日志库轨道上的示例数据版本各执行一次。
 	runs.assertTrack(t, dbschema.TrackLog, 1, 1)
 	if got := reconcileRuns[dbschema.TrackLog]; got != 1 {
@@ -1052,6 +1053,6 @@ func TestLiveReconcileInterruptedFreshInstall(t *testing.T) {
 		t.Fatalf("重新执行迁移失败: %v", err)
 	}
 	assertSameStructure(t, "全新安装执行到一半之后重新执行的结构与全新安装的结构", canonical, readAppStructure(t, handle.DB, kind))
-	assertVersionRows(t, handle, dbschema.TrackMain, kind, []wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
-	assertVersionRows(t, handle, dbschema.TrackLog, kind, []wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackMain, kind, legacyRows(dbschema.TrackMain))
+	assertVersionRows(t, handle, dbschema.TrackLog, kind, legacyRows(dbschema.TrackLog))
 }

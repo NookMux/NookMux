@@ -14,9 +14,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// TestLiveInitScriptsBuildCanonicalStructure 守住版本 1 初始脚本与启动迁移建出的结构一致：先在空库上以主节点
-// 身份执行 InitDB，读出结构作为规范结构；再在空库上按顺序逐条执行内嵌的版本 1 脚本（主库轨道、日志库轨道各用
-// 一个空库），读出结构并与规范结构比较。日志库轨道建出的只有 logs 表，与规范结构里的 logs 表比较。
+// TestLiveInitScriptsBuildCanonicalStructure 守住版本 1 初始脚本建出的结构与启动建出的一致：先在空库上以主节点
+// 身份执行 InitDB，读出应用表的结构作为规范结构（版本表 schema_migrations 是执行器的系统表，不在其中）；再在空库
+// 上按顺序逐条执行内嵌的版本 1 脚本（主库轨道、日志库轨道各用一个空库），读出结构并与规范结构比较。日志库轨道
+// 建出的只有 logs 表，与规范结构里的 logs 表比较。
 //
 // 比较的口径：表、列、索引的名字，列的类型、可空性、自增与主键，索引的唯一性、列的先后与条件，默认值取去掉
 // 类型转换之后的值；不比较列的先后顺序。达梦上建表时没有写名字的主键约束与它背后的索引由实例命名，每次建表
@@ -27,7 +28,7 @@ func TestLiveInitScriptsBuildCanonicalStructure(t *testing.T) {
 	if err := InitDB(); err != nil {
 		t.Fatalf("InitDB 失败: %v", err)
 	}
-	canonical := readInitStructure(t, dbstore.DB.DB, target.Kind)
+	canonical := readAppStructure(t, dbstore.DB.DB, target.Kind)
 
 	t.Run("主库轨道", func(t *testing.T) {
 		assertInitStructure(t, canonical, buildByInitScript(t, target.Kind, initTrackMain))

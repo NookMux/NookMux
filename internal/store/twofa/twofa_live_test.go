@@ -21,14 +21,14 @@ func bootTwoFAStore(t *testing.T) {
 	}
 }
 
-// dropTwoFASettingsTable 删除 two_fas 表，此后对它的更新以数据库自己的错误失败；返回的函数按迁移建表
-// 的方式把它建回来。
+// dropTwoFASettingsTable 删除 two_fas 表，此后对它的更新以数据库自己的错误失败；返回的函数按迁移建表的
+// 方式把它建回来：对冻结的模型结构里这张表的模型执行 AutoMigrate，与对账迁移建表的那一步相同。
 func dropTwoFASettingsTable(t *testing.T) (restore func()) {
 	t.Helper()
 
 	require.NoError(t, dbstore.DB.Migrator().DropTable(&twofastore.TwoFA{}), "删除 two_fas 表")
 	return func() {
-		require.NoError(t, dbstore.DB.AutoMigrate(&twofastore.TwoFA{}), "重建 two_fas 表")
+		require.NoError(t, dbmigrate.AutoMigrateFrozenTables("two_fas"), "重建 two_fas 表")
 	}
 }
 

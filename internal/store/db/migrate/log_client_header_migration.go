@@ -1,17 +1,15 @@
 package dbmigrate
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/NookMux/NookMux/internal/common"
-	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/log"
 )
 
-// logClientHeaderBackfillMarker 是一次性数据迁移标记，存储在主库 options 表。
-// 删除该 options 行可强制重新执行回填（迁移本身幂等）。
+// logClientHeaderBackfillMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 log_client_headers 对应：
+// 存量库里有这个标记时，这个数据版本记为已应用。日志库独立部署时标记仍在主库，日志数据在日志库。
 const logClientHeaderBackfillMarker = "data_migration.log_client_headers.v1.done"
 
 // logClientHeaderKeys 是从 Other JSON 迁移到专用列的客户端请求头键名。
@@ -19,16 +17,6 @@ var logClientHeaderKeys = []string{"ua", "x_title", "http_referer"}
 
 // logBackfillBatchSize 是三个日志回填各自每批读取的行数，一批的更新在一个提交单元里。
 const logBackfillBatchSize = 1000
-
-// backfillLogClientHeaderColumns 是启动路径上按一次性迁移标记调用客户端请求头回填：日志库连接尚未建立时返回
-// 错误；标记已经在主库 options 表里时不执行；标记读取失败时不执行；回填出错不写标记并返回错误；回填完成
-// 之后写标记，写入失败同样返回错误。标记存于主库，日志数据在日志库，二者可分离。
-func backfillLogClientHeaderColumns() error {
-	if dbstore.LOG_DB == nil {
-		return errors.New("backfillLogClientHeaderColumns: log database is not connected")
-	}
-	return runMarkedMigration(logClientHeaderBackfillMarker, "backfillLogClientHeaderColumns", logHandleContext(), migrateLogClientHeaders)
-}
 
 // migrateLogClientHeaders 是数据版本 log_client_headers 的函数：将历史日志存放在 Other JSON 里的
 // ua / x_title / http_referer 回填到新增的专用列，并从 Other JSON 中移除这些已迁移的键，避免历史行长期双份存储。

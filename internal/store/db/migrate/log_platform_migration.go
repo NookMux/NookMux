@@ -1,34 +1,21 @@
 package dbmigrate
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/NookMux/NookMux/internal/common"
-	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/log"
 )
 
-// logPlatformBackfillMarker 是一次性数据迁移标记，存储在主库 options 表。
-// 版本号跟随平台识别规则集：新增或扩展识别规则时递增，已部署实例启动后对
-// 存量日志增量重跑识别（仅覆盖 platform 仍为空的行，已识别行不受影响）。
-// 删除该 options 行同样可强制重新执行回填（迁移本身幂等）。
+// logPlatformBackfillMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 log_platforms 对应：存量库里
+// 有这个标记时，这个数据版本记为已应用。更早几版的标记（v1 到 v3）没有对应的数据版本，只带着它们的存量实例完整执行
+// 一次这个数据版本（只处理 platform 仍为空的行）。平台识别规则再次扩充时新增一个日志库轨道的数据版本。
 const logPlatformBackfillMarker = "data_migration.log_platform.v4.done"
 
 // logPlatformUpdateChunkSize 限制单条 UPDATE 的 id 列表规模：兼容 SQLite 999 个
 // 绑定参数与 Oracle 系（DM8）1000 元素 IN 列表的上限。
 const logPlatformUpdateChunkSize = 500
-
-// backfillLogPlatforms 是启动路径上按一次性迁移标记调用客户端平台回填：日志库连接尚未建立时返回错误；标记
-// 已经在主库 options 表里时不执行；标记读取失败时不执行；回填出错不写标记并返回错误；回填完成之后写标记，
-// 写入失败同样返回错误。标记存于主库，日志数据在日志库，二者可分离。
-func backfillLogPlatforms() error {
-	if dbstore.LOG_DB == nil {
-		return errors.New("backfillLogPlatforms: log database is not connected")
-	}
-	return runMarkedMigration(logPlatformBackfillMarker, "backfillLogPlatforms", logHandleContext(), migrateLogPlatforms)
-}
 
 // migrateLogPlatforms 是数据版本 log_platforms 的函数：用历史日志已落库的
 // ua / x_title / http_referer 三列识别客户端平台，把结果回填到 platform 列，使「热门 Agent」等看板维度覆盖存量流量。

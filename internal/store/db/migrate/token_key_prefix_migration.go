@@ -10,18 +10,12 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// tokenKeyPrefixMigrationMarker 是一次性数据迁移标记，存储在主库 options 表。
-// 删除该 options 行可强制重新执行迁移（迁移本身幂等）。
+// tokenKeyPrefixMigrationMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 token_key_prefix 对应：
+// 存量库里有这个标记时，这个数据版本记为已应用。
 const tokenKeyPrefixMigrationMarker = "data_migration.token_key_prefix.v1.done"
 
 // tokenKeyPrefixBatchSize 是令牌 key 补前缀时每批读取的行数，一批的更新在一个提交单元里。
 const tokenKeyPrefixBatchSize = 1000
-
-// migrateTokenKeyPrefixes 是启动路径上按一次性迁移标记调用令牌 key 补前缀：标记已经在主库 options 表里时不
-// 执行；标记读取失败时不执行；补前缀出错不写标记并返回错误；补完之后写标记，写入失败同样返回错误。
-func migrateTokenKeyPrefixes() error {
-	return runMarkedMigration(tokenKeyPrefixMigrationMarker, "migrateTokenKeyPrefixes", mainHandleContext(), prefixTokenKeys)
-}
 
 // prefixTokenKeys 是数据版本 token_key_prefix 的函数：为历史令牌 key 补默认密钥前缀 sk-。
 //

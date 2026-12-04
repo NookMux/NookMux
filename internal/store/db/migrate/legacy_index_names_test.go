@@ -1,6 +1,7 @@
 package dbmigrate
 
 import (
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"slices"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 
 // 本文件固定旧版唯一约束清理清单与现行模型的关系：清单里的名字只属于要清掉的旧索引，不是任何
 // 现行模型声明的索引名；清理可以重复执行，不删掉模型声明的索引。legacy_index_names_live_test.go
-// 在真实库上验证启动迁移之后再次清理的结果。
+// 在真实库上验证启动之后再次清理的结果。
 
 // passkeyUserIndexName 是 passkey_credentials.user_id 上由模型声明的索引名：按用户列出凭据。
 const passkeyUserIndexName = "idx_passkey_credentials_by_user"
@@ -56,12 +57,12 @@ func TestLegacyUniqueNamesDisjointFromModelIndexes(t *testing.T) {
 }
 
 // TestLegacyCleanupRepeatedKeepsCurrentModelIndexes 主库建表清单里的表按当前模型建出之后，连续两次
-// 执行启动迁移的旧约束清理，每次之后模型声明的索引全部还在。
+// 执行旧版唯一约束的清理，每次之后模型声明的索引全部还在。
 func TestLegacyCleanupRepeatedKeepsCurrentModelIndexes(t *testing.T) {
 	handle := openStartupFailureTestDB(t, true)
 
 	for round := 1; round <= 2; round++ {
-		if err := cleanupLegacyUniqueIndexes(); err != nil {
+		if err := dropLegacyUniqueIndexes(dbstore.DB); err != nil {
 			t.Fatalf("第 %d 次执行旧约束清理失败: %v", round, err)
 		}
 		for _, model := range mainDBModels() {

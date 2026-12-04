@@ -49,10 +49,10 @@ func TestLiveBootKeepsIndexesWhenDroppingRemovedColumns(t *testing.T) {
 	assertRemovedColumnsDroppedBeforeIndexes(t, dbstore.DB.DB)
 }
 
-// TestLiveMigrateDBDropsRemovedColumnsAfterColumnProbe 迁移器在 AutoMigrate 之前读过的列信息
-// 不会留到 AutoMigrate：同一个连接上先用 HasColumn、ColumnTypes 读到旧列，走启动迁移
-// （migrateDB）之后同一连接上读到的是删列之后的列，与模型声明的列一致。
-func TestLiveMigrateDBDropsRemovedColumnsAfterColumnProbe(t *testing.T) {
+// TestLiveStartupDropsRemovedColumnsAfterColumnProbe 迁移器在 AutoMigrate 之前读过的列信息不会留到
+// AutoMigrate：同一个连接上先用 HasColumn、ColumnTypes 读到旧列，走一遍主节点的启动之后同一连接上读到的
+// 是删列之后的列，与模型声明的列一致。
+func TestLiveStartupDropsRemovedColumnsAfterColumnProbe(t *testing.T) {
 	storetest.Boot(t)
 	storetest.RunAsMaster(t)
 	seedRemovedLegacySchema(t)
@@ -60,7 +60,7 @@ func TestLiveMigrateDBDropsRemovedColumnsAfterColumnProbe(t *testing.T) {
 	useMainDB(t, target)
 	handle := target.DB
 
-	// 迁移之前：迁移器读到旧列。
+	// 启动之前：迁移器读到旧列。
 	for _, probe := range legacyRemovedColumnProbes {
 		if !handle.Migrator().HasColumn(probe.model, probe.column) {
 			t.Fatalf("用例前提：%T 的列 %s 应存在", probe.model, probe.column)
@@ -70,17 +70,17 @@ func TestLiveMigrateDBDropsRemovedColumnsAfterColumnProbe(t *testing.T) {
 		}
 	}
 
-	if err := migrateDB(); err != nil {
-		t.Fatalf("migrateDB 失败: %v", err)
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("启动失败: %v", err)
 	}
 
-	// 迁移之后：同一连接上的迁移器读到的是新结构。
+	// 启动之后：同一连接上的迁移器读到的是新结构。
 	for _, probe := range legacyRemovedColumnProbes {
 		if handle.Migrator().HasColumn(probe.model, probe.column) {
-			t.Errorf("迁移之后 HasColumn 仍报告 %T 的列 %s 存在", probe.model, probe.column)
+			t.Errorf("启动之后 HasColumn 仍报告 %T 的列 %s 存在", probe.model, probe.column)
 		}
 		if hasColumnName(columnNames(t, handle, probe.model), probe.column) {
-			t.Errorf("迁移之后 ColumnTypes 仍读到 %T 的列 %s", probe.model, probe.column)
+			t.Errorf("启动之后 ColumnTypes 仍读到 %T 的列 %s", probe.model, probe.column)
 		}
 	}
 	assertColumnsMatchModel(t, handle, &userstore.User{})

@@ -82,8 +82,9 @@ const BaselineVersion = 0
 // BaselineName 是基线行的名称。
 const BaselineName = "baseline"
 
-// legacyMarkerPrefix 是旧版本程序写在 options 表里的一次性数据迁移标记的键名前缀。
-const legacyMarkerPrefix = "data_migration."
+// LegacyMarkerPrefix 是旧版本程序写在 options 表里的一次性数据迁移标记的键名前缀。登记 Go 迁移时 GoVersion 的
+// LegacyMarker 必须以它开头；启动迁移读出主库 options 表里的旧标记时也按它挑选键。
+const LegacyMarkerPrefix = "data_migration."
 
 // Track 是一条迁移轨道。
 type Track string
@@ -266,7 +267,7 @@ func NewPlan(scripts fs.FS, goVersions []GoVersion) (*Plan, error) {
 		case gv.LegacyMarker == "":
 		case !data:
 			return nil, fmt.Errorf("%s（%s）：只有数据版本可以有旧标记，%s 版本不能声明 LegacyMarker", where, gv.Name, gv.Kind)
-		case !strings.HasPrefix(gv.LegacyMarker, legacyMarkerPrefix) || len(gv.LegacyMarker) == len(legacyMarkerPrefix):
+		case !strings.HasPrefix(gv.LegacyMarker, LegacyMarkerPrefix) || len(gv.LegacyMarker) == len(LegacyMarkerPrefix):
 			return nil, fmt.Errorf("%s（%s）：旧标记 %q 不是完整的 data_migration.* 键名", where, gv.Name, gv.LegacyMarker)
 		}
 		if owner, dup := markers[gv.LegacyMarker]; dup {

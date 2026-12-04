@@ -16,24 +16,12 @@ import (
 // removedChatPlaygroundOptionKeys 是聊天广场留在 options 表里的配置键。
 var removedChatPlaygroundOptionKeys = []string{"Chats", "ChatLink", "ChatLink2"}
 
-// markerRemovedChatPlayground is the one-shot migration marker recorded in the
-// options table once this cleanup has fully completed. Subsequent startups skip
-// the otherwise-every-start scan over the users table. Delete the row to force a
-// re-run (e.g. after importing legacy data).
+// markerRemovedChatPlayground 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 remove_chat_playground_data
+// 对应：存量库里有这个标记时，这个数据版本记为已应用。
 const markerRemovedChatPlayground = "data_migration.removed_chat_playground.v1.done"
 
 // rowCleanupBatchSize 是按行清理用户 setting 与渠道 settings 时每批读取的行数，一批的更新在一个提交单元里。
 const rowCleanupBatchSize = 200
-
-// CleanupRemovedChatPlaygroundData 是启动路径上按一次性迁移标记调用聊天广场数据清理：主库连接尚未建立时返回
-// 错误；标记已经在主库 options 表里时不执行；标记读取失败时不执行；清理过程中的写入失败不写标记并返回错误；
-// 清理完成之后写标记，写入失败同样返回错误。
-func CleanupRemovedChatPlaygroundData() error {
-	if dbstore.DB == nil {
-		return mainDatabaseNotConnected("chat playground cleanup")
-	}
-	return runMarkedMigration(markerRemovedChatPlayground, "chat playground cleanup", mainHandleContext(), removeChatPlaygroundData)
-}
 
 // removeChatPlaygroundData 是数据版本 remove_chat_playground_data 的函数：删除已下线的聊天广场留在 options 表里的
 // 三个配置行，并清掉各用户 setting 里的 sidebar_modules。每个配置行的删除各经一个 Batch 提交，出错即停，排在

@@ -2,6 +2,7 @@ package dbmigrate
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/stored_media"
@@ -28,17 +30,28 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// 本文件在 SQLite 上验证启动迁移出错即停：出错时 migrateDB 立即返回错误、后面的步骤不执行，
-// 也不输出 SysError。
-//   - 按库查列类型的两个步骤与邮箱回填：查询列类型、ALTER、写回邮箱失败都带着出错的位置与
-//     数据库返回的原因；表或列尚不存在时没有可转换的列，不算出错。
-//   - AutoMigrate 前后的各个步骤依次出错（startupSteps），见 assertStartupStepsStopAtFailure。
+// 本文件验证主节点的启动出错即停，以及只在 PostgreSQL 系执行的两个按库查列类型的结构处理的出错行为。
 //
-// migration_failure_live_test.go 在真实库上验证同一条迁移路径，并共用这里的故障注入与断言。
+// 启动分两段：先经执行器迁移（对账迁移与主库轨道的数据版本 3 到 6），再执行每次启动的处理。出错的那一步让启动立即
+// 返回带着这一步上下文的错误，排在它后面的步骤都不执行，整个过程不输出 SysError。各个步骤做完的事是否留在库里
+// 按库不同：SQLite 上整个迁移在一个写事务里，迁移里出错时对账迁移与数据版本已经做的事连同版本行一起回滚，每次启动
+// 的处理在迁移提交之后才执行、逐条自动提交；网络数据库上对账迁移按模型提交、数据版本按批提交，出错之前提交了的
+// 留在库里。本文件的底座是内存 SQLite 库上的存量库：按当前模型建出全部表，不带版本表。
+//
+// migration_failure_live_test.go 在真实库上验证同一条启动路径，并共用这里的故障注入、存量夹具与断言。
+
+// runStartupMigration 执行主节点启动时的两段处理：先迁移（日志库与主库同库时两条轨道都在这一次迁移里），再执行
+// 每次启动的处理。它作用于 dbstore.DB，与 InitDB 打开连接之后做的事情相同。
+func runStartupMigration() error {
+	if err := migrateStartupDatabase(context.Background()); err != nil {
+		return err
+	}
+	return processEveryStart()
+}
 
 // openStartupFailureTestDB 打开一个内存 SQLite 库当作主库并交给 dbstore.DB，让进程以主节点
-// 身份迁移；连接池只有一个连接，内存库与挂在连接上的列目录对每条语句都可见。migrated 为
-// true 时先按当前模型建好全部表。测试结束后关闭并复原。
+// 身份启动；连接池只有一个连接，内存库与挂在连接上的列目录对每条语句都可见。migrated 为
+// true 时先按当前模型建好全部表：库里没有版本表，是一个存量库。测试结束后关闭并复原。
 func openStartupFailureTestDB(t *testing.T, migrated bool) *gorm.DB {
 	t.Helper()
 
@@ -72,7 +85,8 @@ func openStartupFailureTestDB(t *testing.T, migrated bool) *gorm.DB {
 }
 
 // bindMainHandleAsPostgreSQL 给 dbstore.DB 换绑 PostgreSQL 方言，连接仍是内存 SQLite。只在 PostgreSQL
-// 系上执行的迁移步骤按主库句柄的方言家族取舍，用例借此在 SQLite 上走到这些步骤内部的分支。
+// 系上执行的迁移步骤按句柄的方言家族取舍，用例借此在 SQLite 上走到这些步骤内部的分支。这样换绑过的句柄不能
+// 交给执行器：执行器按句柄的种类选择取锁与执行的方式，会去执行 PostgreSQL 的语句。
 func bindMainHandleAsPostgreSQL() {
 	dbstore.DB = dbstore.NewHandle(dbstore.DB.DB, dialect.PostgreSQL)
 }
@@ -156,6 +170,46 @@ func failUpdatesOfTable(t *testing.T, handle *gorm.DB, table string, injected er
 	}
 }
 
+// failQueriesOfTable 让 handle 上对 table 的每一条读取语句都带着 injected 失败，返回解除注入
+// 的函数。
+func failQueriesOfTable(t *testing.T, handle *gorm.DB, table string, injected error) func() {
+	t.Helper()
+
+	const callback = "test:fail_queries_of_table"
+	if err := handle.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == table {
+			_ = tx.AddError(injected)
+		}
+	}); err != nil {
+		t.Fatalf("注册读取回调失败: %v", err)
+	}
+	return func() {
+		if err := handle.Callback().Query().Remove(callback); err != nil {
+			t.Errorf("移除读取回调失败: %v", err)
+		}
+	}
+}
+
+// failCreatesOfTable 让 handle 上对 table 的每一条插入语句都带着 injected 失败，返回解除注入
+// 的函数。
+func failCreatesOfTable(t *testing.T, handle *gorm.DB, table string, injected error) func() {
+	t.Helper()
+
+	const callback = "test:fail_creates_of_table"
+	if err := handle.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == table {
+			_ = tx.AddError(injected)
+		}
+	}); err != nil {
+		t.Fatalf("注册插入回调失败: %v", err)
+	}
+	return func() {
+		if err := handle.Callback().Create().Remove(callback); err != nil {
+			t.Errorf("移除插入回调失败: %v", err)
+		}
+	}
+}
+
 // requireErrorContains 断言 err 非 nil，错误信息里含有 wants 里的每一段。
 func requireErrorContains(t *testing.T, err error, wants ...string) {
 	t.Helper()
@@ -192,39 +246,39 @@ func optionRowExists(t *testing.T, handle *gorm.DB, key string) bool {
 	return count > 0
 }
 
-// TestColumnTypeMigrationsAreNoOpOutsidePostgreSQL 按库查列类型的两个迁移步骤只在 PostgreSQL
-// 上执行，其余数据库上直接返回。
+// TestColumnTypeMigrationsAreNoOpOutsidePostgreSQL 按库查列类型的两个结构处理只在 PostgreSQL
+// 系上执行，其余数据库上直接返回。
 func TestColumnTypeMigrationsAreNoOpOutsidePostgreSQL(t *testing.T) {
 	openStartupFailureTestDB(t, false)
 
-	if err := cleanupLegacyChannelJSONColumns(); err != nil {
-		t.Fatalf("非 PostgreSQL 上 cleanupLegacyChannelJSONColumns 返回错误: %v", err)
+	if err := alterLegacyChannelJSONColumnsToText(dbstore.DB); err != nil {
+		t.Fatalf("非 PostgreSQL 上把渠道的 JSON 列改回 text 返回错误: %v", err)
 	}
-	if err := migrateTokenModelLimitsToText(); err != nil {
-		t.Fatalf("非 PostgreSQL 上 migrateTokenModelLimitsToText 返回错误: %v", err)
+	if err := alterLegacyTokenModelLimitsToText(dbstore.DB); err != nil {
+		t.Fatalf("非 PostgreSQL 上把 tokens.model_limits 改为 text 返回错误: %v", err)
 	}
 }
 
-// TestColumnTypeMigrationsReturnProbeError 查询列类型失败（这里是没有列目录）时，两个步骤都
+// TestColumnTypeMigrationsReturnProbeError 查询列类型失败（这里是没有列目录）时，两个处理都
 // 带着表名、列名与数据库返回的原因返回错误，不输出 SysError。
 func TestColumnTypeMigrationsReturnProbeError(t *testing.T) {
 	openStartupFailureTestDB(t, false)
 	bindMainHandleAsPostgreSQL()
 	errorLog := captureMigrateSysError(t)
 
-	err := cleanupLegacyChannelJSONColumns()
+	err := alterLegacyChannelJSONColumnsToText(dbstore.DB)
 	requireErrorContains(t, err, "channels.other")
 	requireWrapped(t, err)
 
-	err = migrateTokenModelLimitsToText()
+	err = alterLegacyTokenModelLimitsToText(dbstore.DB)
 	requireErrorContains(t, err, "tokens.model_limits")
 	requireWrapped(t, err)
 
 	assertNoSysError(t, errorLog)
 }
 
-// TestColumnTypeMigrationsSkipMissingColumn 表或列尚不存在（首次初始化）时列目录里查不到这
-// 一行，两个步骤都不算出错，列由 AutoMigrate 建出。
+// TestColumnTypeMigrationsSkipMissingColumn 表或列尚不存在时列目录里查不到这一行，两个处理
+// 都不算出错。
 func TestColumnTypeMigrationsSkipMissingColumn(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
 	attachColumnCatalog(t, handle)
@@ -236,8 +290,8 @@ func TestColumnTypeMigrationsSkipMissingColumn(t *testing.T) {
 	if err := alterChannelColumnToTextIfJSON(handle, "channels", "setting"); err != nil {
 		t.Fatalf("channels.setting 尚不存在时 alterChannelColumnToTextIfJSON 返回错误: %v", err)
 	}
-	if err := migrateTokenModelLimitsToText(); err != nil {
-		t.Fatalf("tokens.model_limits 尚不存在时 migrateTokenModelLimitsToText 返回错误: %v", err)
+	if err := alterLegacyTokenModelLimitsToText(dbstore.DB); err != nil {
+		t.Fatalf("tokens.model_limits 尚不存在时把 tokens.model_limits 改为 text 返回错误: %v", err)
 	}
 }
 
@@ -315,9 +369,9 @@ func TestAlterChannelColumnToTextIfJSONReturnsUserDefinedProbeError(t *testing.T
 	assertNoSysError(t, errorLog)
 }
 
-// TestMigrateTokenModelLimitsToTextReturnsAlterError 列还是 varchar、ALTER 被数据库拒绝时，
+// TestAlterLegacyTokenModelLimitsToTextReturnsAlterError 列还是 varchar、ALTER 被数据库拒绝时，
 // 返回带着列名与数据库原因的错误，不输出 SysError。
-func TestMigrateTokenModelLimitsToTextReturnsAlterError(t *testing.T) {
+func TestAlterLegacyTokenModelLimitsToTextReturnsAlterError(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
 	execStatements(t, handle, "CREATE TABLE tokens (id integer primary key, model_limits text)")
 	attachColumnCatalog(t, handle)
@@ -326,80 +380,33 @@ func TestMigrateTokenModelLimitsToTextReturnsAlterError(t *testing.T) {
 	errorLog := captureMigrateSysError(t)
 
 	// SQLite 不支持改列类型的 ALTER 语句，语句被数据库拒绝。
-	err := migrateTokenModelLimitsToText()
+	err := alterLegacyTokenModelLimitsToText(dbstore.DB)
 
 	requireErrorContains(t, err, "tokens.model_limits", "to text")
 	requireWrapped(t, err)
 	assertNoSysError(t, errorLog)
 }
 
-// TestMigrateDBStopsWhenChannelColumnMigrationFails 启动迁移在查列类型这一步出错时立即返回，
-// 排在它后面的步骤（包括 AutoMigrate）都不执行。
-func TestMigrateDBStopsWhenChannelColumnMigrationFails(t *testing.T) {
-	openStartupFailureTestDB(t, false)
+// TestReconcileLegacyStopsWhenChannelColumnProbeFails 对账迁移在查列类型这一步出错时立即返回，
+// 排在它后面的结构处理与 AutoMigrate 都不执行，也不输出 SysError。
+func TestReconcileLegacyStopsWhenChannelColumnProbeFails(t *testing.T) {
+	handle := openStartupFailureTestDB(t, false)
 	bindMainHandleAsPostgreSQL()
+	errorLog := captureMigrateSysError(t)
 
-	err := migrateDB()
+	err := reconcileLegacyMain(newTestContext(dbstore.DB, dbstore.DB))
 
-	requireErrorContains(t, err, "channels.other")
+	requireErrorContains(t, err, "把渠道的 JSON 列改回 text", "channels.other")
 	for _, model := range []any{&voicestore.Voice{}, &userstore.User{}} {
-		if dbstore.DB.Migrator().HasTable(model) {
-			t.Errorf("迁移在查列类型这一步终止，AutoMigrate 却建出了 %T", model)
+		if handle.Migrator().HasTable(model) {
+			t.Errorf("对账迁移在查列类型这一步终止，AutoMigrate 却建出了 %T", model)
 		}
 	}
-}
-
-// TestMigrateDBStopsWhenEmailBackfillFails 存量邮箱写回失败时启动迁移返回错误：邮箱保持
-// 原样、不留下标记，排在回填后面的步骤（聊天广场清理）没有执行，也不输出 SysError；排除
-// 故障后重跑，迁移走完，邮箱归一、标记落下、聊天广场的配置行被删除。
-func TestMigrateDBStopsWhenEmailBackfillFails(t *testing.T) {
-	handle := openStartupFailureTestDB(t, true)
-	if err := dbstore.DB.Model(&userstore.User{}).Create(map[string]any{
-		"username": "pending", "password": "placeholder", "email": "Foo@Example.com",
-	}).Error; err != nil {
-		t.Fatalf("写入用户失败: %v", err)
-	}
-	if err := dbstore.DB.Create(&optionstore.Option{Key: "Chats", Value: "{}"}).Error; err != nil {
-		t.Fatalf("写入聊天广场的配置行失败: %v", err)
-	}
-	errorLog := captureMigrateSysError(t)
-	injected := errors.New("注入的邮箱写回失败")
-	stop := failUpdatesOfTable(t, handle, "users", injected)
-
-	err := migrateDB()
-
-	if !errors.Is(err, injected) {
-		t.Fatalf("邮箱写回失败时 migrateDB 返回 %v, want 包装 %v 的错误", err, injected)
-	}
-	requireErrorContains(t, err, "email normalization backfill failed")
-	if got := userEmailOf(t, "pending"); got == nil || *got != "Foo@Example.com" {
-		t.Errorf("写回失败后邮箱 = %s, want 保持 Foo@Example.com", describeOptionalString(got))
-	}
-	if optionRowExists(t, handle, emailNormalizeBackfillMarker) {
-		t.Error("邮箱回填没有跑完却留下了标记")
-	}
-	if !optionRowExists(t, handle, "Chats") {
-		t.Error("迁移在邮箱回填这一步终止，排在它后面的聊天广场清理不应删除配置行")
-	}
 	assertNoSysError(t, errorLog)
-
-	stop()
-	if err := migrateDB(); err != nil {
-		t.Fatalf("排除故障后 migrateDB 失败: %v", err)
-	}
-	if got := userEmailOf(t, "pending"); got == nil || *got != "foo@example.com" {
-		t.Errorf("排除故障后邮箱 = %s, want foo@example.com", describeOptionalString(got))
-	}
-	if !optionRowExists(t, handle, emailNormalizeBackfillMarker) {
-		t.Error("排除故障后重跑没有留下邮箱回填的标记")
-	}
-	if optionRowExists(t, handle, "Chats") {
-		t.Error("排除故障后重跑，聊天广场的配置行应当被删除")
-	}
 }
 
 // legacyMinimaxVoice 是旧表 minimax_voices 的一行：列与 voicestore.Voice 相同。旧表上的索引从简，
-// 这一步只搬数据。
+// 合并这一步只搬数据。
 type legacyMinimaxVoice struct {
 	Id           int64  `gorm:"primaryKey;autoIncrement"`
 	CreatedAt    int64  `gorm:"bigint"`
@@ -431,8 +438,8 @@ type legacyStoredImage struct {
 
 func (legacyStoredImage) TableName() string { return legacyStoredImagesTable }
 
-// markerRemovedMultimodalTextModeKey 是第三方多模态转文本清理的一次性迁移标记。
-const markerRemovedMultimodalTextModeKey = "data_migration.removed_multimodal_text_mode.v1.done"
+// startupLegacyEmail 是待归一的邮箱：用户 startupLegacyUser 的邮箱，归一之后是 startup@example.com。
+const startupLegacyEmail = "Startup@Example.com"
 
 // 待迁移状态里各步骤要处理的行：业务键与配置键，断言时按它们读回这一行。
 const (
@@ -461,35 +468,63 @@ func createStartupOptionRow(t *testing.T, handle *gorm.DB, key, value string) {
 	}
 }
 
-// forgetStartupOptionRows 删掉 keys 这些配置行，行不在时什么都不做。
-func forgetStartupOptionRows(t *testing.T, handle *gorm.DB, keys ...string) {
+// legacyColumnType 是一个要恢复成旧版类型的列：列名与旧版的数据类型。
+type legacyColumnType struct {
+	name     string
+	dataType string
+}
+
+// replaceColumnType 把 tableName.columnName 换成 dataType 的可空列，等价于存量实例里这一列
+// 还是旧版类型。
+func replaceColumnType(t *testing.T, handle *gorm.DB, tableName string, column legacyColumnType) {
 	t.Helper()
 
-	values := make([]any, 0, len(keys))
-	for _, key := range keys {
-		values = append(values, key)
+	if err := handle.Exec(fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", tableName, column.name)).Error; err != nil {
+		t.Fatalf("删除 %s.%s 失败: %v", tableName, column.name, err)
 	}
-	if err := handle.Where(clause.IN{Column: clause.Column{Name: "key"}, Values: values}).
-		Delete(&optionstore.Option{}).Error; err != nil {
-		t.Fatalf("删除配置行 %v 失败: %v", keys, err)
+	if err := handle.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableName, column.name, column.dataType)).Error; err != nil {
+		t.Fatalf("把 %s.%s 加回成 %s 失败: %v", tableName, column.name, column.dataType, err)
 	}
 }
 
-// seedStartupStepsPending 在已经按当前模型建好表的主库 handle 上恢复出存量实例升级之前的样子，启动
-// 迁移里 AutoMigrate 前后的各个步骤都还有活要干：
+// cleansLegacyUniqueIndexes 报告 kind 这个数据库的对账迁移是否清理旧版唯一索引：PostgreSQL 系与 SQLite 清理，
+// MySQL 与达梦不清理。
+func cleansLegacyUniqueIndexes(kind dialect.Kind) bool {
+	return kind == dialect.SQLite || dbstore.NewHandle(nil, kind).Dialect.Family() == dialect.FamilyPostgreSQL
+}
+
+// isTextColumn 报告 tableName.columnName 在库里的类型是不是 text。
+func isTextColumn(t *testing.T, handle *gorm.DB, tableName, columnName string) bool {
+	t.Helper()
+
+	return strings.EqualFold(columnTypeOf(t, handle, tableName, columnName), "text")
+}
+
+// seedStartupStepsPending 在已经按当前模型建好表的存量库 handle 上恢复出升级之前的样子，启动里
+// 迁移与每次启动的处理中的各个步骤都还有活要干：
+//   - 清理清单涉及的四张表上留着旧版唯一索引（只在清理它们的数据库上准备）；
+//   - PostgreSQL 系上渠道的 other 列是 json、tokens.model_limits 是 varchar(1024)；
 //   - 旧表 minimax_voices 里有一行 voices 没有的音色；
 //   - users 多 discord_id、telegram_id 两列，custom_oauth_providers、user_oauth_bindings 两张表还在；
 //   - quota_data 多三列缓存统计；
-//   - 一把不带密钥前缀的令牌，一个 access_token 为空串的用户，旧表 stored_images 里的一行；
+//   - 一个邮箱还不是规范形式的用户，一把不带密钥前缀的令牌，一个 access_token 为空串的用户，
+//     旧表 stored_images 里的一行；
 //   - 聊天广场、token_setting.max_user_tokens、Telegram 登录、微信登录留在 options 表的配置行，
 //     以小写旧写法存着的倍率与价格配置，设置里还留着 image_auto_convert_to_url 的渠道，setting
-//     里还留着 sidebar_modules 的用户；
-//   - 令牌密钥前缀、聊天广场、多模态转文本三项一次性迁移的标记。
+//     里还留着 sidebar_modules 的用户。
 //
-// 另外删掉一张只由 AutoMigrate 建出的表：迁移有没有走到 AutoMigrate，看它有没有被建回来。
+// 另外删掉一张应用表 top_ups：对账迁移里的 AutoMigrate 有没有执行，看它有没有被建回来。
 func seedStartupStepsPending(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
+	kind := dbstore.DB.Kind()
+	if cleansLegacyUniqueIndexes(kind) {
+		seedLegacyUniqueIndexesOnBootDB(t, handle)
+	}
+	if dbstore.DB.Dialect.Family() == dialect.FamilyPostgreSQL {
+		replaceColumnType(t, handle, "channels", legacyColumnType{name: "other", dataType: "json"})
+		replaceColumnType(t, handle, "tokens", legacyColumnType{name: "model_limits", dataType: "varchar(1024)"})
+	}
 	if err := handle.AutoMigrate(
 		&legacyMinimaxVoice{}, &legacyOAuthUser{}, &legacyCustomOAuthProvider{}, &legacyUserOAuthBinding{},
 		&legacyCacheStatsQuotaData{}, &legacyStoredImage{},
@@ -504,7 +539,7 @@ func seedStartupStepsPending(t *testing.T, handle *gorm.DB) {
 	}
 	insertLegacyRow(t, handle, "users", map[string]any{
 		"username": startupLegacyUser, "password": "placeholder", "role": 1, "status": 1,
-		"discord_id": "discord-legacy", "telegram_id": "telegram-legacy",
+		"email": startupLegacyEmail, "discord_id": "discord-legacy", "telegram_id": "telegram-legacy",
 	})
 	insertLegacyRow(t, handle, "custom_oauth_providers", map[string]any{"slug": "legacy-provider", "client_id": "client-legacy"})
 	insertLegacyRow(t, handle, "user_oauth_bindings", map[string]any{
@@ -540,8 +575,6 @@ func seedStartupStepsPending(t *testing.T, handle *gorm.DB) {
 	for _, key := range []string{startupOAuthOptionKey, startupRemovedOptionKey, startupChatOptionKey, startupTokenSettingOptionKey, "modelPrice", "modelRatio"} {
 		createStartupOptionRow(t, handle, key, `{"startup-step":1}`)
 	}
-	forgetStartupOptionRows(t, handle,
-		tokenKeyPrefixMigrationMarker, markerRemovedChatPlaygroundKey, markerRemovedMultimodalTextModeKey)
 
 	if err := handle.Migrator().DropTable(&topupstore.TopUp{}); err != nil {
 		t.Fatalf("删除表 top_ups 失败: %v", err)
@@ -702,6 +735,38 @@ func failDropColumnOfTable(t *testing.T, handle *gorm.DB, table string, injected
 	}
 }
 
+// failRawStatements 让 handle 上 SQL 命中 match 的原生语句带着 injected 失败，返回解除注入的函数。
+// 迁移器的 DDL 与对账迁移发出的删索引语句都以原生语句执行。
+func failRawStatements(t *testing.T, handle *gorm.DB, injected error, match func(sql string) bool) func() {
+	t.Helper()
+
+	const callback = "test:fail_raw_statements"
+	err := handle.Callback().Raw().Before("gorm:raw").Register(callback, func(tx *gorm.DB) {
+		if match(tx.Statement.SQL.String()) {
+			_ = tx.AddError(injected)
+		}
+	})
+	if err != nil {
+		t.Fatalf("注册语句回调失败: %v", err)
+	}
+	return func() {
+		if err := handle.Callback().Raw().Remove(callback); err != nil {
+			t.Errorf("移除语句回调失败: %v", err)
+		}
+	}
+}
+
+// rejectColumnAlter 让改 table 列类型的 ALTER TABLE ... ALTER COLUMN 语句都带着 injected 失败，返回
+// 解除注入的函数。
+func rejectColumnAlter(t *testing.T, handle *gorm.DB, table string, injected error) func() {
+	t.Helper()
+
+	fragment := "ALTER TABLE " + table + " ALTER COLUMN"
+	return failRawStatements(t, handle, injected, func(sql string) bool {
+		return strings.Contains(sql, fragment)
+	})
+}
+
 // startupStepInject 让一个步骤出错，返回解除注入的函数。
 type startupStepInject func(t *testing.T, handle *gorm.DB, injected error) func()
 
@@ -740,48 +805,100 @@ func startupFailKeyRename() startupStepInject {
 	}
 }
 
-// startupStep 是启动迁移里出错即终止迁移的一个步骤；是否完成按 seedStartupStepsPending 准备出来
-// 的待办事项判定。
+// startupFailRaw 让 SQL 命中 match 的原生语句失败。
+func startupFailRaw(match func(sql string) bool) startupStepInject {
+	return func(t *testing.T, handle *gorm.DB, injected error) func() {
+		return failRawStatements(t, handle, injected, match)
+	}
+}
+
+// startupEveryStart 是每次启动的处理里的步骤在 startupStep 上的版本号：它们不在版本表里。
+const startupEveryStart = 0
+
+// startupStep 描述启动里的一个可以出错的步骤。
 type startupStep struct {
-	// name 是步骤的名字，也是子用例的名字。
+	// name 是步骤的名字，也是子测试的名字。
 	name string
+	// version 是步骤所属的版本号；每次启动的处理不在版本表里，取 startupEveryStart。
+	version int
+	// skip 报告在 kind 这个数据库上这一步是否有可失败的语句；为 nil 时每种数据库上都有。
+	skip func(kind dialect.Kind) bool
 	// inject 让这一步出错，返回解除注入的函数。
 	inject startupStepInject
-	// errorContext 是这一步出错时 migrateDB 返回的错误里必带的文字。
+	// errorContext 是出错时返回的错误里必须出现的片段。
 	errorContext []string
-	// done 报告这一步在 handle 上是否已经完成。
+	// done 报告这一步要做的事是否已经做完。
 	done func(t *testing.T, handle *gorm.DB) bool
 }
 
-// startupAutoMigrateAt 是 AutoMigrate 在 startupSteps 里的位置：排在前面的步骤出错时 AutoMigrate
-// 不执行，排在后面的步骤出错时 AutoMigrate 已经执行。
-const startupAutoMigrateAt = 3
-
-// startupSteps 按执行顺序列出启动迁移里出错即终止迁移的步骤。
+// startupSteps 按执行顺序列出启动里出错即终止启动的步骤：先是对账迁移里的结构处理与主库轨道的数据版本，
+// 再是每次启动的处理。
 var startupSteps = []startupStep{
 	{
-		name:         "合并旧表 minimax_voices",
-		inject:       startupFailCreates("voices"),
-		errorContext: []string{"写入 voices 失败（来自 minimax_voices）"},
+		name:    "清理旧版唯一索引",
+		version: reconcileLegacyVersion,
+		skip:    func(kind dialect.Kind) bool { return !cleansLegacyUniqueIndexes(kind) },
+		inject: startupFailRaw(func(sql string) bool {
+			return strings.Contains(sql, "uni_prefill_groups_name") || strings.Contains(sql, "idx_prefill_groups_name")
+		}),
+		errorContext: []string{"清理旧版唯一索引"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
-			return !handle.Migrator().HasTable(legacyMinimaxVoicesTable)
+			for _, legacy := range legacyUniqueIndexes {
+				for _, name := range []string{legacy.uniqueIndex, legacy.plainIndex} {
+					if handle.Migrator().HasIndex(legacy.model, name) {
+						return false
+					}
+				}
+			}
+			return true
+		},
+	},
+	{
+		name:    "把渠道的 JSON 列改回 text",
+		version: reconcileLegacyVersion,
+		skip: func(kind dialect.Kind) bool {
+			return dbstore.NewHandle(nil, kind).Dialect.Family() != dialect.FamilyPostgreSQL
+		},
+		inject: func(t *testing.T, handle *gorm.DB, injected error) func() {
+			return rejectColumnAlter(t, handle, "channels", injected)
+		},
+		errorContext: []string{"把渠道的 JSON 列改回 text"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return isTextColumn(t, handle, "channels", "other")
+		},
+	},
+	{
+		name:    "把 tokens.model_limits 改为 text",
+		version: reconcileLegacyVersion,
+		skip: func(kind dialect.Kind) bool {
+			return dbstore.NewHandle(nil, kind).Dialect.Family() != dialect.FamilyPostgreSQL
+		},
+		inject: func(t *testing.T, handle *gorm.DB, injected error) func() {
+			return rejectColumnAlter(t, handle, "tokens", injected)
+		},
+		errorContext: []string{"把 tokens.model_limits 改为 text"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return isTextColumn(t, handle, "tokens", "model_limits")
 		},
 	},
 	{
 		name:         "删除已下线 OAuth 的列与表",
+		version:      reconcileLegacyVersion,
 		inject:       startupFailDropColumn("users"),
-		errorContext: []string{"drop column users.discord_id failed"},
+		errorContext: []string{"删除已下线 OAuth 的列与表"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
 			migrator := handle.Migrator()
 			return !migrator.HasColumn(&userstore.User{}, "discord_id") &&
+				!migrator.HasColumn(&userstore.User{}, "telegram_id") &&
 				!migrator.HasTable("custom_oauth_providers") &&
 				!migrator.HasTable("user_oauth_bindings")
 		},
 	},
 	{
-		name:         "清理 quota_data 的缓存统计列",
+		name:         "删除 quota_data 的旧列",
+		version:      reconcileLegacyVersion,
 		inject:       startupFailDropColumn("quota_data"),
-		errorContext: []string{"drop column quota_data.input_tokens failed"},
+		errorContext: []string{"删除 quota_data 的旧列"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
 			for _, column := range removedQuotaDataCacheColumns {
 				if handle.Migrator().HasColumn(&usedatastore.QuotaData{}, column) {
@@ -792,7 +909,30 @@ var startupSteps = []startupStep{
 		},
 	},
 	{
+		name:    "对冻结的模型结构建表、补列、补索引",
+		version: reconcileLegacyVersion,
+		inject: startupFailRaw(func(sql string) bool {
+			statement := strings.ToUpper(strings.TrimSpace(sql))
+			return strings.HasPrefix(statement, "CREATE TABLE") && strings.Contains(statement, "TOP_UPS")
+		}),
+		errorContext: []string{"建表、补列、补索引失败"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return handle.Migrator().HasTable(&topupstore.TopUp{})
+		},
+	},
+	{
+		name:         "邮箱归一",
+		version:      3,
+		inject:       startupFailUpdates("users"),
+		errorContext: []string{"email normalization backfill failed"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			email := userStringColumnOf(t, handle, startupLegacyUser, "email")
+			return email != nil && *email == "startup@example.com"
+		},
+	},
+	{
 		name:         "给令牌 key 补密钥前缀",
+		version:      4,
 		inject:       startupFailUpdates("tokens"),
 		errorContext: []string{"migrateTokenKeyPrefixes: update id="},
 		done: func(t *testing.T, handle *gorm.DB) bool {
@@ -800,48 +940,8 @@ var startupSteps = []startupStep{
 		},
 	},
 	{
-		name:   "清理空字符串的 access_token",
-		inject: startupFailUpdates("users"),
-		done: func(t *testing.T, handle *gorm.DB) bool {
-			return userStringColumnOf(t, handle, startupEmptyTokenUser, "access_token") == nil
-		},
-	},
-	{
-		name:         "合并旧表 stored_images",
-		inject:       startupFailCreates("stored_media"),
-		errorContext: []string{"写入 stored_media 失败（来自 " + legacyStoredImagesTable + "）"},
-		done: func(t *testing.T, handle *gorm.DB) bool {
-			return !handle.Migrator().HasTable(legacyStoredImagesTable)
-		},
-	},
-	{
-		name:         "清理 token_setting.max_user_tokens",
-		inject:       startupFailOptionRowDeletion(startupTokenSettingOptionKey),
-		errorContext: []string{"remove obsolete option " + startupTokenSettingOptionKey + " failed"},
-		done: func(t *testing.T, handle *gorm.DB) bool {
-			return !optionRowExists(t, handle, startupTokenSettingOptionKey)
-		},
-	},
-	{
-		name:         "把倍率与价格配置的旧键名归到规范键",
-		inject:       startupFailKeyRename(),
-		errorContext: []string{"rename option modelPrice to ModelPrice failed"},
-		done: func(t *testing.T, handle *gorm.DB) bool {
-			present := storedOptionKeys(t, handle)
-			return !present["modelPrice"] && !present["modelRatio"]
-		},
-	},
-	{
-		name:         "清理已下线功能的配置行",
-		inject:       startupFailOptionRowDeletion(startupRemovedOptionKey),
-		errorContext: []string{"remove obsolete options failed"},
-		done: func(t *testing.T, handle *gorm.DB) bool {
-			present := storedOptionKeys(t, handle)
-			return !present[startupRemovedOptionKey] && !present[startupOAuthOptionKey]
-		},
-	},
-	{
 		name:         "清理聊天广场",
+		version:      5,
 		inject:       startupFailOptionRowDeletion(startupChatOptionKey),
 		errorContext: []string{"remove obsolete option " + startupChatOptionKey + " failed"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
@@ -852,25 +952,126 @@ var startupSteps = []startupStep{
 	},
 	{
 		name:         "清理第三方多模态转文本",
+		version:      6,
 		inject:       startupFailUpdates("channels"),
 		errorContext: []string{"channel multimodal cleanup failed", "update channel"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
 			return !strings.Contains(channelSettingsOf(t, handle), `"image_auto_convert_to_url":`)
 		},
 	},
+	{
+		name:         "合并旧表 minimax_voices",
+		version:      startupEveryStart,
+		inject:       startupFailCreates("voices"),
+		errorContext: []string{"写入 voices 失败（来自 minimax_voices）"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return !handle.Migrator().HasTable(legacyMinimaxVoicesTable)
+		},
+	},
+	{
+		name:         "清理空字符串的 access_token",
+		version:      startupEveryStart,
+		inject:       startupFailUpdates("users"),
+		errorContext: []string{"clean up empty access tokens"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return userStringColumnOf(t, handle, startupEmptyTokenUser, "access_token") == nil
+		},
+	},
+	{
+		name:         "合并旧表 stored_images",
+		version:      startupEveryStart,
+		inject:       startupFailCreates("stored_media"),
+		errorContext: []string{"写入 stored_media 失败（来自 " + legacyStoredImagesTable + "）"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return !handle.Migrator().HasTable(legacyStoredImagesTable)
+		},
+	},
+	{
+		name:         "清理 token_setting.max_user_tokens",
+		version:      startupEveryStart,
+		inject:       startupFailOptionRowDeletion(startupTokenSettingOptionKey),
+		errorContext: []string{"remove obsolete option " + startupTokenSettingOptionKey + " failed"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return !optionRowExists(t, handle, startupTokenSettingOptionKey)
+		},
+	},
+	{
+		name:         "把倍率与价格配置的旧键名归到规范键",
+		version:      startupEveryStart,
+		inject:       startupFailKeyRename(),
+		errorContext: []string{"rename option modelPrice to ModelPrice failed"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			present := storedOptionKeys(t, handle)
+			return !present["modelPrice"] && !present["modelRatio"]
+		},
+	},
+	{
+		name:         "清理已下线功能的配置行",
+		version:      startupEveryStart,
+		inject:       startupFailOptionRowDeletion(startupRemovedOptionKey),
+		errorContext: []string{"remove obsolete options failed"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			present := storedOptionKeys(t, handle)
+			return !present[startupRemovedOptionKey] && !present[startupOAuthOptionKey]
+		},
+	},
 }
 
-// assertStartupStepsStopAtFailure 在备好待迁移状态（seedStartupStepsPending）的主库 handle 上让
-// startupSteps 里的步骤依次出错，每一轮只让一步出错：
-//   - migrateDB 带着这一步的上下文返回错误，整个过程不输出 SysError；
-//   - 这一步与排在它后面的步骤都没有完成，排在它前面的步骤都已在前面的轮次里完成；
-//   - 这一步排在 AutoMigrate 之前时 AutoMigrate 没有执行，排在之后时已经执行。
+// startupStepSkipped 报告 index 这一步在 kind 这个数据库上是否没有可失败的语句。
+func startupStepSkipped(index int, kind dialect.Kind) bool {
+	skip := startupSteps[index].skip
+	return skip != nil && skip(kind)
+}
+
+// startupVersionRows 给出 main 轨道上版本号小于 version 的各行的期望。
+func startupVersionRows(version int) []wantApplied {
+	rows := []wantApplied{baselineVersionRow, initVersionRow}
+	for _, row := range appliedVersionRows(dbschema.TrackMain) {
+		if row.version < version {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+// assertStartupVersionRowsAfterFailure 断言启动在 failing 这一步出错之后版本表里的版本行。
 //
-// 每一轮出错之后迁移都停在这一步，下一轮排除这一步的故障、改让下一步出错，迁移接着把上一步做完。
-// 全部轮次之后排除故障再跑一次，迁移走完：各个步骤都已完成，删掉的那张表也被建回来。
+// 在迁移里出错时：SQLite 上整个迁移已经回滚，库里没有版本表；网络数据库上基线行、版本 1 的行与排在出错版本
+// 前面的版本的行已经写入，日志库轨道还没有处理。在每次启动的处理里出错时，两条轨道都已经迁移完成。
+func assertStartupVersionRowsAfterFailure(t *testing.T, handle *gorm.DB, failing startupStep) {
+	t.Helper()
+
+	kind := dbstore.DB.Kind()
+	target := dbstore.DB
+	version := failing.version
+	if version == startupEveryStart {
+		assertVersionRows(t, target, dbschema.TrackMain, kind, legacyRows(dbschema.TrackMain))
+		assertVersionRows(t, target, dbschema.TrackLog, kind, legacyRows(dbschema.TrackLog))
+		return
+	}
+	if kind == dialect.SQLite {
+		assertNoVersionTable(t, target, dbschema.TrackMain)
+		return
+	}
+	assertVersionRows(t, target, dbschema.TrackMain, kind, startupVersionRows(version))
+	assertVersionRows(t, target, dbschema.TrackLog, kind, nil)
+}
+
+// assertStartupStepsStopAtFailure 在备好待迁移状态（seedStartupStepsPending）的存量库 handle 上让
+// startupSteps 里的步骤依次出错，每一轮只让一步出错：
+//   - 启动带着这一步的上下文返回错误，整个过程不输出 SysError；
+//   - 这一步与排在它后面的步骤都没有完成；
+//   - 排在它前面的步骤：出错的一步在迁移里时，SQLite 上整个迁移已经回滚、它们做成的事都不在库里，
+//     网络数据库上它们已经提交、都已完成；出错的一步在每次启动的处理里时，迁移已经完成，前面的步骤也都已完成；
+//   - 版本行与上面的结论一致，见 assertStartupVersionRowsAfterFailure。
+//
+// 每一轮出错之后启动都停在这一步，下一轮排除这一步的故障、改让下一步出错，启动接着把上一步做完。
+// 全部轮次之后排除故障再启动一次，启动走完：各个步骤都已完成，删掉的那张表也被建回来。
 func assertStartupStepsStopAtFailure(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
+	kind := dbstore.DB.Kind()
+	sqlite := kind == dialect.SQLite
 	errorLog := captureMigrateSysError(t)
 	var stop func()
 	defer func() {
@@ -879,6 +1080,9 @@ func assertStartupStepsStopAtFailure(t *testing.T, handle *gorm.DB) {
 		}
 	}()
 	for index, failing := range startupSteps {
+		if startupStepSkipped(index, kind) {
+			continue
+		}
 		if stop != nil {
 			stop()
 		}
@@ -886,51 +1090,102 @@ func assertStartupStepsStopAtFailure(t *testing.T, handle *gorm.DB) {
 			injected := errors.New("注入的" + failing.name + "失败")
 			stop = failing.inject(t, handle, injected)
 
-			err := migrateDB()
+			err := runStartupMigration()
 
 			if !errors.Is(err, injected) {
-				t.Fatalf("%s出错时 migrateDB 返回 %v, want 包装 %v 的错误", failing.name, err, injected)
+				t.Fatalf("%s出错时启动返回 %v, want 包装 %v 的错误", failing.name, err, injected)
 			}
 			requireErrorContains(t, err, failing.errorContext...)
 			for i, step := range startupSteps {
+				if startupStepSkipped(i, kind) {
+					continue
+				}
 				done := step.done(t, handle)
-				if i < index && !done {
-					t.Errorf("迁移在%s这一步终止，排在它前面的%s应当已经完成", failing.name, step.name)
-				}
-				if i >= index && done {
-					t.Errorf("迁移在%s这一步终止，%s不应已经完成", failing.name, step.name)
+				inMigration := failing.version != startupEveryStart
+				switch {
+				case i >= index && done:
+					t.Errorf("启动在%s这一步终止，%s不应已经完成", failing.name, step.name)
+				case i < index && !done && !(inMigration && sqlite):
+					t.Errorf("启动在%s这一步终止，排在它前面的%s应当已经完成", failing.name, step.name)
+				case i < index && done && inMigration && sqlite:
+					t.Errorf("启动在迁移的%s这一步终止，整个迁移已经回滚，%s做成的事却留在了库里", failing.name, step.name)
 				}
 			}
-			switch {
-			case index < startupAutoMigrateAt && handle.Migrator().HasTable(&topupstore.TopUp{}):
-				t.Error("迁移在 AutoMigrate 之前终止，AutoMigrate 却执行了")
-			case index >= startupAutoMigrateAt && !handle.Migrator().HasTable(&topupstore.TopUp{}):
-				t.Error("迁移在 AutoMigrate 之后终止，AutoMigrate 却没有执行")
-			}
+			assertStartupVersionRowsAfterFailure(t, handle, failing)
 			assertNoSysError(t, errorLog)
 		})
 	}
 
 	stop()
-	if err := migrateDB(); err != nil {
-		t.Fatalf("排除全部故障之后 migrateDB 失败: %v", err)
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("排除全部故障之后启动失败: %v", err)
 	}
-	for _, step := range startupSteps {
+	for i, step := range startupSteps {
+		if startupStepSkipped(i, kind) {
+			continue
+		}
 		if !step.done(t, handle) {
-			t.Errorf("排除全部故障之后迁移走完，%s没有完成", step.name)
+			t.Errorf("排除全部故障之后启动走完，%s没有完成", step.name)
 		}
 	}
-	if !handle.Migrator().HasTable(&topupstore.TopUp{}) {
-		t.Error("排除全部故障之后迁移走完，AutoMigrate 没有把删掉的表建回来")
-	}
+	assertVersionRows(t, dbstore.DB, dbschema.TrackMain, kind, legacyRows(dbschema.TrackMain))
+	assertVersionRows(t, dbstore.DB, dbschema.TrackLog, kind, legacyRows(dbschema.TrackLog))
 	assertNoSysError(t, errorLog)
 }
 
-// TestMigrateDBStopsAtFailingStep 启动迁移里 AutoMigrate 前后的各个步骤依次出错时都停在出错的
-// 那一步，见 assertStartupStepsStopAtFailure。
-func TestMigrateDBStopsAtFailingStep(t *testing.T) {
+// TestStartupStopsAtFailingStep 启动里的各个步骤依次出错时都停在那一步，见 assertStartupStepsStopAtFailure。
+// SQLite 上在迁移里出错时整个迁移回滚。
+func TestStartupStopsAtFailingStep(t *testing.T) {
 	handle := openStartupFailureTestDB(t, true)
 	seedStartupStepsPending(t, handle)
 
 	assertStartupStepsStopAtFailure(t, handle)
+}
+
+// emailBackfillStep 是 startupSteps 里的邮箱归一这一步。
+var emailBackfillStep = slices.DeleteFunc(slices.Clone(startupSteps), func(step startupStep) bool {
+	return step.name != "邮箱归一"
+})[0]
+
+// TestStartupStopsWhenEmailBackfillFails 存量邮箱写回失败时启动返回错误：邮箱保持原样，排在邮箱归一后面的
+// 数据版本与每次启动的处理都没有执行；SQLite 上整个迁移回滚，库里没有版本表，对账迁移删掉的旧列与旧表也都在。
+// 排除故障后重新启动，迁移走完：邮箱归一，聊天广场的配置行被删除，两条轨道的版本行是存量库升级之后的版本行。
+func TestStartupStopsWhenEmailBackfillFails(t *testing.T) {
+	handle := openStartupFailureTestDB(t, true)
+	seedStartupStepsPending(t, handle)
+	errorLog := captureMigrateSysError(t)
+	injected := errors.New("注入的邮箱写回失败")
+	stop := failUpdatesOfTable(t, handle, "users", injected)
+
+	err := runStartupMigration()
+
+	if !errors.Is(err, injected) {
+		t.Fatalf("邮箱写回失败时启动返回 %v, want 包装 %v 的错误", err, injected)
+	}
+	requireErrorContains(t, err, "email normalization backfill failed")
+	if email := userStringColumnOf(t, handle, startupLegacyUser, "email"); email == nil || *email != startupLegacyEmail {
+		t.Errorf("写回失败后邮箱 = %s, want 保持 %s", describeOptionalString(email), startupLegacyEmail)
+	}
+	if !optionRowExists(t, handle, startupChatOptionKey) {
+		t.Error("启动在邮箱归一这一步终止，排在它后面的聊天广场清理不应删除配置行")
+	}
+	assertStartupVersionRowsAfterFailure(t, handle, emailBackfillStep)
+	if !handle.Migrator().HasTable(legacyMinimaxVoicesTable) {
+		t.Error("迁移回滚之后旧表 minimax_voices 应当还在")
+	}
+	assertNoSysError(t, errorLog)
+
+	stop()
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("排除故障后启动失败: %v", err)
+	}
+	if email := userStringColumnOf(t, handle, startupLegacyUser, "email"); email == nil || *email != "startup@example.com" {
+		t.Errorf("排除故障后邮箱 = %s, want startup@example.com", describeOptionalString(email))
+	}
+	if optionRowExists(t, handle, startupChatOptionKey) {
+		t.Error("排除故障后重新启动，聊天广场的配置行应当被删除")
+	}
+	assertVersionRows(t, copyTestHandle(handle), dbschema.TrackMain, dialect.SQLite, legacyRows(dbschema.TrackMain))
+	assertVersionRows(t, copyTestHandle(handle), dbschema.TrackLog, dialect.SQLite, legacyRows(dbschema.TrackLog))
+	assertNoSysError(t, errorLog)
 }

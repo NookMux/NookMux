@@ -111,7 +111,7 @@ func TestNormalizeUserEmails(t *testing.T) {
 
 	// 待归一的是 upper、padded、deleted 三个样本与一批填充行。
 	wantUpdated := int64(emailNormalizeBatchSize + 3)
-	updated, err := normalizeUserEmails(mainHandleContext())
+	updated, err := normalizeUserEmails(mainTestContext())
 	if err != nil {
 		t.Fatalf("normalizeUserEmails 失败: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestNormalizeUserEmails(t *testing.T) {
 	}
 	assertUserEmails(t, want)
 
-	updated, err = normalizeUserEmails(mainHandleContext())
+	updated, err = normalizeUserEmails(mainTestContext())
 	if err != nil {
 		t.Fatalf("重跑 normalizeUserEmails 失败: %v", err)
 	}
@@ -128,120 +128,6 @@ func TestNormalizeUserEmails(t *testing.T) {
 		t.Errorf("重跑写回行数 = %d, want 0", updated)
 	}
 	assertUserEmails(t, want)
-}
-
-// TestBackfillEmailNormalizationMarksDoneAndSkipsLaterRuns 回填完成后留下标记，标记
-// 在时不再触碰数据。
-func TestBackfillEmailNormalizationMarksDoneAndSkipsLaterRuns(t *testing.T) {
-	setupEmailNormalizeTestDB(t)
-	if err := dbstore.DB.Model(&userstore.User{}).Create(map[string]any{
-		"username": "upper", "password": "placeholder", "email": "Foo@Example.com",
-	}).Error; err != nil {
-		t.Fatalf("写入用户失败: %v", err)
-	}
-
-	if err := backfillEmailNormalization(); err != nil {
-		t.Fatalf("backfillEmailNormalization 失败: %v", err)
-	}
-	if got := userEmailOf(t, "upper"); got == nil || *got != "foo@example.com" {
-		t.Fatalf("回填之后邮箱 = %s, want %q", describeOptionalString(got), "foo@example.com")
-	}
-	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
-		t.Fatal("回填执行完之后没有留下标记")
-	}
-
-	// 标记已写入：之后再出现的非规范邮箱不再被触碰。
-	if err := dbstore.DB.Model(&userstore.User{}).Create(map[string]any{
-		"username": "later", "password": "placeholder", "email": "Later@Example.com",
-	}).Error; err != nil {
-		t.Fatalf("写入用户失败: %v", err)
-	}
-	if err := backfillEmailNormalization(); err != nil {
-		t.Fatalf("标记在时 backfillEmailNormalization 失败: %v", err)
-	}
-	if got := userEmailOf(t, "later"); got == nil || *got != "Later@Example.com" {
-		t.Fatalf("标记在时仍改动了邮箱 = %s, want %q", describeOptionalString(got), "Later@Example.com")
-	}
-}
-
-// legacyEmailNormalizeMarker 是上一版邮箱归一化回填留下的一次性标记：跑过旧回填的
-// 存量实例的 options 表里有它，没有当前版本的标记。
-const legacyEmailNormalizeMarker = "data_migration.email_normalized.v1.done"
-
-// TestBackfillEmailNormalizationUpgradesFromLegacyMarker 只带着上一版标记的存量实例
-// 升级后，当前版本的回填完整执行一次：与规范形式仅大小写不同的邮箱（含非 ASCII 的大写
-// 字母）全部归一，彼此只差大小写的两个账户成为等值的两行，软删的行同样处理，随后留下
-// 当前版本的标记。
-func TestBackfillEmailNormalizationUpgradesFromLegacyMarker(t *testing.T) {
-	setupEmailNormalizeTestDB(t)
-	if err := dbstore.DB.Create(&optionstore.Option{Key: legacyEmailNormalizeMarker, Value: "true"}).Error; err != nil {
-		t.Fatalf("写入上一版标记失败: %v", err)
-	}
-
-	// 以 map 行写入，GORM 不会把带 default 标签的零值替换成默认值。
-	rows := []map[string]any{
-		{"username": "upper", "password": "placeholder", "email": "Foo@Example.com"},
-		{"username": "non-ascii", "password": "placeholder", "email": "ÄÖÜ@Example.COM"},
-		{"username": "twin-upper", "password": "placeholder", "email": "Twin@Example.com"},
-		{"username": "twin-lower", "password": "placeholder", "email": "twin@example.com"},
-		{"username": "deleted", "password": "placeholder", "email": "Gone@Example.com"},
-	}
-	want := map[string]*string{
-		"upper":      lo.ToPtr("foo@example.com"),
-		"non-ascii":  lo.ToPtr("äöü@example.com"),
-		"twin-upper": lo.ToPtr("twin@example.com"),
-		"twin-lower": lo.ToPtr("twin@example.com"),
-		"deleted":    lo.ToPtr("gone@example.com"),
-	}
-	for i, row := range rows {
-		if err := dbstore.DB.Model(&userstore.User{}).Create(row).Error; err != nil {
-			t.Fatalf("写入第 %d 个用户失败: %v", i+1, err)
-		}
-	}
-	if err := dbstore.DB.Where("username = ?", "deleted").Delete(&userstore.User{}).Error; err != nil {
-		t.Fatalf("软删用户失败: %v", err)
-	}
-
-	if err := backfillEmailNormalization(); err != nil {
-		t.Fatalf("升级实例上的 backfillEmailNormalization 失败: %v", err)
-	}
-
-	assertUserEmails(t, want)
-	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
-		t.Fatal("升级后的回填执行完之后没有留下当前版本的标记")
-	}
-}
-
-// TestBackfillEmailNormalizationLeavesMarkerUnsetOnFailure 写回失败时返回包装了数据库错误的
-// 错误、不留下标记，邮箱保持原样；下次启动会重跑。
-func TestBackfillEmailNormalizationLeavesMarkerUnsetOnFailure(t *testing.T) {
-	handle := setupEmailNormalizeTestDB(t)
-	if err := dbstore.DB.Model(&userstore.User{}).Create(map[string]any{
-		"username": "upper", "password": "placeholder", "email": "Foo@Example.com",
-	}).Error; err != nil {
-		t.Fatalf("写入用户失败: %v", err)
-	}
-	// 让全部更新语句失败，邮箱一行都写不回去。
-	const failUpdate = "test:fail_update"
-	injected := errors.New("注入的写回失败")
-	if err := handle.Callback().Update().Before("gorm:update").
-		Register(failUpdate, func(tx *gorm.DB) { _ = tx.AddError(injected) }); err != nil {
-		t.Fatalf("注册更新回调失败: %v", err)
-	}
-
-	errorLog := captureMigrateSysError(t)
-	err := backfillEmailNormalization()
-
-	if !errors.Is(err, injected) {
-		t.Fatalf("写回失败时 backfillEmailNormalization 返回 %v, want 包装 %v 的错误", err, injected)
-	}
-	if optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
-		t.Fatal("写回失败却留下了标记")
-	}
-	if got := userEmailOf(t, "upper"); got == nil || *got != "Foo@Example.com" {
-		t.Fatalf("写回失败后邮箱 = %s, want 保持 %q", describeOptionalString(got), "Foo@Example.com")
-	}
-	assertNoSysError(t, errorLog)
 }
 
 // TestNormalizeUserEmailsKeepsWrittenBatchesWhenLaterBatchFails 待归一的行占两批，后一批
@@ -295,7 +181,7 @@ func TestNormalizeUserEmailsKeepsWrittenBatchesWhenLaterBatchFails(t *testing.T)
 		t.Fatalf("注册更新回调失败: %v", err)
 	}
 
-	updated, err := normalizeUserEmails(mainHandleContext())
+	updated, err := normalizeUserEmails(mainTestContext())
 	if !errors.Is(err, injected) {
 		t.Fatalf("后一批写回失败时 normalizeUserEmails 报错 = %v, want %v", err, injected)
 	}
@@ -320,7 +206,7 @@ func TestNormalizeUserEmailsKeepsWrittenBatchesWhenLaterBatchFails(t *testing.T)
 	if err := handle.Callback().Update().Remove(failLaterBatch); err != nil {
 		t.Fatalf("移除更新回调失败: %v", err)
 	}
-	updated, err = normalizeUserEmails(mainHandleContext())
+	updated, err = normalizeUserEmails(mainTestContext())
 	if err != nil {
 		t.Fatalf("失败排除后重跑 normalizeUserEmails 失败: %v", err)
 	}

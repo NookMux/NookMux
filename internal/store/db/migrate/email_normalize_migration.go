@@ -10,19 +10,13 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 )
 
-// emailNormalizeBackfillMarker 是邮箱归一化回填的一次性数据迁移标记（主库 options 表）。
-// 标记键带版本号：回填逻辑变更时版本号随之递增，键随之变化，只跑过旧版回填的存量
-// 实例会对当前逻辑完整再跑一次（回填幂等，已是规范形式的行不产生写回）。
+// emailNormalizeBackfillMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 normalize_emails 对应：
+// 存量库里有这个标记时，这个数据版本记为已应用。上一版的标记 data_migration.email_normalized.v1.done 没有对应的数据
+// 版本，只带着它的存量实例完整执行一次这个数据版本（归一幂等，已是规范形式的行不产生写回）。
 const emailNormalizeBackfillMarker = "data_migration.email_normalized.v2.done"
 
 // emailNormalizeBatchSize 是邮箱归一时每批读取的行数，一批的写回在一个提交单元里。
 const emailNormalizeBatchSize = 1000
-
-// backfillEmailNormalization 是启动路径上按一次性迁移标记调用邮箱归一：标记已经在主库 options 表里时不执行；
-// 标记读取失败时不执行；归一出错不写标记并返回错误；归一完成之后写标记，写入失败同样返回错误。
-func backfillEmailNormalization() error {
-	return runMarkedMigration(emailNormalizeBackfillMarker, "email normalization backfill", mainHandleContext(), normalizeEmails)
-}
 
 // normalizeEmails 是数据版本 normalize_emails 的函数：把存量 users.email 统一为规范形式（去首尾空白 + 小写，
 // 口径同 userstore.NormalizeEmail），使各邮箱入口（绑定/找回密码/占用检查）的规范化比较对历史数据同样成立。

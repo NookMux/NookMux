@@ -8,7 +8,7 @@ import (
 // 上下文的 Batch 提交，中断之后已经提交的批次保留，函数可以重复执行，下次从头执行时跳过已经处理过的行。
 // 它们只回填或清理数据，应用之后只认识更早版本的程序仍能对这个库启动，所以都声明为 rollback_safe。
 // LegacyMarker 是旧版本程序写在 options 表里的一次性迁移标记，与版本一一对应：存量库里已经有某个标记时，
-// 对应的数据版本记为已应用，不再执行。
+// 对应的数据版本记为已应用，不执行。
 func dataVersions() []dbschema.GoVersion {
 	return []dbschema.GoVersion{
 		{

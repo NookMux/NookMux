@@ -18,10 +18,10 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// 本文件在 SQLite 上验证已下线功能的旧列在 AutoMigrate 之前删除：启动迁移（migrateDB）走完之后，
-// users 与 quota_data 的旧列已删除、索引与模型声明的一致，users 的唯一约束生效。SQLite 上删列会重建表，
-// 表上的索引随旧表一起消失，要由排在删列之后的 AutoMigrate 建齐。cleanup_before_automigrate_live_test.go
-// 在六库上验证同一条生产启动路径，并共用这里的准备与断言。
+// 本文件在 SQLite 上验证已下线功能的旧列在 AutoMigrate 之前删除：旧版本的库走一遍主节点的启动之后，users 与
+// quota_data 的旧列已删除、索引与模型声明的一致，users 的唯一约束生效，版本行是存量库升级之后的版本行。删列
+// 属于对账迁移，排在它的 AutoMigrate 之前；SQLite 上删列会重建表，表上的索引随旧表一起消失，由 AutoMigrate
+// 建齐。cleanup_before_automigrate_live_test.go 在六个数据库上验证同一条启动路径，并共用这里的准备与断言。
 
 // modelIndexNames 给出 model 在 handle 上以 index、uniqueIndex 标签声明的索引名，按名字升序。
 func modelIndexNames(t *testing.T, handle *gorm.DB, model any) []string {
@@ -153,9 +153,9 @@ func assertLegacyQuotaDataRowKept(t *testing.T, handle *gorm.DB) {
 	}
 }
 
-// openLegacyStartupTestDB 打开一个内存 SQLite 库当作待升级的主库，按旧版本的结构准备好，
-// 并把句柄交给 dbstore.DB、让进程以主节点身份迁移；连接池只有一个连接，内存库只存在于
-// 这个连接上。测试结束后关闭并复原。
+// openLegacyStartupTestDB 打开一个内存 SQLite 库当作待升级的主库，按旧版本的结构准备好（库里没有版本表），
+// 并把句柄交给 dbstore.DB、让进程以主节点身份启动；连接池只有一个连接，内存库只存在于这个连接上。
+// 测试结束后关闭并复原。
 func openLegacyStartupTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
@@ -186,20 +186,22 @@ func openLegacyStartupTestDB(t *testing.T) *gorm.DB {
 	return handle
 }
 
-// TestMigrateDBDropsRemovedColumnsBeforeAutoMigrate 旧版本的主库走一遍启动迁移（migrateDB）
-// 之后，users 与 quota_data 的旧列已删除、索引与模型声明的一致，users 的 username、
-// access_token、aff_code 唯一约束生效，两张表里那一行的其余数据原样保留。
-func TestMigrateDBDropsRemovedColumnsBeforeAutoMigrate(t *testing.T) {
+// TestStartupDropsRemovedColumnsBeforeAutoMigrate 旧版本的主库走一遍主节点的启动之后，users 与 quota_data
+// 的旧列已删除、索引与模型声明的一致，users 的 username、access_token、aff_code 唯一约束生效，两张表里
+// 那一行的其余数据原样保留，两条轨道的版本行是存量库升级之后的版本行。
+func TestStartupDropsRemovedColumnsBeforeAutoMigrate(t *testing.T) {
 	handle := openLegacyStartupTestDB(t)
 
-	if err := migrateDB(); err != nil {
-		t.Fatalf("migrateDB 失败: %v", err)
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("启动失败: %v", err)
 	}
 
 	assertRemovedColumnsDroppedBeforeIndexes(t, handle)
 	assertUserUniqueColumnsEnforced(t, handle)
 	assertLegacyUserKept(t, handle)
 	assertLegacyQuotaDataRowKept(t, handle)
+	assertVersionRows(t, copyTestHandle(handle), dbschema.TrackMain, dialect.SQLite, legacyRows(dbschema.TrackMain))
+	assertVersionRows(t, copyTestHandle(handle), dbschema.TrackLog, dialect.SQLite, legacyRows(dbschema.TrackLog))
 }
 
 // TestReadyTargetMainDBRebuildsLegacyTarget 迁移的目标主库里留着旧版本的结构与数据时，目标主库就绪步骤

@@ -9,7 +9,6 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/domain/shared"
 	"github.com/NookMux/NookMux/internal/store/channel"
-	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 )
@@ -25,21 +24,9 @@ var removedThirdPartyMultimodalOptionKeys = []string{
 	"global.third_party_multimodal_http_referer",
 }
 
-// markerRemovedMultimodalTextMode is the one-shot migration marker recorded in
-// the options table once this cleanup has fully completed. Subsequent startups
-// skip the otherwise-every-start scan over the channels table. Delete the row to
-// force a re-run (e.g. after importing legacy data).
+// markerRemovedMultimodalTextMode 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本
+// remove_multimodal_text_mode 对应：存量库里有这个标记时，这个数据版本记为已应用。
 const markerRemovedMultimodalTextMode = "data_migration.removed_multimodal_text_mode.v1.done"
-
-// CleanupRemovedMultimodalTextMode 是启动路径上按一次性迁移标记调用第三方多模态转文本清理：主库连接尚未建立时
-// 返回错误；标记已经在主库 options 表里时不执行；标记读取失败时不执行；清理过程中的写入失败不写标记并返回
-// 错误；清理完成之后写标记，写入失败同样返回错误。
-func CleanupRemovedMultimodalTextMode() error {
-	if dbstore.DB == nil {
-		return mainDatabaseNotConnected("multimodal text-mode cleanup")
-	}
-	return runMarkedMigration(markerRemovedMultimodalTextMode, "multimodal text-mode cleanup", mainHandleContext(), removeMultimodalTextMode)
-}
 
 // channelSettingsRow 是回填渠道设置时从 channels 表读出的两列：主键与 settings。
 type channelSettingsRow struct {

@@ -18,11 +18,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// 本文件固定旧版唯一约束清理清单在主库启动迁移上的取舍：按库的方言取清单；在内存 SQLite 上验证启动迁移按
-// 清单的顺序逐个删掉旧索引，出错即停。迁移的目标库里留着这些旧索引时由目标主库就绪步骤处理，见
-// TestReadyTargetMainDBOnLegacyUniqueIndexes。
-// legacy_unique_cleanup_target_live_test.go 与 legacy_unique_cleanup_boot_live_test.go 在真实库上
-// 分别验证目标库路径与主库启动路径，并共用这里的旧索引准备与断言。
+// 本文件固定旧版唯一约束清理清单的取舍：按库的方言取清单；在内存 SQLite 上验证对账迁移按清单的顺序逐个删掉
+// 旧索引，出错即停。迁移的目标库里留着这些旧索引时由目标主库就绪步骤处理，见 TestReadyTargetMainDBOnLegacyUniqueIndexes。
+// legacy_unique_cleanup_target_live_test.go 与 legacy_unique_cleanup_boot_live_test.go 在真实库上分别验证目标库
+// 路径与主节点的启动路径，并共用这里的旧索引准备与断言。
 
 // legacyUniqueIndexes 描述清理清单涉及的四处：每一处有表名、列名与清单里的两个索引名
 // （uni_<表>_<列>、idx_<表>_<列>）。表名、列名与索引名写在这里而不取自生产清单，清单写错时
@@ -107,7 +106,7 @@ func everyLegacyIndexName() []string {
 	return names
 }
 
-// TestLegacyUniqueConstraintsFor 主库启动迁移的清理清单按方言取舍：PostgreSQL 系与 SQLite 是整份清单
+// TestLegacyUniqueConstraintsFor 旧版唯一约束的清理清单按方言取舍：PostgreSQL 系与 SQLite 是整份清单
 // （prefill_groups、models、vendors、passkey_credentials），MySQL 与达梦不清理。
 func TestLegacyUniqueConstraintsFor(t *testing.T) {
 	everyTable := []string{"prefill_groups", "models", "vendors", "passkey_credentials"}
@@ -131,17 +130,17 @@ func TestLegacyUniqueConstraintsFor(t *testing.T) {
 	}
 }
 
-// TestCleanupLegacyUniqueIndexesCleansListOnSQLite 主库启动迁移按主库的方言取清单：SQLite 主库上
-// 清理整份清单，按清单的顺序逐个删掉旧版唯一索引与同名普通索引。模型声明的索引不占清单里的
-// 名字，passkey_credentials.user_id 上的 idx_passkey_credentials_by_user 在清理之后仍然在。
-func TestCleanupLegacyUniqueIndexesCleansListOnSQLite(t *testing.T) {
+// TestDropLegacyUniqueIndexesCleansListOnSQLite 对账迁移按句柄的方言取清单：SQLite 上清理整份清单，按清单
+// 的顺序逐个删掉旧版唯一索引与同名普通索引。模型声明的索引不占清单里的名字，
+// passkey_credentials.user_id 上的 idx_passkey_credentials_by_user 在清理之后仍然在。
+func TestDropLegacyUniqueIndexesCleansListOnSQLite(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
 	seedLegacyUniqueIndexes(t, handle)
 	assertLegacyIndexState(t, handle, everyLegacyIndexName())
 	statements := recordRawStatements(t, handle)
 
-	if err := cleanupLegacyUniqueIndexes(); err != nil {
-		t.Fatalf("cleanupLegacyUniqueIndexes 失败: %v", err)
+	if err := dropLegacyUniqueIndexes(dbstore.DB); err != nil {
+		t.Fatalf("dropLegacyUniqueIndexes 失败: %v", err)
 	}
 
 	assertLegacyIndexState(t, handle, nil)
@@ -180,9 +179,9 @@ func recordRawStatements(t *testing.T, handle *gorm.DB) func() []string {
 	return func() []string { return slices.Clone(statements) }
 }
 
-// TestCleanupLegacyUniqueIndexesStopsAtFirstError 清单里的一处出错时立即返回带着表名与索引名
-// 的错误，排在后面的索引与表不再处理。
-func TestCleanupLegacyUniqueIndexesStopsAtFirstError(t *testing.T) {
+// TestDropLegacyUniqueIndexesStopsAtFirstError 清单里的一处出错时立即返回带着表名与索引名的错误，排在
+// 后面的索引与表不再处理。
+func TestDropLegacyUniqueIndexesStopsAtFirstError(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
 	injected := errors.New("注入的删索引失败")
 
@@ -203,10 +202,10 @@ func TestCleanupLegacyUniqueIndexesStopsAtFirstError(t *testing.T) {
 		}
 	})
 
-	err := cleanupLegacyUniqueIndexes()
+	err := dropLegacyUniqueIndexes(dbstore.DB)
 
 	if !errors.Is(err, injected) {
-		t.Fatalf("删索引失败时 cleanupLegacyUniqueIndexes 返回 %v, want 包装 %v 的错误", err, injected)
+		t.Fatalf("删索引失败时 dropLegacyUniqueIndexes 返回 %v, want 包装 %v 的错误", err, injected)
 	}
 	requireErrorContains(t, err, "prefill_groups", "idx_prefill_groups_name")
 	want := []string{

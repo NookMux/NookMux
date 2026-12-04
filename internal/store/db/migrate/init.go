@@ -1,6 +1,7 @@
 package dbmigrate
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -12,7 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/channel"
 	"github.com/NookMux/NookMux/internal/store/checkin"
 	"github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/db/cleanup"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/loginkey"
@@ -36,9 +37,13 @@ import (
 	"time"
 )
 
-// InitDB 打开主库连接并执行数据库迁移。AutoMigrate 需要引用全部资源包的
-// 模型，因此迁移编排位于 dbmigrate 而非 dbstore（放 dbstore 会与资源包
-// 反向依赖成环）。
+// InitDB 打开主库连接并执行主库的启动迁移。迁移要用到全部资源包的模型与各数据版本的函数，因此迁移编排位于
+// dbmigrate 而非 dbstore（放 dbstore 会与资源包反向依赖成环）。
+//
+// 主节点经执行器迁移主库（migrateStartupDatabase）：日志库与主库同库时，日志库轨道也在这一次迁移里。迁移之后执行每次
+// 启动的处理（processEveryStart）。从节点不迁移，只核对库里的版本与程序里的一致（verifyStartupVersions）：主节点还没有
+// 迁移完时等待，超过等待上限仍然缺少版本、或者版本对不上时返回错误。迁移、核对与每次启动的处理出错都返回错误，由
+// 启动装配层终止启动。
 func InitDB() (err error) {
 	dbHandle, err := dbstore.ChooseDB("SQL_DSN", false)
 	if err == nil {
@@ -62,32 +67,30 @@ func InitDB() (err error) {
 		warnPoolVersusInstanceSessions(sqlDB, mainDBTypeForPoolWarn(), "主库")
 
 		if !common.IsMasterNode {
-			return nil
+			return verifyStartupVersions(context.Background(), dbstore.DB, startupTracks())
 		}
-		// TODO: delete this line when most users have upgraded
-		//_, _ = sqlDB.Exec("ALTER TABLE channels MODIFY model_mapping TEXT;")
 		common.SysLog("database migration started")
-		err = migrateDB()
-		return err
+		if err := migrateStartupDatabase(context.Background()); err != nil {
+			return err
+		}
+		if err := processEveryStart(); err != nil {
+			return err
+		}
+		common.SysLog("database migration finished")
+		return nil
 	} else {
 		common.FatalLog(err)
 	}
 	return err
 }
 
-// InitLogDB 打开日志库连接并执行日志库的迁移。LOG_SQL_DSN 去掉首尾空白后为空时日志库与主库
-// 同库：不打开独立的日志库，日志库句柄就是主库句柄（判空口径与 ChooseDB 相同），Log 表已随
-// 主库建出，只在主节点上回填历史日志；独立日志库先 AutoMigrate 再回填。回填出错即返回错误，
-// 由启动流程终止启动，与主库 InitDB 的做法一致。
+// InitLogDB 打开日志库连接并执行日志库的启动迁移。LOG_SQL_DSN 去掉首尾空白后为空时日志库与主库同库（判空口径与
+// ChooseDB 相同）：不打开独立的日志库，日志库句柄就是主库句柄，日志库轨道已经随主库在 InitDB 里迁移并核对过。
+// 日志库独立部署时，主节点经执行器对日志库执行日志库轨道（migrateStartupLog），从节点核对日志库轨道的版本；
+// 出错即返回错误，由启动流程终止启动，与主库 InitDB 的做法一致。
 func InitLogDB() (err error) {
-	if strings.TrimSpace(os.Getenv("LOG_SQL_DSN")) == "" {
+	if logDatabaseShared() {
 		dbstore.LOG_DB = dbstore.DB
-		// 日志与主库同库：Log 表已由 migrateDB 的 AutoMigrate 处理，这里仅做数据回填。
-		if common.IsMasterNode {
-			if err := backfillLogColumns(); err != nil {
-				return err
-			}
-		}
 		return nil
 	}
 	dbHandle, err := dbstore.ChooseDB("LOG_SQL_DSN", true)
@@ -112,17 +115,13 @@ func InitLogDB() (err error) {
 		warnPoolVersusInstanceSessions(sqlDB, dbstore.KindToDBType(dbstore.LOG_DB.Kind()), "日志库")
 
 		if !common.IsMasterNode {
-			return nil
+			return verifyStartupVersions(context.Background(), dbstore.LOG_DB, []dbschema.Track{dbschema.TrackLog})
 		}
 		common.SysLog("database migration started")
-		err = migrateLOGDB()
-		if err != nil {
+		if err := migrateStartupLog(context.Background()); err != nil {
 			return err
 		}
-		// 独立日志库：AutoMigrate 完成后回填历史日志。
-		if err := backfillLogColumns(); err != nil {
-			return err
-		}
+		common.SysLog("database migration finished")
 		return nil
 	} else {
 		common.FatalLog(err)
@@ -172,92 +171,7 @@ func warnPoolVersusInstanceSessions(sqlDB *sql.DB, dbType string, label string) 
 	}
 }
 
-func migrateDB() error {
-	// 清理旧版唯一约束/索引，防止 GORM AutoMigrate 的 MigrateColumnUnique 报 SQLSTATE 42704。
-	// 详见 cleanupLegacyUniqueIndexes 与 dbstore.CleanupLegacyUniqueConstraints 的注释。
-	// 清理出错时迁移就此失败，不带着旧约束进入 AutoMigrate。
-	if err := cleanupLegacyUniqueIndexes(); err != nil {
-		return err
-	}
-
-	// PostgreSQL：把旧库中可能漂移成 json/jsonb 的渠道 JSON-like 列改回 TEXT，
-	// 避免写入空字符串/非 JSON 内容时触发 SQLSTATE 22P02。必须在 AutoMigrate 之前执行。
-	if err := cleanupLegacyChannelJSONColumns(); err != nil {
-		return err
-	}
-
-	// PostgreSQL：把旧版 tokens.model_limits 从 varchar(1024) 迁移为 text，
-	// 避免超过 1024 字符的模型限制字符串写入失败。必须在 AutoMigrate 之前执行。
-	if err := migrateTokenModelLimitsToText(); err != nil {
-		return err
-	}
-
-	// 定制音色去 MiniMax 化：旧表 minimax_voices 重命名为 voices。必须在 AutoMigrate 之前执行。
-	if err := renameLegacyMinimaxVoicesTable(); err != nil {
-		return err
-	}
-
-	// 已下线功能的旧列、旧表在 AutoMigrate 之前删除：SQLite 上删列会重建表，表上的
-	// 索引随旧表一起消失，由随后的 AutoMigrate 建齐。
-	if err := dbcleanup.DropRemovedOAuthStructure(dbstore.DB.DB, &userstore.User{}); err != nil {
-		return err
-	}
-	if err := dbcleanup.DropRemovedQuotaDataCacheColumns(dbstore.DB.DB, &usedatastore.QuotaData{}); err != nil {
-		return err
-	}
-
-	// 达梦：把布尔字段默认值字面量 true/false 归一为 1/0，避免驱动列迁移
-	// 比较误判漂移后生成达梦不支持的 DEFAULT true/false 表达式。
-	if dbstore.DB.Kind() == dialect.Dameng {
-		if err := dbstore.NormalizeDMBoolDefaultLiterals(dbstore.DB.DB, mainDBModels()); err != nil {
-			return err
-		}
-	}
-
-	err := dbstore.DB.AutoMigrate(mainDBModels()...)
-	if err != nil {
-		return err
-	}
-
-	// 存量邮箱规范化回填（幂等，marker 控制只完整执行一次；主节点执行）。
-	if common.IsMasterNode {
-		if err := backfillEmailNormalization(); err != nil {
-			return err
-		}
-	}
-
-	// 历史令牌 key 补默认密钥前缀（sk-），统一为完整密钥存储形态。
-	// 须在 AutoMigrate 扩宽 tokens.key 列之后执行。
-	if err := migrateTokenKeyPrefixes(); err != nil {
-		return err
-	}
-
-	if err := processEveryStart(); err != nil {
-		return err
-	}
-	if err := CleanupRemovedChatPlaygroundData(); err != nil {
-		return err
-	}
-	if err := CleanupRemovedMultimodalTextMode(); err != nil {
-		return err
-	}
-	return nil
-}
-
-func migrateLOGDB() error {
-	var err error
-	if dbstore.LOG_DB.Kind() == dialect.Dameng {
-		if err := dbstore.NormalizeDMBoolDefaultLiterals(dbstore.LOG_DB.DB, []any{&logstore.Log{}}); err != nil {
-			return err
-		}
-	}
-	if err = dbstore.LOG_DB.AutoMigrate(&logstore.Log{}); err != nil {
-		return err
-	}
-	return nil
-}
-
-// mainDBModels 是主库的应用表模型清单：启动迁移 migrateDB 按它 AutoMigrate，迁移的目标主库按它做空库检查。
+// mainDBModels 是主库的应用表模型清单：跨库迁移按它做空库检查，测试也按它核对主库的结构。
 func mainDBModels() []any {
 	return []any{
 		&channelstore.Channel{},
@@ -289,22 +203,16 @@ func mainDBModels() []any {
 }
 
 // dropLegacyUniqueIndexes 清理 h 所连数据库里旧版 uniqueIndex 标签留下的 UNIQUE 约束与索引，清单与各方言的
-// 取舍见 legacyUniqueConstraint，按 h 的方言取舍。启动迁移 migrateDB 与存量库的对账迁移共用这一个函数。
+// 取舍见 legacyUniqueConstraint，按 h 的方言取舍。存量库的对账迁移在 AutoMigrate 之前调用它。
 //
 // 根因：GORM AutoMigrate 的 MigrateColumnUnique 会查询 information_schema.table_constraints，
 // 如果检测到列有 UNIQUE 约束而模型定义中 field.Unique 为 false（因为用的是 uniqueIndex tag），
 // 就会调用 DropConstraint（不带 IF EXISTS），导致 SQLSTATE 42704。
 //
-// 它在 AutoMigrate 之前执行，动态查询并删除所有相关的旧 UNIQUE 约束和索引。
+// 对账迁移在 AutoMigrate 之前调用它，动态查询并删除所有相关的旧 UNIQUE 约束和索引。
 // 任何一张表清理出错都原样返回，由调用方终止迁移。
 func dropLegacyUniqueIndexes(h *dbstore.Handle) error {
 	return dropLegacyUniqueConstraints(h.DB, legacyUniqueConstraintsFor(h.Dialector.Name()))
-}
-
-// cleanupLegacyUniqueIndexes 是启动迁移里清理旧版唯一约束与索引的入口，作用于主库句柄；清理本身见
-// dropLegacyUniqueIndexes。
-func cleanupLegacyUniqueIndexes() error {
-	return dropLegacyUniqueIndexes(dbstore.DB)
 }
 
 // isPostgreSQLFamily 判断主库句柄是否连着 PostgreSQL 家族的数据库（PostgreSQL、openGauss、金仓）。
@@ -314,10 +222,10 @@ func isPostgreSQLFamily(h *dbstore.Handle) bool {
 
 // alterLegacyChannelJSONColumnsToText 把 h 所连的 PostgreSQL 系数据库里可能漂移成 json/jsonb 的渠道 JSON-like 列
 // 改回 TEXT。当前模型意图是把这些字段当作 JSON 文本存储（TEXT），这样写入空字符串或非 JSON 内容不会被
-// PostgreSQL 校验拒绝。启动迁移 migrateDB 与存量库的对账迁移共用这一个函数。
+// PostgreSQL 校验拒绝。对账迁移调用它。
 //
-// 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须在
-// AutoMigrate(&Channel{}) 之前执行，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
+// 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须排在
+// AutoMigrate(&Channel{}) 之前，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
 //
 // 幂等：只对实际类型为 json/jsonb 的列执行 ALTER，列已是 text 时跳过。查询列类型或 ALTER
 // 失败都返回错误，由调用方终止迁移。
@@ -334,17 +242,10 @@ func alterLegacyChannelJSONColumnsToText(h *dbstore.Handle) error {
 	return nil
 }
 
-// cleanupLegacyChannelJSONColumns 是启动迁移里这一项处理的入口，作用于主库句柄；处理本身见
-// alterLegacyChannelJSONColumnsToText。
-func cleanupLegacyChannelJSONColumns() error {
-	return alterLegacyChannelJSONColumnsToText(dbstore.DB)
-}
-
 // alterChannelColumnToTextIfJSON 检查指定列的数据类型，若为 json/jsonb 则转为 text。
 // 仅 PostgreSQL 系调用。使用 information_schema 探测类型，避免硬编码 schema。
 //
-// 表或列尚不存在（首次初始化）时没有可转换的列，由 AutoMigrate 建出；此外的查询失败与
-// ALTER 失败都返回带表名、列名的错误。
+// 表或列尚不存在时没有可转换的列；此外的查询失败与 ALTER 失败都返回带表名、列名的错误。
 func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnName string) error {
 	dataType, err := columnDataType(dbHandle, tableName, columnName)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -391,13 +292,13 @@ func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnN
 
 // alterLegacyTokenModelLimitsToText 把 h 所连的 PostgreSQL 系数据库里旧库的 tokens.model_limits 列
 // 从 varchar(1024) 改为 text。旧版定义为 varchar(1024)，当模型限制字符串超过 1024 字符时
-// PostgreSQL 会写入失败。启动迁移 migrateDB 与存量库的对账迁移共用这一个函数。
+// PostgreSQL 会写入失败。对账迁移调用它。
 //
-// 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须在
-// AutoMigrate(&Token{}) 之前执行，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
+// 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须排在
+// AutoMigrate(&Token{}) 之前，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
 //
-// 幂等：列类型已经是 text 时跳过。表或列尚不存在（首次初始化）时由 AutoMigrate 建出；
-// 此外的查询失败与 ALTER 失败都返回错误，由调用方终止迁移。
+// 幂等：列类型已经是 text 时跳过。表或列尚不存在时没有可转换的列；此外的查询失败与
+// ALTER 失败都返回错误，由调用方终止迁移。
 func alterLegacyTokenModelLimitsToText(h *dbstore.Handle) error {
 	if !isPostgreSQLFamily(h) {
 		return nil
@@ -421,15 +322,8 @@ func alterLegacyTokenModelLimitsToText(h *dbstore.Handle) error {
 	return nil
 }
 
-// migrateTokenModelLimitsToText 是启动迁移里这一项处理的入口，作用于主库句柄；处理本身见
-// alterLegacyTokenModelLimitsToText。
-func migrateTokenModelLimitsToText() error {
-	return alterLegacyTokenModelLimitsToText(dbstore.DB)
-}
-
-// columnDataType 查出 tableName.columnName 在库里的数据类型，供 PostgreSQL 系在 AutoMigrate
-// 之前判断列是否需要转换。表或列尚不存在（首次初始化）时返回 sql.ErrNoRows，此外的查询
-// 失败原样返回。
+// columnDataType 查出 tableName.columnName 在库里的数据类型，供 PostgreSQL 系的对账迁移判断列是否需要转换。
+// 表或列尚不存在时返回 sql.ErrNoRows，此外的查询失败原样返回。
 func columnDataType(handle *gorm.DB, tableName, columnName string) (string, error) {
 	var dataType string
 	err := handle.Raw(

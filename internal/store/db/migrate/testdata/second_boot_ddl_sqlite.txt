@@ -1,8 +1,0 @@
-DROP INDEX IF EXISTS `idx_models_model_name`
-DROP INDEX IF EXISTS `idx_passkey_credentials_user_id`
-DROP INDEX IF EXISTS `idx_prefill_groups_name`
-DROP INDEX IF EXISTS `idx_vendors_name`
-DROP INDEX IF EXISTS `uni_models_model_name`
-DROP INDEX IF EXISTS `uni_passkey_credentials_user_id`
-DROP INDEX IF EXISTS `uni_prefill_groups_name`
-DROP INDEX IF EXISTS `uni_vendors_name`

@@ -13,8 +13,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// logChannelNameBackfillMarker 是一次性数据迁移标记，存储在主库 options 表。
-// 删除该 options 行可强制重新执行回填（迁移本身幂等）。
+// logChannelNameBackfillMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 log_channel_names 对应：
+// 存量库里有这个标记时，这个数据版本记为已应用。日志库独立部署时标记仍在主库，日志数据在日志库。
 const logChannelNameBackfillMarker = "data_migration.log_channel_names.v1.done"
 
 // 渠道名回填的一条更新语句至多处理 dbstore.MaxInListItems 个渠道，IN 列表按它分块。每个渠道在语句里占三个绑定
@@ -26,19 +26,6 @@ const logChannelNameStatementChannels = dbstore.MaxInListItems
 type channelNameRow struct {
 	Id   int    `gorm:"column:id"`
 	Name string `gorm:"column:name"`
-}
-
-// backfillLogChannelNames 是启动路径上按一次性迁移标记调用渠道名快照回填：日志库或主库的连接尚未建立时返回
-// 错误；标记已经在主库 options 表里时不执行；标记读取失败时不执行；回填出错不写标记并返回错误；回填完成之后
-// 写标记，写入失败同样返回错误。标记存于主库，日志数据在日志库，二者可分离。
-func backfillLogChannelNames() error {
-	if dbstore.LOG_DB == nil {
-		return errors.New("backfillLogChannelNames: log database is not connected")
-	}
-	if dbstore.DB == nil {
-		return errors.New("backfillLogChannelNames: main database is not connected")
-	}
-	return runMarkedMigration(logChannelNameBackfillMarker, "backfillLogChannelNames", logHandleContext(), migrateLogChannelNames)
 }
 
 // migrateLogChannelNames 是数据版本 log_channel_names 的函数：为历史日志回填渠道名快照列。

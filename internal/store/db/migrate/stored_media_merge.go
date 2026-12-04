@@ -18,9 +18,8 @@ const (
 const mergeStoredMediaBatchSize = 100
 
 // mergeLegacyStoredMediaTables 把旧版 stored_images / stored_videos 两张同构表
-// 的数据并入 stored_media，随后删除旧表。必须在
-// AutoMigrate(&storedmediastore.StoredMedia{}) 之后执行，确保目标表与
-// media_type 列已就绪。幂等可重复运行：旧表不存在时直接跳过；拷贝按 id 分批
+// 的数据并入 stored_media，随后删除旧表。由主节点在每次启动的处理里、迁移之后
+// 执行，目标表与 media_type 列已由迁移建齐。幂等可重复运行：旧表不存在时直接跳过；拷贝按 id 分批
 // 且跳过已存在的 id，进程中断后重启可安全续跑。
 func mergeLegacyStoredMediaTables() error {
 	if err := mergeLegacyStoredMediaTable(legacyStoredImagesTable, storedmediastore.MediaTypeImage); err != nil {

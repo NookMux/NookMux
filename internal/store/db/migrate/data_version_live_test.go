@@ -199,7 +199,7 @@ func TestLiveDataVersionsAcrossPrimaryKeyRanges(t *testing.T) {
 	if dbstore.LOG_DB != dbstore.DB {
 		logTimer = newStatementTimer(t, dbstore.LOG_DB)
 	}
-	mainCtx, logCtx := mainHandleContext(), logHandleContext()
+	mainCtx, logCtx := mainTestContext(), logTestContext()
 	versions := []struct {
 		name  string
 		run   func(dbschema.Context) error

@@ -9,7 +9,7 @@ import (
 // legacyUniqueConstraint 记一处旧版 uniqueIndex 标签留下的痕迹：旧标签在列上建出的唯一索引。
 // 标签换成复合或部分唯一索引、或换成普通索引之后，它要在这里清掉。
 //
-// 清理在每次 AutoMigrate 之前执行，原因有两个。GORM AutoMigrate 的 MigrateColumnUnique 查到列上
+// 对账迁移在 AutoMigrate 之前执行清理，原因有两个。GORM AutoMigrate 的 MigrateColumnUnique 查到列上
 // 有 UNIQUE 约束而模型里 field.Unique 为 false 时，会对已不存在的约束名发出不带 IF EXISTS 的
 // DROP CONSTRAINT（SQLSTATE 42704）。PostgreSQL 系与 SQLite 的 AutoMigrate 又不会删除模型之外的
 // 唯一索引，旧索引留着就会继续按旧规则限制写入：软删除的记录占着名字，同名记录写不回去；
@@ -18,10 +18,9 @@ import (
 // 清单里的名字只属于要清掉的旧索引，不与现行模型的任何索引同名。模型在这几列上声明的索引都在
 // gorm 标签里写明名字（如 passkey_credentials.user_id 上按用户列出凭据的
 // idx_passkey_credentials_by_user），不落在 GORM 默认命名的 idx_<表>_<列> 上：与清单里的名字
-// 相同的模型索引，每次启动都会先被清理删掉、再由 AutoMigrate 建回来。
+// 相同的模型索引，会先被清理删掉、再由 AutoMigrate 建回来。
 //
-// 主库启动迁移与存量库的对账迁移共用下面这一份清单，每种方言只执行它支持的语句，
-// 见 dbstore.CleanupLegacyUniqueConstraints。
+// 存量库的对账迁移按下面这一份清单清理，每种方言只执行它支持的语句，见 dbstore.CleanupLegacyUniqueConstraints。
 type legacyUniqueConstraint struct {
 	table   string
 	column  string
@@ -44,8 +43,7 @@ var legacyUniqueConstraints = []legacyUniqueConstraint{
 }
 
 // legacyUniqueConstraintsFor 给出 dialect 的库在 AutoMigrate 之前要清理的旧约束，按库的方言名取舍
-// （openGauss 复用 postgres 方言，方言名同为 postgres）。启动迁移按主库的方言名取舍，对账迁移按它所处理
-// 的库取舍。
+// （openGauss 复用 postgres 方言，方言名同为 postgres）。对账迁移按它所处理的库的方言名取舍。
 //
 // PostgreSQL 系与 SQLite 清理整份清单。MySQL 不执行这份清单：它的 AutoMigrate 会自己删掉列上多余的
 // 唯一索引。达梦不执行这份清单：它没有对应的语句，对账迁移也不为它补这项清理。这几处索引的改动早于

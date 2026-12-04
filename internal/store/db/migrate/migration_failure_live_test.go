@@ -2,323 +2,249 @@ package dbmigrate
 
 import (
 	"errors"
-	"fmt"
+	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"strings"
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/option"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/storetest"
-	userstore "github.com/NookMux/NookMux/internal/store/user"
-	voicestore "github.com/NookMux/NookMux/internal/store/voice"
+	"github.com/NookMux/NookMux/internal/store/topup"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-// 本文件在真实库上验证启动迁移出错即停，故障注入与断言共用 migration_failure_test.go：
-//   - PostgreSQL 系上把渠道的 JSON-like 列、tokens.model_limits 改回 TEXT 的 ALTER 被拒绝时，
-//     六库上存量邮箱写回失败时，migrateDB 立即返回错误，出错的列与数据保持原样、排在后面的
-//     步骤（包括 AutoMigrate）不执行；排除故障后重跑，迁移走完并完成转换；
-//   - AutoMigrate 前后的各个步骤逐个出错（TestLiveMigrateDBStopsAtFailingStep）。
+// 本文件在真实库上验证主节点的启动出错即停，存量夹具、故障注入与断言共用 migration_failure_test.go：
+//   - 每个步骤依次出错时启动停在这一步（TestLiveStartupStopsAtFailingStep）：网络数据库上对账迁移按模型提交、数据
+//     版本按批提交，出错之前提交了的留在库里，版本行与之一致；
+//   - PostgreSQL 系上把渠道的 JSON 列、tokens.model_limits 改回 text 的 ALTER 被拒绝时，六库上存量邮箱写回失败时，
+//     启动立即返回错误，出错的列与数据保持原样、排在后面的版本与每次启动的处理不执行；排除故障后重新启动，迁移
+//     走完并完成转换。
 
-// markerRemovedChatPlaygroundKey 是聊天广场下线清理的一次性迁移标记，这一步排在邮箱
-// 回填之后。
-const markerRemovedChatPlaygroundKey = "data_migration.removed_chat_playground.v1.done"
-
-// rejectColumnAlter 让启动迁移里改 table 列类型的 ALTER 语句都带着 injected 失败，返回
-// 解除注入的函数。
-func rejectColumnAlter(t *testing.T, table string, injected error) func() {
+// openLegacyStartupDB 按生产方式打开测试库并交给 dbstore.DB（日志库与主库同库），进程以主节点身份启动；随后
+// 按冻结的主库模型建出全部表。库里没有版本表，是一个存量库：启动时经执行器打基线，再执行对账迁移与其余版本。
+func openLegacyStartupDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
-	const callback = "live_test:reject_column_alter"
-	fragment := "ALTER TABLE " + table + " ALTER COLUMN"
-	if err := dbstore.DB.Callback().Raw().Before("gorm:raw").Register(callback, func(tx *gorm.DB) {
-		if strings.Contains(tx.Statement.SQL.String(), fragment) {
-			_ = tx.AddError(injected)
-		}
-	}); err != nil {
-		t.Fatalf("注册语句回调失败: %v", err)
+	storetest.Boot(t)
+	storetest.RunAsMaster(t)
+	handle := openMainHandleForSeeding(t)
+	if err := handle.AutoMigrate(frozenmodels.Main()...); err != nil {
+		t.Fatalf("按冻结的主库模型建表失败: %v", err)
 	}
-	return func() {
-		if err := dbstore.DB.Callback().Raw().Remove(callback); err != nil {
-			t.Errorf("移除语句回调失败: %v", err)
-		}
-	}
-}
-
-// dropTableForAutoMigrate 删掉一张表：迁移走到 AutoMigrate 时会把它建回来，用来判断
-// 迁移有没有走到 AutoMigrate。
-func dropTableForAutoMigrate(t *testing.T, model any) {
-	t.Helper()
-
-	if err := dbstore.DB.Migrator().DropTable(model); err != nil {
-		t.Fatalf("删除表失败: %v", err)
-	}
-	if dbstore.DB.Migrator().HasTable(model) {
-		t.Fatalf("删除之后 %T 仍然存在", model)
-	}
+	useMainDB(t, handle)
+	return handle.DB
 }
 
 // columnTypeOf 读回 tableName.columnName 在库里的数据类型。
-func columnTypeOf(t *testing.T, tableName, columnName string) string {
+func columnTypeOf(t *testing.T, handle *gorm.DB, tableName, columnName string) string {
 	t.Helper()
 
-	dataType, err := columnDataType(dbstore.DB.DB, tableName, columnName)
+	dataType, err := columnDataType(handle, tableName, columnName)
 	if err != nil {
 		t.Fatalf("读取 %s.%s 的类型失败: %v", tableName, columnName, err)
 	}
 	return dataType
 }
 
-// isJSONTypeFamily 报告列目录报出的类型是否属于 JSON 类型：类型名里带 json，或者以
-// 用户自定义类型报出。
+// isJSONTypeFamily 报告列目录报出的类型是否属于 JSON 类型：类型名里带 json，或者以用户自定义类型报出。
 func isJSONTypeFamily(dataType string) bool {
 	lower := strings.ToLower(dataType)
 	return strings.Contains(lower, "json") || lower == "user-defined"
 }
 
-// requireMigrationMarker 断言 marker 这条一次性迁移标记在主库里存在。
-func requireMigrationMarker(t *testing.T, marker string) {
+// requireVersionRowsAfterInterruptedReconcile 断言一次在版本 2（对账迁移）里中断的启动留下的版本行：主库轨道
+// 只有基线行与版本 1 的行，日志库轨道还没有处理。
+func requireVersionRowsAfterInterruptedReconcile(t *testing.T) {
 	t.Helper()
 
-	done, err := optionstore.IsDataMigrationDone(marker)
-	if err != nil {
-		t.Fatalf("读取标记 %s 失败: %v", marker, err)
-	}
-	if !done {
-		t.Fatalf("用例前提：标记 %s 应存在", marker)
-	}
+	kind := dbstore.DB.Kind()
+	assertVersionRows(t, dbstore.DB, dbschema.TrackMain, kind, []wantApplied{baselineVersionRow, initVersionRow})
+	assertVersionRows(t, dbstore.DB, dbschema.TrackLog, kind, nil)
 }
 
-// removeMigrationMarker 删掉 marker 这条一次性迁移标记，要求这一行存在。
-func removeMigrationMarker(t *testing.T, marker string) {
+// requireStartupCompleted 断言一次走完的启动留下的版本行：两条轨道都是存量库升级之后的版本行。
+func requireStartupCompleted(t *testing.T) {
 	t.Helper()
 
-	result := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: marker}).Delete(&optionstore.Option{})
-	if result.Error != nil {
-		t.Fatalf("删除标记 %s 失败: %v", marker, result.Error)
-	}
-	if result.RowsAffected != 1 {
-		t.Fatalf("删除标记 %s 的 RowsAffected = %d, want 1", marker, result.RowsAffected)
-	}
+	kind := dbstore.DB.Kind()
+	assertVersionRows(t, dbstore.DB, dbschema.TrackMain, kind, legacyRows(dbschema.TrackMain))
+	assertVersionRows(t, dbstore.DB, dbschema.TrackLog, kind, legacyRows(dbschema.TrackLog))
 }
 
-// legacyColumnType 是一个要恢复成旧版类型的列：列名与旧版的数据类型。
-type legacyColumnType struct {
-	name     string
-	dataType string
+// TestLiveStartupStopsAtFailingStep 在真实库上验证 TestStartupStopsAtFailingStep 的内容：启动里的各个步骤
+// 依次出错时启动停在那一步，见 assertStartupStepsStopAtFailure。
+func TestLiveStartupStopsAtFailingStep(t *testing.T) {
+	handle := openLegacyStartupDB(t)
+	seedStartupStepsPending(t, handle)
+
+	assertStartupStepsStopAtFailure(t, handle)
 }
 
-// replaceColumnType 把 tableName.columnName 换成 dataType 的可空列，等价于存量实例里这一列
-// 还是旧版类型。
-func replaceColumnType(t *testing.T, tableName string, column legacyColumnType) {
-	t.Helper()
-
-	if err := dbstore.DB.Exec(fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", tableName, column.name)).Error; err != nil {
-		t.Fatalf("删除 %s.%s 失败: %v", tableName, column.name, err)
-	}
-	if err := dbstore.DB.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableName, column.name, column.dataType)).Error; err != nil {
-		t.Fatalf("把 %s.%s 加回成 %s 失败: %v", tableName, column.name, column.dataType, err)
-	}
-}
-
-// TestLiveMigrateDBStopsWhenChannelColumnAlterFails PostgreSQL 系：存量实例的渠道 JSON-like
-// 列是 json 与 jsonb（金仓把 json 也存成 jsonb，列目录对两种类型都报 jsonb），改回 TEXT 的
-// ALTER 被拒绝时迁移立即返回该错误，循环里排在后面的列与排在其后的步骤都没有被处理
-// （AutoMigrate 不会把缺的表建回来）；排除故障后重跑，两列都由这一步变回 TEXT，可以写入
-// 空串。
-func TestLiveMigrateDBStopsWhenChannelColumnAlterFails(t *testing.T) {
-	storetest.Boot(t)
-	storetest.RunAsMaster(t)
-	if err := InitDB(); err != nil {
-		t.Fatalf("InitDB 失败: %v", err)
-	}
+// TestLiveStartupStopsWhenChannelColumnAlterFails PostgreSQL 系：存量实例的渠道 JSON 列是 json 与 jsonb（金仓把
+// json 也存成 jsonb，列目录对两种类型都报 jsonb），改回 text 的 ALTER 被拒绝时启动立即返回该错误，循环里排在
+// 后面的列与排在其后的版本、每次启动的处理都没有被执行（AutoMigrate 没有把缺的表建回来）；排除故障后重新启动，
+// 迁移走完，两列都由对账迁移变回 text，可以写入空串。
+func TestLiveStartupStopsWhenChannelColumnAlterFails(t *testing.T) {
+	handle := openLegacyStartupDB(t)
 	if !isPostgreSQLFamily(dbstore.DB) {
-		t.Skip("启动迁移里把渠道的 JSON-like 列改回 TEXT 只在 PostgreSQL 系执行")
+		t.Skip("把渠道的 JSON 列改回 text 只在 PostgreSQL 系的对账迁移里执行")
 	}
 
-	// 存量实例：渠道的两个 JSON-like 列分别是 json 与 jsonb。
+	// 存量实例：渠道的两个 JSON 列分别是 json 与 jsonb，top_ups 表留给对账迁移里的 AutoMigrate 建回来。
 	legacyColumns := []legacyColumnType{{name: "other", dataType: "json"}, {name: "setting", dataType: "jsonb"}}
 	for _, column := range legacyColumns {
-		replaceColumnType(t, "channels", column)
-		if dataType := columnTypeOf(t, "channels", column.name); !isJSONTypeFamily(dataType) {
+		replaceColumnType(t, handle, "channels", column)
+		if dataType := columnTypeOf(t, handle, "channels", column.name); !isJSONTypeFamily(dataType) {
 			t.Fatalf("用例前提：channels.%s 的类型 = %s, want JSON 类型", column.name, dataType)
 		}
 	}
-	dropTableForAutoMigrate(t, &voicestore.Voice{})
+	if err := handle.Migrator().DropTable(&topupstore.TopUp{}); err != nil {
+		t.Fatalf("删除表 top_ups 失败: %v", err)
+	}
 
 	injected := errors.New("live test: 渠道列的类型转换被拒绝")
-	stop := rejectColumnAlter(t, "channels", injected)
+	errorLog := captureMigrateSysError(t)
+	stop := rejectColumnAlter(t, handle, "channels", injected)
 
-	err := migrateDB()
+	err := runStartupMigration()
 
 	if !errors.Is(err, injected) {
-		t.Fatalf("ALTER 被拒绝时 migrateDB 返回 %v, want 包装 %v 的错误", err, injected)
+		t.Fatalf("ALTER 被拒绝时启动返回 %v, want 包装 %v 的错误", err, injected)
 	}
-	requireErrorContains(t, err, "channels.other")
+	requireErrorContains(t, err, "把渠道的 JSON 列改回 text", "channels.other")
 	// 出错即停：循环里的第一列转换失败，后面的列没有被处理，两列都还是 JSON 类型。
 	for _, column := range legacyColumns {
-		if dataType := columnTypeOf(t, "channels", column.name); !isJSONTypeFamily(dataType) {
-			t.Errorf("迁移出错后 channels.%s 的类型 = %s, want 仍是 JSON 类型", column.name, dataType)
+		if dataType := columnTypeOf(t, handle, "channels", column.name); !isJSONTypeFamily(dataType) {
+			t.Errorf("启动出错后 channels.%s 的类型 = %s, want 仍是 JSON 类型", column.name, dataType)
 		}
 	}
-	if dbstore.DB.Migrator().HasTable(&voicestore.Voice{}) {
-		t.Error("迁移在改列类型这一步终止，没有走到 AutoMigrate")
+	if handle.Migrator().HasTable(&topupstore.TopUp{}) {
+		t.Error("启动在改列类型这一步终止，没有走到 AutoMigrate")
 	}
-
-	stop()
-	if err := migrateDB(); err != nil {
-		t.Fatalf("排除故障后 migrateDB 失败: %v", err)
-	}
-	if !dbstore.DB.Migrator().HasTable(&voicestore.Voice{}) {
-		t.Error("排除故障后迁移走完，缺的表应被建回")
-	}
-	for _, column := range legacyColumns {
-		if dataType := columnTypeOf(t, "channels", column.name); !strings.EqualFold(dataType, "text") {
-			t.Errorf("排除故障后重跑，channels.%s 的类型 = %s, want text", column.name, dataType)
-		}
-	}
-	// 列改回 TEXT 之后可以写入空串。
-	const probeName = "alter-failure-probe"
-	t.Cleanup(func() {
-		if err := dbstore.DB.Where("name = ?", probeName).Delete(&channelstore.Channel{}).Error; err != nil {
-			t.Errorf("清理渠道 %s 失败: %v", probeName, err)
-		}
-	})
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Create(map[string]any{
-		"type": 1, "name": probeName, "other": "", "setting": "",
-	}).Error; err != nil {
-		t.Errorf("列改回 TEXT 之后写入空串失败: %v", err)
-	}
-}
-
-// TestLiveMigrateDBStopsWhenTokenModelLimitsAlterFails PostgreSQL 系：存量实例的
-// tokens.model_limits 还是 varchar(1024)，改成 text 的 ALTER 被拒绝时迁移立即返回该错误，
-// 列的类型没有变、排在其后的步骤都没有执行；排除故障后重跑，列变成 text。
-func TestLiveMigrateDBStopsWhenTokenModelLimitsAlterFails(t *testing.T) {
-	storetest.Boot(t)
-	storetest.RunAsMaster(t)
-	if err := InitDB(); err != nil {
-		t.Fatalf("InitDB 失败: %v", err)
-	}
-	if !isPostgreSQLFamily(dbstore.DB) {
-		t.Skip("启动迁移里把 tokens.model_limits 改成 text 只在 PostgreSQL 系执行")
-	}
-
-	// 存量实例：tokens.model_limits 还是旧版的 varchar(1024)。
-	const column = "model_limits"
-	replaceColumnType(t, "tokens", legacyColumnType{name: column, dataType: "varchar(1024)"})
-	if dataType := columnTypeOf(t, "tokens", column); strings.EqualFold(dataType, "text") {
-		t.Fatalf("用例前提：tokens.%s 的类型 = %s, want 不是 text", column, dataType)
-	}
-	dropTableForAutoMigrate(t, &voicestore.Voice{})
-
-	injected := errors.New("live test: tokens.model_limits 的类型转换被拒绝")
-	stop := rejectColumnAlter(t, "tokens", injected)
-
-	err := migrateDB()
-
-	if !errors.Is(err, injected) {
-		t.Fatalf("ALTER 被拒绝时 migrateDB 返回 %v, want 包装 %v 的错误", err, injected)
-	}
-	requireErrorContains(t, err, "tokens.model_limits")
-	if dataType := columnTypeOf(t, "tokens", column); strings.EqualFold(dataType, "text") {
-		t.Errorf("迁移出错后 tokens.%s 的类型 = %s, want 仍是旧版类型", column, dataType)
-	}
-	if dbstore.DB.Migrator().HasTable(&voicestore.Voice{}) {
-		t.Error("迁移在改列类型这一步终止，没有走到 AutoMigrate")
-	}
-
-	stop()
-	if err := migrateDB(); err != nil {
-		t.Fatalf("排除故障后 migrateDB 失败: %v", err)
-	}
-	if !dbstore.DB.Migrator().HasTable(&voicestore.Voice{}) {
-		t.Error("排除故障后迁移走完，缺的表应被建回")
-	}
-	if dataType := columnTypeOf(t, "tokens", column); !strings.EqualFold(dataType, "text") {
-		t.Errorf("排除故障后重跑，tokens.%s 的类型 = %s, want text", column, dataType)
-	}
-}
-
-// TestLiveMigrateDBStopsWhenEmailBackfillFails 存量邮箱写回失败时启动迁移返回错误：邮箱
-// 保持原样、不留下标记，排在回填后面的步骤（聊天广场清理）没有执行，也不输出 SysError；
-// 排除故障后重跑，迁移走完，邮箱归一、标记落下、聊天广场的配置行被删除。
-func TestLiveMigrateDBStopsWhenEmailBackfillFails(t *testing.T) {
-	storetest.Boot(t)
-	storetest.RunAsMaster(t)
-	if err := InitDB(); err != nil {
-		t.Fatalf("InitDB 失败: %v", err)
-	}
-
-	// 存量实例：一个邮箱还是非规范形式的用户，邮箱回填与聊天广场清理都还没有做过，
-	// 聊天广场的配置行还在。
-	const username = "pending-normalize"
-	if err := dbstore.DB.Model(&userstore.User{}).Create(map[string]any{
-		"username": username, "password": "placeholder", "email": "Foo@Example.com",
-	}).Error; err != nil {
-		t.Fatalf("写入用户失败: %v", err)
-	}
-	const chatOptionKey = "Chats"
-	if err := dbstore.DB.Create(&optionstore.Option{Key: chatOptionKey, Value: "{}"}).Error; err != nil {
-		t.Fatalf("写入聊天广场的配置行失败: %v", err)
-	}
-	requireMigrationMarker(t, emailNormalizeBackfillMarker)
-	removeMigrationMarker(t, emailNormalizeBackfillMarker)
-	requireMigrationMarker(t, markerRemovedChatPlaygroundKey)
-	removeMigrationMarker(t, markerRemovedChatPlaygroundKey)
-
-	errorLog := captureMigrateSysError(t)
-	injected := errors.New("live test: 邮箱写回被拒绝")
-	stop := failUpdatesOfTable(t, dbstore.DB.DB, "users", injected)
-
-	err := migrateDB()
-
-	if !errors.Is(err, injected) {
-		t.Fatalf("邮箱写回失败时 migrateDB 返回 %v, want 包装 %v 的错误", err, injected)
-	}
-	requireErrorContains(t, err, "email normalization backfill failed")
-	if got := userEmailOf(t, username); got == nil || *got != "Foo@Example.com" {
-		t.Errorf("写回失败后邮箱 = %s, want 保持 Foo@Example.com", describeOptionalString(got))
-	}
-	if optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
-		t.Error("邮箱回填没有跑完却留下了标记")
-	}
-	if !optionRowExists(t, dbstore.DB.DB, chatOptionKey) {
-		t.Error("迁移在邮箱回填这一步终止，排在它后面的聊天广场清理不应删除配置行")
-	}
-	if optionRowExists(t, dbstore.DB.DB, markerRemovedChatPlaygroundKey) {
-		t.Error("迁移在邮箱回填这一步终止，聊天广场清理不应留下标记")
-	}
+	requireVersionRowsAfterInterruptedReconcile(t)
 	assertNoSysError(t, errorLog)
 
 	stop()
-	if err := migrateDB(); err != nil {
-		t.Fatalf("排除故障后 migrateDB 失败: %v", err)
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("排除故障后启动失败: %v", err)
 	}
-	if got := userEmailOf(t, username); got == nil || *got != "foo@example.com" {
-		t.Errorf("排除故障后邮箱 = %s, want foo@example.com", describeOptionalString(got))
+	if !handle.Migrator().HasTable(&topupstore.TopUp{}) {
+		t.Error("排除故障后迁移走完，缺的表应被建回")
 	}
-	if !optionRowExists(t, dbstore.DB.DB, emailNormalizeBackfillMarker) {
-		t.Error("排除故障后重跑没有留下邮箱回填的标记")
+	for _, column := range legacyColumns {
+		if dataType := columnTypeOf(t, handle, "channels", column.name); !strings.EqualFold(dataType, "text") {
+			t.Errorf("排除故障后重新启动，channels.%s 的类型 = %s, want text", column.name, dataType)
+		}
 	}
-	if optionRowExists(t, dbstore.DB.DB, chatOptionKey) {
-		t.Error("排除故障后重跑，聊天广场的配置行应当被删除")
+	requireStartupCompleted(t)
+	assertNoSysError(t, errorLog)
+
+	// 列改回 text 之后可以写入空串。
+	const probeName = "alter-failure-probe"
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Create(map[string]any{
+		"type": 1, "name": probeName, "other": "", "setting": "",
+	}).Error; err != nil {
+		t.Errorf("列改回 text 之后写入空串失败: %v", err)
 	}
 }
 
-// TestLiveMigrateDBStopsAtFailingStep 在真实库上验证 TestMigrateDBStopsAtFailingStep 的内容：启动
-// 迁移里 AutoMigrate 前后的各个步骤依次出错时 migrateDB 停在出错的那一步，见
-// assertStartupStepsStopAtFailure。待迁移的状态（seedStartupStepsPending）恢复在一个已经按生产启动
-// 路径（InitDB）建好表的库里。
-func TestLiveMigrateDBStopsAtFailingStep(t *testing.T) {
-	storetest.Boot(t)
-	storetest.RunAsMaster(t)
-	if err := InitDB(); err != nil {
-		t.Fatalf("InitDB 失败: %v", err)
+// TestLiveStartupStopsWhenTokenModelLimitsAlterFails PostgreSQL 系：存量实例的 tokens.model_limits 还是
+// varchar(1024)，改成 text 的 ALTER 被拒绝时启动立即返回该错误，列的类型没有变、排在其后的版本与每次启动的
+// 处理都没有执行；排除故障后重新启动，迁移走完，列变成 text。
+func TestLiveStartupStopsWhenTokenModelLimitsAlterFails(t *testing.T) {
+	handle := openLegacyStartupDB(t)
+	if !isPostgreSQLFamily(dbstore.DB) {
+		t.Skip("把 tokens.model_limits 改成 text 只在 PostgreSQL 系的对账迁移里执行")
 	}
-	seedStartupStepsPending(t, dbstore.DB.DB)
 
-	assertStartupStepsStopAtFailure(t, dbstore.DB.DB)
+	// 存量实例：tokens.model_limits 还是旧版的 varchar(1024)，top_ups 表留给对账迁移里的 AutoMigrate 建回来。
+	const column = "model_limits"
+	replaceColumnType(t, handle, "tokens", legacyColumnType{name: column, dataType: "varchar(1024)"})
+	if dataType := columnTypeOf(t, handle, "tokens", column); strings.EqualFold(dataType, "text") {
+		t.Fatalf("用例前提：tokens.%s 的类型 = %s, want 不是 text", column, dataType)
+	}
+	if err := handle.Migrator().DropTable(&topupstore.TopUp{}); err != nil {
+		t.Fatalf("删除表 top_ups 失败: %v", err)
+	}
+
+	injected := errors.New("live test: tokens.model_limits 的类型转换被拒绝")
+	errorLog := captureMigrateSysError(t)
+	stop := rejectColumnAlter(t, handle, "tokens", injected)
+
+	err := runStartupMigration()
+
+	if !errors.Is(err, injected) {
+		t.Fatalf("ALTER 被拒绝时启动返回 %v, want 包装 %v 的错误", err, injected)
+	}
+	requireErrorContains(t, err, "把 tokens.model_limits 改为 text", "tokens.model_limits")
+	if dataType := columnTypeOf(t, handle, "tokens", column); strings.EqualFold(dataType, "text") {
+		t.Errorf("启动出错后 tokens.%s 的类型 = %s, want 仍是旧版类型", column, dataType)
+	}
+	if handle.Migrator().HasTable(&topupstore.TopUp{}) {
+		t.Error("启动在改列类型这一步终止，没有走到 AutoMigrate")
+	}
+	requireVersionRowsAfterInterruptedReconcile(t)
+	assertNoSysError(t, errorLog)
+
+	stop()
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("排除故障后启动失败: %v", err)
+	}
+	if !handle.Migrator().HasTable(&topupstore.TopUp{}) {
+		t.Error("排除故障后迁移走完，缺的表应被建回")
+	}
+	if dataType := columnTypeOf(t, handle, "tokens", column); !strings.EqualFold(dataType, "text") {
+		t.Errorf("排除故障后重新启动，tokens.%s 的类型 = %s, want text", column, dataType)
+	}
+	requireStartupCompleted(t)
+	assertNoSysError(t, errorLog)
+}
+
+// TestLiveStartupStopsWhenEmailBackfillFails 存量邮箱写回失败时启动返回错误：邮箱保持原样，排在邮箱归一后面的
+// 数据版本与每次启动的处理都没有执行，主库轨道没有邮箱归一的版本行，也不输出 SysError；排除故障后重新启动，
+// 迁移走完：邮箱归一，聊天广场的配置行被删除，两条轨道的版本行是存量库升级之后的版本行。
+func TestLiveStartupStopsWhenEmailBackfillFails(t *testing.T) {
+	handle := openLegacyStartupDB(t)
+
+	// 存量实例：一个邮箱还不是规范形式的用户，聊天广场的配置行还在。
+	if err := handle.Model(&userstore.User{}).Create(map[string]any{
+		"username": startupLegacyUser, "password": "placeholder", "email": startupLegacyEmail,
+	}).Error; err != nil {
+		t.Fatalf("写入用户失败: %v", err)
+	}
+	createStartupOptionRow(t, handle, startupChatOptionKey, "{}")
+
+	injected := errors.New("live test: 邮箱写回被拒绝")
+	errorLog := captureMigrateSysError(t)
+	stop := failUpdatesOfTable(t, handle, "users", injected)
+
+	err := runStartupMigration()
+
+	if !errors.Is(err, injected) {
+		t.Fatalf("邮箱写回失败时启动返回 %v, want 包装 %v 的错误", err, injected)
+	}
+	requireErrorContains(t, err, "email normalization backfill failed")
+	if email := userStringColumnOf(t, handle, startupLegacyUser, "email"); email == nil || *email != startupLegacyEmail {
+		t.Errorf("写回失败后邮箱 = %s, want 保持 %s", describeOptionalString(email), startupLegacyEmail)
+	}
+	if !optionRowExists(t, handle, startupChatOptionKey) {
+		t.Error("启动在邮箱归一这一步终止，排在它后面的聊天广场清理不应删除配置行")
+	}
+	assertStartupVersionRowsAfterFailure(t, handle, emailBackfillStep)
+	assertNoSysError(t, errorLog)
+
+	stop()
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("排除故障后启动失败: %v", err)
+	}
+	if email := userStringColumnOf(t, handle, startupLegacyUser, "email"); email == nil || *email != "startup@example.com" {
+		t.Errorf("排除故障后邮箱 = %s, want startup@example.com", describeOptionalString(email))
+	}
+	if optionRowExists(t, handle, startupChatOptionKey) {
+		t.Error("排除故障后重新启动，聊天广场的配置行应当被删除")
+	}
+	requireStartupCompleted(t)
+	assertNoSysError(t, errorLog)
 }

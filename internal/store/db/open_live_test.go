@@ -3,12 +3,14 @@ package dbstore_test
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	dbmigrate "github.com/NookMux/NookMux/internal/store/db/migrate"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/storetest"
@@ -112,8 +114,9 @@ func TestLiveInitLogDBHandleCarriesLogDialect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("列出日志库数据表失败: %v", err)
 	}
-	if len(tables) != 1 || tables[0] != "logs" {
-		t.Errorf("日志库 %s 的数据表 = %v, want 仅 logs", logTarget.Kind, tables)
+	slices.Sort(tables)
+	if !slices.Equal(tables, []string{"logs", dbschema.MigrationsTable}) {
+		t.Errorf("日志库 %s 的数据表 = %v, want logs 与 %s", logTarget.Kind, tables, dbschema.MigrationsTable)
 	}
 }
 

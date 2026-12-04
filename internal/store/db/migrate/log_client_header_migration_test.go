@@ -1,45 +1,12 @@
 package dbmigrate
 
 import (
-	"fmt"
-	"github.com/NookMux/NookMux/internal/common"
-	"github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/dialect"
-	"github.com/NookMux/NookMux/internal/store/log"
-	"github.com/NookMux/NookMux/internal/store/option"
-	"github.com/NookMux/NookMux/internal/store/user"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 	"strings"
 	"testing"
 )
 
-// setupBackfillTestDB 与 logstore 的 setupLogAdminInfoTestDB 等价：内存库 + User/Log 表。
-// 回填迁移随 dbmigrate 落包后无法引用 logstore 的测试 helper，这里维护等价副本。
-func setupBackfillTestDB(t *testing.T) {
-	t.Helper()
-
-	oldDB := dbstore.DB
-	oldLogDB := dbstore.LOG_DB
-
-	dbHandle, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open sqlite test db: %v", err)
-	}
-	if err := dbHandle.AutoMigrate(&userstore.User{}, &logstore.Log{}); err != nil {
-		t.Fatalf("migrate sqlite test db: %v", err)
-	}
-	dbstore.DB = dbstore.NewHandle(dbHandle, dialect.SQLite)
-	dbstore.LOG_DB = dbstore.DB
-
-	t.Cleanup(func() {
-		if sqlDB, err := dbHandle.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-		dbstore.DB = oldDB
-		dbstore.LOG_DB = oldLogDB
-	})
-}
+// 本文件验证数据版本 log_client_headers 从 Other JSON 提取三个客户端请求头的纯函数 extractBackfillUpdates：有值的
+// 请求头进入更新，三个键从 Other JSON 里移除，其余的键原样保留。数据版本函数本身的行为见 data_version_test.go。
 
 func TestExtractBackfillUpdatesMigratesAndCleansOther(t *testing.T) {
 	other := `{"ua":"MyClient/1.0","x_title":"","http_referer":"https://example.test/path","keep":"yes"}`
@@ -89,64 +56,5 @@ func TestExtractBackfillUpdatesReturnsEmptyObjectAfterFullMigration(t *testing.T
 	}
 	if rewritten != "{}" {
 		t.Fatalf("rewritten other for emptied map = %q, want {}", rewritten)
-	}
-}
-
-func TestBackfillLogClientHeaderColumnsWritesColumnsAndCleansOther(t *testing.T) {
-	setupBackfillTestDB(t)
-	// The migration marker lives in the options table, which the shared test
-	// helper does not migrate; create it here so the one-shot marker works.
-	if err := dbstore.DB.AutoMigrate(&optionstore.Option{}); err != nil {
-		t.Fatalf("migrate options table: %v", err)
-	}
-
-	legacy := &logstore.Log{
-		UserId:    1,
-		CreatedAt: common.GetTimestamp(),
-		Type:      logstore.LogTypeConsume,
-		Other:     `{"ua":"LegacyAgent/2.0","x_title":"LegacyTitle","http_referer":"https://legacy.test/refer","model_ratio":1.5}`,
-	}
-	if err := dbstore.LOG_DB.Create(legacy).Error; err != nil {
-		t.Fatalf("create legacy log: %v", err)
-	}
-
-	// Pre-seed the marker so the real backfill is not skipped; clear it right before
-	// the call to ensure the migration under test actually executes.
-	if err := dbstore.DB.Where(&optionstore.Option{Key: logClientHeaderBackfillMarker}).Delete(&optionstore.Option{}).Error; err != nil {
-		t.Fatalf("clear marker before backfill: %v", err)
-	}
-	if err := backfillLogClientHeaderColumns(); err != nil {
-		t.Fatalf("backfillLogClientHeaderColumns 失败: %v", err)
-	}
-
-	var stored logstore.Log
-	if err := dbstore.LOG_DB.First(&stored, legacy.Id).Error; err != nil {
-		t.Fatalf("query backfilled log: %v", err)
-	}
-	if stored.Ua != "LegacyAgent/2.0" {
-		t.Fatalf("backfilled ua = %q, want LegacyAgent/2.0", stored.Ua)
-	}
-	if stored.XTitle != "LegacyTitle" {
-		t.Fatalf("backfilled x_title = %q, want LegacyTitle", stored.XTitle)
-	}
-	if stored.HttpReferer != "https://legacy.test/refer" {
-		t.Fatalf("backfilled http_referer = %q, want https://legacy.test/refer", stored.HttpReferer)
-	}
-	for _, key := range []string{"ua", "x_title", "http_referer"} {
-		if strings.Contains(stored.Other, key) {
-			t.Fatalf("other still contains migrated header key %q: %s", key, stored.Other)
-		}
-	}
-	if !strings.Contains(stored.Other, `"model_ratio":1.5`) {
-		t.Fatalf("other dropped unrelated field model_ratio: %s", stored.Other)
-	}
-
-	// A successful backfill must persist the one-shot marker.
-	var count int64
-	if err := dbstore.DB.Model(&optionstore.Option{}).Where(&optionstore.Option{Key: logClientHeaderBackfillMarker}).Count(&count).Error; err != nil {
-		t.Fatalf("count marker after backfill: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("marker count after successful backfill = %d, want 1", count)
 	}
 }

@@ -2,112 +2,155 @@ package dbmigrate
 
 import (
 	"bytes"
-	"errors"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
-
 	"github.com/NookMux/NookMux/internal/common"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"github.com/gin-gonic/gin"
 )
 
-// recordBaselineEnv 打开基线记录模式：该库还没有基线文件时，把本次取到的 DDL 写成基线。
-const recordBaselineEnv = "NOOKMUX_TEST_RECORD_BASELINE"
-
-// TestLiveInitDBSecondBootDDL 守住「同一版本建出的库在主节点重启时，主库启动迁移发出的 DDL」：Boot、
-// InitDB 之后挂上语句记录器再跑一次 InitDB，取出的 DDL 与 testdata/second_boot_ddl_<库>.txt 里的基线
-// 按多重集比对。模型标签、迁移步骤或方言引用的任何变化都会让这里变红，确认是有意为之之后再更新基线。
-// 独立日志库上的 InitLogDB、从旧版本升级上来的库与带数据的库不在这条用例的范围内。
+// TestLiveInitDBSecondBootIssuesNoDDL 同一版本建出的库在主节点重启时既不发出 DDL，也不执行任何版本。第一次启动
+// （全新库上是全新安装，存量夹具上是打基线之后升级）发出过脚本语句、执行过版本；第二次启动时：
+//   - 执行器的语句观测入口（Options.ObserveStatement）没有收到任何脚本语句：全新库上的建表脚本只在第一次启动时
+//     下发；
+//   - 执行器的进度日志里没有全新库或存量库的判定，也没有任何版本的开始；
+//   - GORM 的语句记录器收到的语句里没有 DDL：每次启动的处理只读出配置键、按条件更新与删除数据行。
 //
-// 基线文件一条 DDL 一行，没有 DDL 的库是空文件。NOOKMUX_TEST_RECORD_BASELINE=1 时，该库还没有
-// 基线文件就把本次取到的 DDL 写成基线；启动迁移有意变化后先删掉旧基线，再这样重新记录。
-func TestLiveInitDBSecondBootDDL(t *testing.T) {
-	target := storetest.Boot(t)
-	storetest.RunAsMaster(t)
-	if err := InitDB(); err != nil {
-		t.Fatalf("InitDB 失败: %v", err)
-	}
-	// 第一次启动留下的连接属于重启之前的那个进程，重启之后不复存在，第二次启动前关闭。
-	sqlDB, err := dbstore.DB.SQLDB()
-	if err != nil {
-		t.Fatalf("取出第一次启动的连接池失败: %v", err)
-	}
-	if err := sqlDB.Close(); err != nil {
-		t.Fatalf("关闭第一次启动的连接池失败: %v", err)
-	}
+// 独立部署的日志库上的 InitLogDB 不在本用例的范围内。
+func TestLiveInitDBSecondBootIssuesNoDDL(t *testing.T) {
+	t.Run("全新库", func(t *testing.T) {
+		storetest.Boot(t)
+		storetest.RunAsMaster(t)
+		first := recordBoot(t, InitDB)
 
-	statements := recordStatements(t, func() {
-		if err := InitDB(); err != nil {
-			t.Fatalf("再次 InitDB 失败: %v", err)
+		if len(first.observed) == 0 {
+			t.Fatal("用例前提：全新库上的第一次启动应经执行器下发建表的脚本语句")
 		}
+		requireSysLog(t, first.sysLines, "判定为全新库")
+		requireSysLog(t, first.sysLines, "版本 1（init）开始")
+		assertSecondBootIssuesNoDDL(t)
 	})
-	if len(statements) == 0 {
-		t.Fatal("没有记录到任何语句：日志器的输出位置或调试开关可能变了，取到的 DDL 不可信")
-	}
-	ddl := ddlStatements(t, statements)
-	slices.Sort(ddl)
-	t.Logf("SECOND_BOOT_DDL|%s|%d（共记录 %d 条语句）", target.Kind, len(ddl), len(statements))
-	for _, statement := range ddl {
-		t.Logf("SECOND_BOOT_DDL|%s|%s", target.Kind, statement)
-	}
 
-	path := filepath.Join("testdata", "second_boot_ddl_"+string(target.Kind)+".txt")
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) && os.Getenv(recordBaselineEnv) == "1" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatalf("建 testdata 目录失败: %v", err)
+	t.Run("存量库", func(t *testing.T) {
+		// 存量夹具：按冻结的主库模型建出全部表，库里没有版本表。
+		openLegacyStartupDB(t)
+		first := recordBoot(t, InitDB)
+
+		if len(first.observed) != 0 {
+			t.Fatalf("存量库上的第一次启动不执行建表改表的初始脚本，执行器却下发了语句 %v", first.observed)
 		}
-		if err := os.WriteFile(path, []byte(baselineText(ddl)), 0o644); err != nil {
-			t.Fatalf("写基线文件 %s 失败: %v", path, err)
-		}
-		t.Logf("已生成基线文件 %s（%d 条）", path, len(ddl))
-		return
-	}
-	if err != nil {
-		t.Fatalf("读取基线文件 %s 失败: %v（本次取到 %d 条 DDL）", path, err, len(ddl))
-	}
-	want := baselineStatements(raw)
-	if !slices.Equal(ddl, want) {
-		gone, extra := diffMultiset(want, ddl)
-		t.Errorf("第二次启动的 DDL 与基线不一致：比基线多出 %d 条、缺少 %d 条\n\n多出:\n%s\n缺少:\n%s",
-			len(extra), len(gone), strings.Join(extra, "\n"), strings.Join(gone, "\n"))
-	}
+		requireSysLog(t, first.sysLines, "判定为存量库")
+		requireSysLog(t, first.sysLines, "版本 2（reconcile_legacy）开始")
+		assertSecondBootIssuesNoDDL(t)
+	})
 }
 
-// recordStatements 在 fn 执行期间收集 GORM 输出的每条语句。GORM 的日志器把语句写给 gin.DefaultWriter，
-// 调试开关打开时每条语句都记；这两样都在 InitDB 打开连接时读取，所以在 fn 之前换好，fn 结束后复原。
-// fn 期间写进 gin.DefaultWriter 的系统日志一并收进缓冲区，不输出。
-//
-// 日志器的级别与输出位置在打开连接时定下，连接若以更低的级别打开，缓冲区里只有慢查询与出错的语句。
-// 所以 fn 返回后经它留下的主库句柄发一条语句，要求它出现在缓冲区里，证明取到的是全部语句；
-// 这条语句是查询，不进基线。
-func recordStatements(t *testing.T, fn func()) []string {
+// bootRecord 是一次主节点启动期间记下的三类痕迹：GORM 语句记录器收到的语句、系统日志行、执行器的语句观测
+// 入口收到的脚本语句。
+type bootRecord struct {
+	statements []string
+	sysLines   []string
+	observed   []dbschema.Statement
+}
+
+// recordBoot 执行一次主节点的启动并记下 bootRecord 的三类痕迹。InitDB 打开连接时读取调试开关与日志器的
+// 输出位置，所以两样都在启动之前换好，启动结束后复原。
+func recordBoot(t *testing.T, boot func() error) bootRecord {
 	t.Helper()
-	var buf bytes.Buffer
+
+	var record bootRecord
+	previousObserver := startupStatementObserver
+	startupStatementObserver = func(statement dbschema.Statement) { record.observed = append(record.observed, statement) }
+	t.Cleanup(func() { startupStatementObserver = previousObserver })
+
+	var buffer bytes.Buffer
 	previousWriter, previousDebug := gin.DefaultWriter, common.DebugEnabled
-	gin.DefaultWriter, common.DebugEnabled = &buf, true
+	gin.DefaultWriter, common.DebugEnabled = &buffer, true
 	defer func() {
 		gin.DefaultWriter, common.DebugEnabled = previousWriter, previousDebug
 	}()
-	fn()
+
+	if err := boot(); err != nil {
+		t.Fatalf("InitDB 失败: %v", err)
+	}
+
+	// 日志器的级别与输出位置在打开连接时定下：启动结束后经它留下的主库句柄发一条带标记的查询，要求它出现在
+	// 缓冲区里，证明取到的是全部语句。这条语句是记录器的自检，不进结果。
 	var marker string
 	if err := dbstore.DB.Raw("SELECT ?", recorderCheckValue).Scan(&marker).Error; err != nil {
 		t.Fatalf("记录器自检失败: %v", err)
 	}
-	if !strings.Contains(buf.String(), recorderCheckValue) {
+	text := ansiEscape.ReplaceAllString(buffer.String(), "")
+	if !strings.Contains(text, recorderCheckValue) {
 		t.Fatal("记录器自检失败：日志器的输出位置或级别与预期不符，取到的语句不完整")
 	}
-	return traceStatements(ansiEscape.ReplaceAllString(buf.String(), ""))
+	record.statements = traceStatements(text)
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "[SYS] ") {
+			record.sysLines = append(record.sysLines, line)
+		}
+	}
+	return record
 }
 
 // recorderCheckValue 是记录器自检发出的查询里的一个取值，缓冲区里必须能找到它。
 const recorderCheckValue = "second_boot_ddl_recorder_check"
+
+// requireSysLog 断言系统日志行 lines 里有一行含有 want。
+func requireSysLog(t *testing.T, lines []string, want string) {
+	t.Helper()
+
+	for _, line := range lines {
+		if strings.Contains(line, want) {
+			return
+		}
+	}
+	t.Errorf("启动的系统日志里没有含「%s」的行：%q", want, lines)
+}
+
+// closeMainPool 关闭上一次启动留在 dbstore.DB 里的连接池，再次 InitDB 会打开新的。
+func closeMainPool(t *testing.T) {
+	t.Helper()
+
+	sqlDB, err := dbstore.DB.SQLDB()
+	if err != nil {
+		t.Fatalf("取主库连接池失败: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("关闭主库连接池失败: %v", err)
+	}
+}
+
+// assertSecondBootIssuesNoDDL 关闭上一次启动留下的连接池模拟重启，再启动一次并断言这次启动没有发出 DDL、
+// 没有执行任何版本，见 TestLiveInitDBSecondBootIssuesNoDDL。
+func assertSecondBootIssuesNoDDL(t *testing.T) {
+	t.Helper()
+
+	// 上一次启动留下的连接属于重启之前的那个进程，重启之后不复存在，第二次启动前关闭。
+	closeMainPool(t)
+	second := recordBoot(t, InitDB)
+
+	if len(second.observed) != 0 {
+		t.Errorf("第二次启动时执行器下发了脚本语句 %v, want 没有语句", second.observed)
+	}
+	for _, line := range second.sysLines {
+		// 执行器的进度日志都以「迁移：」开头；判定为存量库时紧接着还会记下没有对应数据版本的旧标记。
+		if strings.Contains(line, "迁移：") || strings.Contains(line, "存量库里的旧标记") {
+			t.Errorf("第二次启动时执行器写了进度日志，说明它执行或判定了版本：%s", line)
+		}
+	}
+	if len(second.statements) == 0 {
+		t.Fatal("没有记录到任何语句：日志器的输出位置或调试开关可能变了，取到的语句不可信")
+	}
+	if ddl := ddlStatements(t, second.statements); len(ddl) != 0 {
+		t.Errorf("第二次启动发出了 %d 条 DDL:\n%s", len(ddl), strings.Join(ddl, "\n"))
+	}
+}
 
 // ansiEscape 匹配日志器给输出着色用的终端控制序列。
 var ansiEscape = regexp.MustCompile("\x1b\\[[0-9;]*m")
@@ -159,9 +202,9 @@ func continuesStatement(lines []string, j int) bool {
 	return next != "" && !strings.HasPrefix(next, "[SYS] ") && !recordHeader.MatchString(next)
 }
 
-// ddlKeywords 与 dataKeywords 是启动迁移发出的语句按首词分的两类：前者是 DDL，进基线；后者是探测
-// 表结构与回填数据用的语句，不进基线。首词两类都不属于的语句让测试失败，由维护者判定它是不是
-// DDL 再归类，新的 DDL 写法不会被悄悄漏在基线之外。
+// ddlKeywords 与 dataKeywords 是启动发出的语句按首词分的两类：前者是 DDL；后者是探测表结构与读写
+// 数据用的语句。首词两类都不属于的语句让测试失败，由维护者判定它是不是 DDL 再归类，新的 DDL 写法
+// 不会被悄悄漏在判定之外。
 var (
 	ddlKeywords  = []string{"ALTER", "CREATE", "DROP", "COMMENT", "TRUNCATE", "RENAME"}
 	dataKeywords = []string{"SELECT", "WITH", "INSERT", "UPDATE", "DELETE"}
@@ -179,49 +222,8 @@ func ddlStatements(t *testing.T, statements []string) []string {
 		case slices.Contains(ddlKeywords, keyword):
 			out = append(out, statement)
 		case !slices.Contains(dataKeywords, keyword):
-			t.Fatalf("启动迁移发出了未归类的语句，判定它是不是 DDL 后补进 ddlKeywords 或 dataKeywords: %s", statement)
+			t.Fatalf("启动发出了未归类的语句，判定它是不是 DDL 后补进 ddlKeywords 或 dataKeywords: %s", statement)
 		}
 	}
 	return out
-}
-
-// baselineText 把排好序的语句写成基线文件的内容：一条一行；没有语句时文件为空。
-func baselineText(statements []string) string {
-	if len(statements) == 0 {
-		return ""
-	}
-	return strings.Join(statements, "\n") + "\n"
-}
-
-// baselineStatements 读出基线文件里的语句：一行一条，排好序后返回；空文件是没有语句。
-func baselineStatements(raw []byte) []string {
-	text := strings.TrimSuffix(string(raw), "\n")
-	if text == "" {
-		return nil
-	}
-	statements := strings.Split(text, "\n")
-	slices.Sort(statements)
-	return statements
-}
-
-// diffMultiset 按多重集比较两个语句序列，返回只在 a 里和只在 b 里的语句，各自排好序。
-func diffMultiset(a, b []string) (onlyA, onlyB []string) {
-	count := map[string]int{}
-	for _, statement := range a {
-		count[statement]++
-	}
-	for _, statement := range b {
-		count[statement]--
-	}
-	for statement, n := range count {
-		switch {
-		case n > 0:
-			onlyA = append(onlyA, statement)
-		case n < 0:
-			onlyB = append(onlyB, statement)
-		}
-	}
-	slices.Sort(onlyA)
-	slices.Sort(onlyB)
-	return onlyA, onlyB
 }

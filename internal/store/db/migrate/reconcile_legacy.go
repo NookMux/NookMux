@@ -1,6 +1,7 @@
 package dbmigrate
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/NookMux/NookMux/internal/store/db"
@@ -8,6 +9,7 @@ import (
 	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
+	"gorm.io/gorm"
 )
 
 // reconcileLegacyName 是对账迁移在两条轨道上的名称。
@@ -103,4 +105,45 @@ func autoMigrateEach(ctx dbschema.Context, models []any) error {
 		}
 	}
 	return nil
+}
+
+// AutoMigrateFrozenTables 对冻结的主库模型结构里对应 tables 各表的模型执行 AutoMigrate：把 dbstore.DB 所连主库里
+// 这几张表建出来或收敛到冻结的模型结构，与存量库的对账迁移里建表、补列、补索引的那一步对这几张表所做的事相同。
+// 每个模型放在主库句柄的一个事务里。真实库用例删掉表之后用它把表按迁移建表的方式建回来。
+//
+// tables 里有一张不是冻结的主库模型对应的表时返回错误，不执行 AutoMigrate。主库连接尚未建立时返回错误；出错的
+// 模型写进返回的错误。
+func AutoMigrateFrozenTables(tables ...string) error {
+	if dbstore.DB == nil {
+		return errors.New("按冻结的模型结构建表、补列、补索引失败: 主库连接尚未建立")
+	}
+	models := make([]any, 0, len(tables))
+	for _, table := range tables {
+		model, err := frozenMainModelOfTable(table)
+		if err != nil {
+			return fmt.Errorf("按冻结的模型结构建表、补列、补索引失败: %w", err)
+		}
+		models = append(models, model)
+	}
+	for _, model := range models {
+		err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error { return tx.AutoMigrate(model) })
+		if err != nil {
+			return fmt.Errorf("按冻结的模型 %T 建表、补列、补索引失败: %w", model, err)
+		}
+	}
+	return nil
+}
+
+// frozenMainModelOfTable 给出冻结的主库模型里对应表 table 的模型；没有模型对应这张表时返回错误。
+func frozenMainModelOfTable(table string) (any, error) {
+	for _, model := range frozenmodels.Main() {
+		stmt := &gorm.Statement{DB: dbstore.DB.DB}
+		if err := stmt.Parse(model); err != nil {
+			return nil, fmt.Errorf("解析冻结的模型 %T 失败: %w", model, err)
+		}
+		if stmt.Schema.Table == table {
+			return model, nil
+		}
+	}
+	return nil, fmt.Errorf("冻结的主库模型里没有对应表 %s 的模型", table)
 }

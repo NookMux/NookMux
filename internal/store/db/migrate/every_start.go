@@ -9,7 +9,7 @@ import (
 
 // processEveryStart 执行每次启动都做的处理。它们不进版本表，主节点在迁移之后每次启动都执行一遍：这些数据
 // 在升级之后可能又回到库里（重新导入旧配置，或者回退到旧版本之后再升级），只在升级时执行一次不够。按下面的
-// 顺序执行，每一步出错都返回带上下文的错误，排在它后面的步骤不再执行：
+// 顺序执行，每一步出错都返回带上下文的错误，排在它后面的步骤不执行：
 //
 //  1. 旧表 minimax_voices 改名为 voices，两表并存时按 voice_id 合并（renameLegacyMinimaxVoicesTable）；
 //  2. 清理空的 access_token（userstore.CleanupEmptyAccessTokens）；

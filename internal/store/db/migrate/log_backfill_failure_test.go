@@ -1,23 +1,28 @@
 package dbmigrate
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"strconv"
-	"testing"
-
 	"github.com/NookMux/NookMux/internal/common"
-	dbstore "github.com/NookMux/NookMux/internal/store/db"
-
 	"github.com/NookMux/NookMux/internal/store/channel"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
+	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"strconv"
+	"testing"
 )
 
-// 本文件验证日志回填出错即停：回填的查询或写入出错、一次性迁移标记读取或落库出错时，带着
-// 出错的迁移、日志主键或配置渠道返回错误，不留下标记、不输出 SysError；日志与主库同库时
-// InitLogDB 把错误返回给启动流程，排除故障后重跑即可完成回填。
+// 本文件验证日志库轨道的数据版本（三个日志回填）出错即停：回填的查询或写入出错时，返回带着出错的迁移、日志主键
+// 的错误，不输出 SysError。
+//   - 日志库与主库同库时，三个回填随日志库轨道在主节点启动的一次迁移里执行；SQLite 上迁移出错时整个迁移回滚，
+//     库里没有版本表。
+//   - 日志库独立部署时，主节点对日志库执行日志库轨道（migrateStartupLog），数据版本读主库的渠道清单。
+//
 // log_backfill_failure_live_test.go 在真实库上验证同一条路径，并共用这里的准备与断言。
 
 // legacyHeaderLogOther 是早期日志存放在 Other JSON 里的三个客户端请求头。
@@ -100,53 +105,8 @@ func assertHeaderLogBackfilled(t *testing.T, handle *gorm.DB, id int) {
 	}
 }
 
-// assertNoLogBackfillMarker 断言三步日志回填的一次性迁移标记一颗都没有落下。
-func assertNoLogBackfillMarker(t *testing.T, handle *gorm.DB) {
-	t.Helper()
-
-	for _, marker := range []string{logClientHeaderBackfillMarker, logPlatformBackfillMarker, logChannelNameBackfillMarker} {
-		if optionRowExists(t, handle, marker) {
-			t.Errorf("回填没有跑完却留下了标记 %s", marker)
-		}
-	}
-}
-
-// TestInitLogDBReturnsLogBackfillWriteError 日志与主库同库时，主节点的 InitLogDB 负责回填历史
-// 日志。回填写入失败时它返回带着出错的迁移与日志主键的错误：三步回填都不留标记，历史日志
-// 原样不动，也不输出 SysError。排除故障后再次 InitLogDB 走完全部回填。
-func TestInitLogDBReturnsLogBackfillWriteError(t *testing.T) {
-	handle := openStartupFailureTestDB(t, true)
-	t.Setenv("LOG_SQL_DSN", "")
-	logID := seedLegacyHeaderLog(t, handle)
-	errorLog := captureMigrateSysError(t)
-	injected := errors.New("注入的日志回填写入失败")
-	stop := failUpdatesOfTable(t, handle, "logs", injected)
-
-	err := InitLogDB()
-
-	if !errors.Is(err, injected) {
-		t.Fatalf("回填写入失败时 InitLogDB 返回 %v, want 包装 %v 的错误", err, injected)
-	}
-	requireErrorContains(t, err, "backfillLogClientHeaderColumns", "update id="+strconv.Itoa(logID))
-	assertHeaderLogUntouched(t, handle, logID)
-	assertNoLogBackfillMarker(t, handle)
-	assertNoSysError(t, errorLog)
-
-	stop()
-	if err := InitLogDB(); err != nil {
-		t.Fatalf("排除故障后 InitLogDB 失败: %v", err)
-	}
-	assertHeaderLogBackfilled(t, handle, logID)
-	for _, marker := range []string{logClientHeaderBackfillMarker, logPlatformBackfillMarker, logChannelNameBackfillMarker} {
-		if !optionRowExists(t, handle, marker) {
-			t.Errorf("排除故障后重跑没有留下标记 %s", marker)
-		}
-	}
-	assertNoSysError(t, errorLog)
-}
-
-// openSplitLogBackfillDB 让主库与日志库各用一个内存 SQLite 库：主库按当前模型建出全部表，日志库
-// 只有 logs 表。返回两个句柄，测试结束后复原并关闭。
+// openSplitLogBackfillDB 让主库与日志库各用一个内存 SQLite 库：主库是按当前模型建好全部表的存量库，日志库
+// 只有 logs 表，两个库都没有版本表。返回两个句柄，测试结束后复原并关闭。
 func openSplitLogBackfillDB(t *testing.T) (main, logs *gorm.DB) {
 	t.Helper()
 
@@ -189,6 +149,31 @@ func seedBackfillChannel(t *testing.T, main *gorm.DB, name string) int {
 	return ids[0]
 }
 
+// seedChannelNameLog 在 handle 上写入一条渠道名为快照、渠道主键为 channelID 的日志。
+func seedChannelNameLog(t *testing.T, handle *gorm.DB, channelID int, createdAt int64) {
+	t.Helper()
+
+	if err := handle.Model(&logstore.Log{}).Create(map[string]any{
+		"user_id": 1, "created_at": createdAt, "type": logstore.LogTypeConsume,
+		"ua": "-", "x_title": "-", "http_referer": "-", "platform": "opencode", "channel_name": "", "other": "",
+		"channel_id": channelID,
+	}).Error; err != nil {
+		t.Fatalf("写入待补渠道名的历史日志失败: %v", err)
+	}
+}
+
+// countChannelNameSnapshots 统计 handle 上渠道主键为 channelID、渠道名快照为 name 的日志条数。
+func countChannelNameSnapshots(t *testing.T, handle *gorm.DB, channelID int, name string) int64 {
+	t.Helper()
+
+	var count int64
+	if err := handle.Model(&logstore.Log{}).Where("channel_id = ?", channelID).Where("channel_name = ?", name).
+		Count(&count).Error; err != nil {
+		t.Fatalf("统计渠道名快照为 %q 的日志失败: %v", name, err)
+	}
+	return count
+}
+
 // failPlatformUpdates 让 handle 上给 logs 表写 platform 列的更新语句以 injected 失败，其余更新
 // 不受影响，返回解除注入的函数。
 func failPlatformUpdates(t *testing.T, handle *gorm.DB, injected error) func() {
@@ -211,124 +196,82 @@ func failPlatformUpdates(t *testing.T, handle *gorm.DB, injected error) func() {
 	}
 }
 
-// TestInitLogDBStopsWhenLogBackfillMarkerReadFails 日志回填的一次性迁移标记读取失败时 InitLogDB
-// 返回带着标记名与原因的错误，不把读取失败当作没有回填过：历史日志原样不动，也不输出
-// SysError。排除故障后再次 InitLogDB 走完全部回填。
-func TestInitLogDBStopsWhenLogBackfillMarkerReadFails(t *testing.T) {
-	handle := openStartupFailureTestDB(t, true)
+// TestInitLogDBOnlyBindsHandleWhenLogDatabaseShared 日志库与主库同库时，InitLogDB 只让日志库句柄指向主库句柄：
+// 不打开新的连接，不执行迁移，也不执行每次启动的处理。日志库轨道的迁移与核对都在 InitDB 里完成。
+func TestInitLogDBOnlyBindsHandleWhenLogDatabaseShared(t *testing.T) {
+	openStartupFailureTestDB(t, true)
 	t.Setenv("LOG_SQL_DSN", "")
+	var bootErr error
+	statements := storetest.RecordStatements(t, func() {
+		bootErr = InitLogDB()
+	})
+
+	if bootErr != nil {
+		t.Fatalf("日志库与主库同库时 InitLogDB 失败: %v", bootErr)
+	}
+
+	if dbstore.LOG_DB != dbstore.DB {
+		t.Fatalf("日志库与主库同库时日志库句柄应就是主库句柄，得到 %p 与 %p", dbstore.LOG_DB, dbstore.DB)
+	}
+	if len(statements) != 0 {
+		t.Errorf("日志库与主库同库时 InitLogDB 发出了语句 %q, want 没有语句", statements)
+	}
+	assertNoVersionTable(t, dbstore.DB, dbschema.TrackMain)
+}
+
+// TestStartupStopsWhenLogBackfillWriteFails 日志库与主库同库的存量库里有一条客户端请求头还在 Other JSON 里的历史
+// 日志。数据版本 log_client_headers 写回失败时启动返回带着出错的迁移与日志主键的错误，历史日志原样不动，也不
+// 输出 SysError；SQLite 上整个迁移回滚，库里没有版本表。排除故障后重新启动，迁移走完，三个日志回填全部完成。
+func TestStartupStopsWhenLogBackfillWriteFails(t *testing.T) {
+	handle := openStartupFailureTestDB(t, true)
 	logID := seedLegacyHeaderLog(t, handle)
 	errorLog := captureMigrateSysError(t)
-	injected := errors.New("注入的标记读取失败")
-	stop := failQueriesOfTable(t, handle, "options", injected)
+	injected := errors.New("注入的日志回填写入失败")
+	stop := failUpdatesOfTable(t, handle, "logs", injected)
 
-	err := InitLogDB()
+	err := runStartupMigration()
 
 	if !errors.Is(err, injected) {
-		t.Fatalf("标记读取失败时 InitLogDB 返回 %v, want 包装 %v 的错误", err, injected)
+		t.Fatalf("回填写入失败时启动返回 %v, want 包装 %v 的错误", err, injected)
 	}
-	requireErrorContains(t, err, logClientHeaderBackfillMarker)
+	requireErrorContains(t, err, "backfillLogClientHeaderColumns", "update id="+strconv.Itoa(logID))
+	assertHeaderLogUntouched(t, handle, logID)
+	assertNoVersionTable(t, dbstore.DB, dbschema.TrackMain)
 	assertNoSysError(t, errorLog)
 
 	stop()
-	assertHeaderLogUntouched(t, handle, logID)
-	assertNoLogBackfillMarker(t, handle)
-	if err := InitLogDB(); err != nil {
-		t.Fatalf("排除故障后 InitLogDB 失败: %v", err)
+	if err := runStartupMigration(); err != nil {
+		t.Fatalf("排除故障后启动失败: %v", err)
 	}
 	assertHeaderLogBackfilled(t, handle, logID)
+	assertVersionRows(t, copyTestHandle(handle), dbschema.TrackMain, dialect.SQLite, legacyRows(dbschema.TrackMain))
+	assertVersionRows(t, copyTestHandle(handle), dbschema.TrackLog, dialect.SQLite, legacyRows(dbschema.TrackLog))
 	assertNoSysError(t, errorLog)
 }
 
-// TestLogBackfillsStopWhenMarkerReadFails 三步日志回填各自的一次性迁移标记读取失败时都不执行
-// 回填，返回带着各自标记名的错误，也不输出 SysError。
-func TestLogBackfillsStopWhenMarkerReadFails(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		marker string
-		run    func() error
-	}{
-		{"客户端请求头", logClientHeaderBackfillMarker, backfillLogClientHeaderColumns},
-		{"客户端平台", logPlatformBackfillMarker, backfillLogPlatforms},
-		{"渠道名快照", logChannelNameBackfillMarker, backfillLogChannelNames},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			handle := openStartupFailureTestDB(t, true)
-			logID := seedLegacyHeaderLog(t, handle)
-			errorLog := captureMigrateSysError(t)
-			injected := errors.New("注入的标记读取失败")
-			stop := failQueriesOfTable(t, handle, "options", injected)
-
-			err := tc.run()
-
-			if !errors.Is(err, injected) {
-				t.Fatalf("标记读取失败时回填返回 %v, want 包装 %v 的错误", err, injected)
-			}
-			requireErrorContains(t, err, tc.marker)
-			assertNoSysError(t, errorLog)
-
-			stop()
-			assertHeaderLogUntouched(t, handle, logID)
-			assertNoLogBackfillMarker(t, handle)
-		})
-	}
-}
-
-// TestLogBackfillsReturnMarkerWriteError 三步日志回填各自在迁移跑完之后写标记，标记落库失败时
-// 返回带着各自标记名的错误，不输出 SysError。
-func TestLogBackfillsReturnMarkerWriteError(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		marker string
-		run    func() error
-	}{
-		{"客户端请求头", logClientHeaderBackfillMarker, backfillLogClientHeaderColumns},
-		{"客户端平台", logPlatformBackfillMarker, backfillLogPlatforms},
-		{"渠道名快照", logChannelNameBackfillMarker, backfillLogChannelNames},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			handle := openStartupFailureTestDB(t, true)
-			seedLegacyHeaderLog(t, handle)
-			errorLog := captureMigrateSysError(t)
-			injected := errors.New("注入的标记写入失败")
-			failCreatesOfTable(t, handle, "options", injected)
-
-			err := tc.run()
-
-			if !errors.Is(err, injected) {
-				t.Fatalf("标记落库失败时回填返回 %v, want 包装 %v 的错误", err, injected)
-			}
-			requireErrorContains(t, err, tc.marker)
-			if optionRowExists(t, handle, tc.marker) {
-				t.Errorf("标记落库失败却留下了标记 %s", tc.marker)
-			}
-			assertNoSysError(t, errorLog)
-		})
-	}
-}
-
-// TestLogBackfillsReturnQueryError 三步日志回填各自的查询失败时返回带着出错位置与原因的错误：
-// 客户端请求头与客户端平台读日志的那一批，渠道名快照读渠道清单。不留下标记，也不输出
-// SysError。
-func TestLogBackfillsReturnQueryError(t *testing.T) {
+// TestLogBackfillDataVersionsReturnQueryError 三个日志回填各自的查询失败时返回带着出错位置与原因的错误：客户端
+// 请求头与客户端平台读日志的那一批，渠道名快照读主库的渠道清单。不输出 SysError。
+func TestLogBackfillDataVersionsReturnQueryError(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		table    string
 		mentions []string
-		run      func() error
+		run      func(dbschema.Context) error
 	}{
-		{"客户端请求头", "logs", []string{"backfillLogClientHeaderColumns", "query batch failed"}, backfillLogClientHeaderColumns},
-		{"客户端平台", "logs", []string{"backfillLogPlatforms", "query batch failed"}, backfillLogPlatforms},
-		{"渠道名快照", "channels", []string{"backfillLogChannelNames", "query channels failed"}, backfillLogChannelNames},
+		{"客户端请求头", "logs", []string{"backfillLogClientHeaderColumns", "query batch failed"}, migrateLogClientHeaders},
+		{"客户端平台", "logs", []string{"backfillLogPlatforms", "query batch failed"}, migrateLogPlatforms},
+		{"渠道名快照", "channels", []string{"backfillLogChannelNames", "query channels failed"}, migrateLogChannelNames},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handle := openStartupFailureTestDB(t, true)
 			seedLegacyHeaderLog(t, handle)
+			seedBackfillChannel(t, handle, "主渠道")
+			target := copyTestHandle(handle)
 			errorLog := captureMigrateSysError(t)
 			injected := errors.New("注入的查询失败")
 			stop := failQueriesOfTable(t, handle, tc.table, injected)
 
-			err := tc.run()
+			err := tc.run(newTestContext(target, target))
 
 			if !errors.Is(err, injected) {
 				t.Fatalf("查询失败时回填返回 %v, want 包装 %v 的错误", err, injected)
@@ -337,76 +280,49 @@ func TestLogBackfillsReturnQueryError(t *testing.T) {
 			assertNoSysError(t, errorLog)
 
 			stop()
-			assertNoLogBackfillMarker(t, handle)
 		})
 	}
 }
 
-// TestBackfillLogColumnsStopsAtFirstError 日志库独立于主库时，三步回填按顺序执行、出错即停：
-// 客户端平台的写入失败时返回带着出错的迁移与平台名的错误，这一步与排在它后面的渠道名快照
-// 都不留下标记，渠道名快照没有被处理；排在它前面的客户端请求头已经完成并留下标记。排除
-// 故障后重跑，余下的两步完成。
-func TestBackfillLogColumnsStopsAtFirstError(t *testing.T) {
+// TestLogTrackStopsAtFirstError 日志库独立于主库，日志库是一个只有 logs 表的存量库。主节点对日志库执行日志库
+// 轨道时三个回填按顺序执行、出错即停：客户端平台的写入失败时返回带着出错的迁移与平台名的错误，渠道名快照没有
+// 被处理。SQLite 上日志库轨道在一个写事务里执行，出错时整个回滚：排在它前面的客户端请求头回填做成的事不留在
+// 库里，日志库没有版本表，主库不受影响。排除故障后重新执行，三个回填全部完成，日志库轨道的版本行是存量库
+// 升级之后的版本行。
+func TestLogTrackStopsAtFirstError(t *testing.T) {
 	main, logs := openSplitLogBackfillDB(t)
 	channelID := seedBackfillChannel(t, main, "主渠道")
 	legacyID := seedLegacyHeaderLog(t, logs)
-	const platformUa = "claude-cli/2.1.0 (external, cli)"
-	if err := logs.Model(&logstore.Log{}).Create(map[string]any{
-		"user_id": 1, "created_at": 1793160001, "type": logstore.LogTypeConsume,
-		"ua": platformUa, "x_title": "-", "http_referer": "-", "platform": "", "channel_name": "", "other": "",
-		"channel_id": channelID,
-	}).Error; err != nil {
-		t.Fatalf("写入待识别平台的日志失败: %v", err)
-	}
-	if err := logs.Model(&logstore.Log{}).Create(map[string]any{
-		"user_id": 1, "created_at": 1793160002, "type": logstore.LogTypeConsume,
-		"ua": "-", "x_title": "-", "http_referer": "-", "platform": "opencode", "channel_name": "", "other": "",
-		"channel_id": channelID,
-	}).Error; err != nil {
-		t.Fatalf("写入待补渠道名的日志失败: %v", err)
+	for _, createdAt := range []int64{1793160001, 1793160002} {
+		seedChannelNameLog(t, logs, channelID, createdAt)
 	}
 	errorLog := captureMigrateSysError(t)
 	injected := errors.New("注入的平台写入失败")
 	stop := failPlatformUpdates(t, logs, injected)
 
-	err := backfillLogColumns()
+	err := migrateStartupLog(context.Background())
 
 	if !errors.Is(err, injected) {
-		t.Fatalf("平台写入失败时 backfillLogColumns 返回 %v, want 包装 %v 的错误", err, injected)
+		t.Fatalf("平台写入失败时 migrateStartupLog 返回 %v, want 包装 %v 的错误", err, injected)
 	}
-	requireErrorContains(t, err, "backfillLogPlatforms", "claude-code")
-	// 出错即停：排在后面的渠道名快照没有执行。
-	var blankNames int64
-	if err := logs.Model(&logstore.Log{}).Where("channel_id = ?", channelID).Where("channel_name = ''").Count(&blankNames).Error; err != nil {
-		t.Fatalf("统计渠道名快照为空的日志失败: %v", err)
+	requireErrorContains(t, err, "迁移日志库失败", "backfillLogPlatforms", "claude-code")
+	if got := countChannelNameSnapshots(t, logs, channelID, ""); got != 2 {
+		t.Errorf("渠道名快照为空的日志 = %d 条, want 2（渠道名回填尚未执行）", got)
 	}
-	if blankNames != 2 {
-		t.Errorf("渠道名快照为空的日志 = %d 条, want 2（渠道名回填尚未执行）", blankNames)
-	}
-	if !optionRowExists(t, main, logClientHeaderBackfillMarker) {
-		t.Error("排在出错步骤之前的客户端请求头回填已完成，应留下标记")
-	}
-	if optionRowExists(t, main, logPlatformBackfillMarker) || optionRowExists(t, main, logChannelNameBackfillMarker) {
-		t.Error("出错的步骤与排在它后面的步骤不应留下标记")
-	}
+	assertHeaderLogUntouched(t, logs, legacyID)
+	assertNoVersionTable(t, dbstore.LOG_DB, dbschema.TrackLog)
+	assertNoVersionTable(t, dbstore.DB, dbschema.TrackMain)
 	assertNoSysError(t, errorLog)
 
 	stop()
-	if err := backfillLogColumns(); err != nil {
-		t.Fatalf("排除故障后 backfillLogColumns 失败: %v", err)
+	if err := migrateStartupLog(context.Background()); err != nil {
+		t.Fatalf("排除故障后 migrateStartupLog 失败: %v", err)
 	}
 	assertHeaderLogBackfilled(t, logs, legacyID)
-	var named int64
-	if err := logs.Model(&logstore.Log{}).Where("channel_id = ?", channelID).Where("channel_name = ?", "主渠道").Count(&named).Error; err != nil {
-		t.Fatalf("统计渠道名快照已回填的日志失败: %v", err)
+	if got := countChannelNameSnapshots(t, logs, channelID, "主渠道"); got != 2 {
+		t.Errorf("渠道名快照为「主渠道」的日志 = %d 条, want 2", got)
 	}
-	if named != 2 {
-		t.Errorf("渠道名快照为「主渠道」的日志 = %d 条, want 2", named)
-	}
-	for _, marker := range []string{logClientHeaderBackfillMarker, logPlatformBackfillMarker, logChannelNameBackfillMarker} {
-		if !optionRowExists(t, main, marker) {
-			t.Errorf("排除故障后重跑没有留下标记 %s", marker)
-		}
-	}
+	assertVersionRows(t, dbstore.LOG_DB, dbschema.TrackLog, dialect.SQLite, legacyRows(dbschema.TrackLog))
+	assertNoVersionTable(t, dbstore.DB, dbschema.TrackMain)
 	assertNoSysError(t, errorLog)
 }
