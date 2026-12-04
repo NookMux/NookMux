@@ -2,12 +2,14 @@ package dbschema
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"gorm.io/gorm"
 )
 
@@ -100,5 +102,101 @@ func TestWorkPoolTransactionKeepsCallbackOnConnection(t *testing.T) {
 	}
 	if got := rows(); got != "1,4,5" {
 		t.Errorf("开启预处理语句的会话里的 Transaction 提交之后 callback_rows 的行 = %q, want 1,4,5", got)
+	}
+}
+
+// TestTransactionsStartWithoutExecutorContext 是提交单元的事务不带执行器的上下文开始：执行器的上下文只作用于
+// 事务里的语句，事务由执行器在语句返回之后提交或回滚。执行器自己的提交单元与句柄上的 Transaction 都是这样。
+// database/sql 在事务自己的上下文被取消时会自行回滚事务，与执行器的回滚抢同一条连接。
+func TestTransactionsStartWithoutExecutorContext(t *testing.T) {
+	d := &lockScriptDriver{}
+	conn, err := scriptedLockPool(t, d).Conn(context.Background())
+	if err != nil {
+		t.Fatalf("取出连接失败: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &migrationRun{kind: dialect.MySQL, work: conn, runCtx: runCtx}
+	u, err := r.beginTx()
+	if err != nil {
+		t.Fatalf("开始提交单元的事务失败: %v", err)
+	}
+	if err := u.finish(false); err != nil {
+		t.Fatalf("回滚提交单元的事务失败: %v", err)
+	}
+	// 句柄上的 Transaction 经这个连接池在执行迁移语句的连接上开始事务，事务的连接池是 txPool。
+	pool, err := (&workPool{Conn: conn}).BeginTx(runCtx, nil)
+	if err != nil {
+		t.Fatalf("在句柄的连接池上开始事务失败: %v", err)
+	}
+	tx, ok := pool.(*txPool)
+	if !ok {
+		t.Fatalf("句柄上的 Transaction 的事务连接池是 %T, want *txPool", pool)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("提交句柄上的 Transaction 失败: %v", err)
+	}
+	if got := d.cancellableTxContexts(); got != 0 {
+		t.Errorf("带着可以取消的上下文开始事务 %d 次, want 0：事务会随执行器上下文的取消被 database/sql 自行回滚", got)
+	}
+}
+
+// TestFinishUnitAfterTransactionEnded 是提交单元的事务不在这条连接上之后，结束提交单元的处理：
+//   - 驱动报告连接不可再用：事务随连接一起结束，回滚不报错，这条连接已经被 database/sql 丢弃；
+//   - 回滚因为别的原因失败：返回带原因的错误，执行迁移语句的连接被丢弃——事务可能还开在它上面，它不能回到连接池；
+//   - 提交失败：事务已经结束，随后结束提交单元的回滚不报错，这条连接照常归还连接池。
+func TestFinishUnitAfterTransactionEnded(t *testing.T) {
+	rollbackFailure := errors.New("模拟的回滚失败")
+	commitFailure := errors.New("模拟的提交失败")
+	cases := []struct {
+		name string
+		// failing 是让它报错的事务语句，err 是它报的错误。
+		failing string
+		err     error
+		// commitFirst 表示回滚之前先提交过一次。
+		commitFirst bool
+		// wantRollbackErr 是随后回滚的返回值应当包装的错误，nil 表示回滚不报错。
+		wantRollbackErr error
+		// discarded 表示执行迁移语句的连接被丢弃。
+		discarded bool
+	}{
+		{"驱动报告连接不可再用", "ROLLBACK", driver.ErrBadConn, false, nil, true},
+		{"回滚因为别的原因失败", "ROLLBACK", rollbackFailure, false, rollbackFailure, true},
+		{"提交失败之后回滚", "COMMIT", commitFailure, true, nil, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := &lockScriptDriver{}
+			pool := scriptedLockPool(t, d)
+			conn, err := pool.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("取出连接失败: %v", err)
+			}
+			r := &migrationRun{kind: dialect.MySQL, work: conn}
+			u, err := r.beginTx()
+			if err != nil {
+				t.Fatalf("开始事务失败: %v", err)
+			}
+			d.setFailure(c.failing, c.err)
+			if c.commitFirst {
+				if err := u.finish(true); !errors.Is(err, c.err) {
+					t.Fatalf("提交失败的返回值 = %v, want 包装 %v", err, c.err)
+				}
+			}
+			err = u.finish(false)
+			switch {
+			case c.wantRollbackErr == nil && err != nil:
+				t.Errorf("回滚的返回值 = %v, want nil", err)
+			case c.wantRollbackErr != nil && (!errors.Is(err, c.wantRollbackErr) || !strings.Contains(err.Error(), "回滚事务失败")):
+				t.Errorf("回滚的返回值 = %v, want 包装 %v 并写明回滚事务失败", err, c.wantRollbackErr)
+			}
+			if err := r.releaseWorkConn(); err != nil {
+				t.Errorf("结束提交单元之后复原并归还连接报错: %v", err)
+			}
+			if c.failing == "ROLLBACK" && !slices.Contains(d.statements(), "ROLLBACK") {
+				t.Errorf("没有在连接上执行回滚：%q", d.statements())
+			}
+			assertConnectionReleased(t, pool, d, c.discarded)
+		})
 	}
 }

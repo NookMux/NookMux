@@ -18,8 +18,8 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
-// lockScriptDriver 是不连数据库的驱动：它回答各库取迁移锁与释放迁移锁的每一步执行的语句，并记下连接上执行过
-// 的全部语句与驱动连接被关闭的次数。
+// lockScriptDriver 是不连数据库的驱动：它回答各库取迁移锁与释放迁移锁的每一步执行的语句，记下连接上执行过的
+// 全部语句（包括事务的提交与回滚）与驱动连接被关闭的次数。
 type lockScriptDriver struct {
 	// idleTimeout 决定 pg_settings 里有没有 idle_session_timeout 这个参数。
 	idleTimeout bool
@@ -38,6 +38,8 @@ type lockScriptDriver struct {
 	// executed 是执行过的全部语句，closed 是驱动连接被关闭的次数。
 	executed []string
 	closed   int
+	// cancellableBegins 是带着可以取消的上下文开始事务的次数。
+	cancellableBegins int
 }
 
 // setAnswer 让以 prefix 开头的查询语句返回 values 这一行。
@@ -96,6 +98,13 @@ func (d *lockScriptDriver) closes() int {
 	return d.closed
 }
 
+// cancellableTxContexts 返回带着可以取消的上下文开始事务的次数。
+func (d *lockScriptDriver) cancellableTxContexts() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cancellableBegins
+}
+
 // record 记下一条执行过的语句。
 func (d *lockScriptDriver) record(query string) {
 	d.mu.Lock()
@@ -121,10 +130,40 @@ func (c *lockScriptConn) Close() error {
 	return nil
 }
 
-// Begin 实现 driver.Conn：持锁连接上不开事务。
+// Begin 实现 driver.Conn：开始一个事务，它的提交与回滚各记为一条语句，按用例的安排报错。
 func (c *lockScriptConn) Begin() (driver.Tx, error) {
-	return nil, errors.New("lockScriptDriver 不支持事务")
+	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
+
+// BeginTx 实现 driver.ConnBeginTx：开始一个事务，并记下它的上下文是不是可以取消的。
+func (c *lockScriptConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, error) {
+	c.d.mu.Lock()
+	if ctx.Done() != nil {
+		c.d.cancellableBegins++
+	}
+	c.d.mu.Unlock()
+	return &lockScriptTx{c: c}, nil
+}
+
+// lockScriptTx 是 lockScriptConn 上的一个事务。
+type lockScriptTx struct {
+	c *lockScriptConn
+}
+
+// finishTx 记下事务的结束语句，按用例的安排报错。
+func (t *lockScriptTx) finishTx(statement string) error {
+	t.c.d.record(statement)
+	if _, err, answered := t.c.d.answer(statement); answered {
+		return err
+	}
+	return nil
+}
+
+// Commit 实现 driver.Tx。
+func (t *lockScriptTx) Commit() error { return t.finishTx("COMMIT") }
+
+// Rollback 实现 driver.Tx。
+func (t *lockScriptTx) Rollback() error { return t.finishTx("ROLLBACK") }
 
 // ExecContext 实现 driver.ExecerContext：记下语句，按用例的安排报错；设置空闲超时的语句按 idleBroken 决定成败，
 // 保活语句按 keepAliveBroken 决定成败。
@@ -390,6 +429,56 @@ func TestLockKeepAliveFailureToleratesMissingCallback(t *testing.T) {
 	}
 	if err := lock.Release(); !errors.Is(err, ErrLockLost) {
 		t.Fatalf("保活语句出错之后 Release 的错误 = %v, want 包装 ErrLockLost", err)
+	}
+}
+
+// TestLockKeepAliveFailureCallsLostOnce 是保活语句出错时 onLost 被调用一次：实参就是保活语句的错误，与 Release 的
+// 报错里带出的是同一个错误。保活随即停止：之后的保活间隔里不再发保活语句，也不再调用 onLost，Release 时同样不再调用。
+func TestLockKeepAliveFailureCallsLostOnce(t *testing.T) {
+	const keepAlive = 20 * time.Millisecond
+	d := &lockScriptDriver{idleTimeout: true, holders: 1, keepAliveBroken: true}
+	settings := lockSettings{wait: time.Second, keepAlive: keepAlive, idle: 3 * time.Second, applicationName: "nookmux-migration:test"}
+	var (
+		mu   sync.Mutex
+		lost []error
+	)
+	lock, err := acquireMigrationLock(context.Background(), scriptedLockPool(t, d), dialect.PostgreSQL, settings, nopLogf, func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		lost = append(lost, err)
+	})
+	if err != nil {
+		t.Fatalf("取迁移锁失败: %v", err)
+	}
+	// 保活出错之后保活停止：再过十个保活间隔，onLost 的调用次数与保活语句的条数都不再增加。
+	deadline := time.Now().Add(5 * time.Second)
+	for lock.lost() == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("保活语句出错之后 %v 内没有记下错误", 5*time.Second)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(10 * keepAlive)
+	released := lock.Release()
+	if !errors.Is(released, ErrLockLost) {
+		t.Fatalf("保活语句出错之后 Release 的错误 = %v, want 包装 ErrLockLost", released)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lost) != 1 {
+		t.Fatalf("onLost 被调用 %d 次（%v）, want 1 次", len(lost), lost)
+	}
+	if want := lock.lost(); lost[0] != want || !strings.Contains(released.Error(), want.Error()) {
+		t.Errorf("onLost 的实参 = %v, want 保活语句的错误 %v（Release 的报错 %v 里带出的是它）", lost[0], want, released)
+	}
+	keepAlives := 0
+	for _, statement := range d.statements() {
+		if statement == "SELECT 1" {
+			keepAlives++
+		}
+	}
+	if keepAlives != 1 {
+		t.Errorf("持锁连接上执行了 %d 条保活语句, want 1 条：出错之后保活停止", keepAlives)
 	}
 }
 

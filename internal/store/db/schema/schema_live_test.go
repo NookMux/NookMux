@@ -846,44 +846,23 @@ func TestLiveRunWaitsForLock(t *testing.T) {
 	}
 }
 
-// TestLiveRunAbortsWhenLockLost 是迁移进行期间持锁会话被数据库结束：保活发现锁丢失，执行器取消正在执行的
-// 版本并返回包装 ErrLockLost 的错误，被打断的版本没有版本行。持锁会话在版本 3 开始执行之后才被结束。
-func TestLiveRunAbortsWhenLockLost(t *testing.T) {
-	handle, kind := openLive(t)
-	skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
-	rival := openRival(t, kind)
+// killLockDuringRun 在 handle 上后台执行 plan，等执行器取到迁移锁、被打断的版本发出 started 信号之后，从 rival 上
+// 结束持锁会话。opts 是这次执行的参数。返回的通道给出执行器的错误。
+func killLockDuringRun(t *testing.T, handle *dbstore.Handle, kind dialect.Kind, rival *sql.DB, plan *Plan, opts Options, started <-chan struct{}) <-chan error {
+	t.Helper()
 	locked := make(chan string, 1)
-	opts := liveOptions(handle)
-	opts.keepAlive = time.Second
+	logf := opts.Logf
 	opts.Logf = func(format string, args ...any) {
 		line := fmt.Sprintf(format, args...)
+		if logf != nil {
+			logf(format, args...)
+		}
 		if strings.HasPrefix(line, "已取得迁移锁") {
 			locked <- lockSession(kind, line)
 		}
 	}
-	aborted := make(chan struct{}, 1)
-	// started 在版本 3 的第一条语句执行之后收到信号。
-	started := make(chan struct{}, 1)
-	slow := GoVersion{Track: TrackMain, Number: 3, Name: "slow", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
-		Run: func(c Context) error {
-			// 一直发语句，直到执行器取消这个版本的上下文。
-			deadline := time.Now().Add(30 * time.Second)
-			for time.Now().Before(deadline) {
-				var one int
-				if err := c.DB().Raw("SELECT 1").Scan(&one).Error; err != nil {
-					aborted <- struct{}{}
-					return err
-				}
-				select {
-				case started <- struct{}{}:
-				default:
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			return errors.New("等不到执行器取消这个版本")
-		}}
 	done := make(chan error, 1)
-	go func() { done <- Run(context.Background(), samplePlan(t, slow), handle, opts) }()
+	go func() { done <- Run(context.Background(), plan, handle, opts) }()
 	var sessionID string
 	select {
 	case sessionID = <-locked:
@@ -893,33 +872,160 @@ func TestLiveRunAbortsWhenLockLost(t *testing.T) {
 	if sessionID == "" {
 		t.Fatalf("日志里没有持锁会话的标识")
 	}
-	// 等版本 3 开始执行：保活发现锁丢失时，执行器取消的必须是正在执行的版本。
+	// 等被打断的版本开始执行：保活发现锁丢失时，执行器取消的必须是正在执行的版本。
 	select {
 	case <-started:
 	case <-time.After(30 * time.Second):
-		t.Fatalf("版本 3 没有开始执行")
+		t.Fatalf("被打断的版本没有开始执行")
 	}
 	killSession(t, rival, kind, sessionID)
+	return done
+}
+
+// awaitRun 等待执行器结束并返回它的错误；持锁会话被结束之后超过 40 秒还没有结束时判测试失败。
+func awaitRun(t *testing.T, done <-chan error) error {
+	t.Helper()
 	select {
 	case err := <-done:
-		if !errors.Is(err, ErrLockLost) {
-			t.Fatalf("持锁会话被结束之后执行器的错误 = %v, want 包装 ErrLockLost", err)
-		}
-		// 执行迁移语句的连接上的设置随连接的关闭消失，收尾不在 ErrLockLost 的错误后面附带复原失败的报错。
-		if strings.Contains(err.Error(), "复原执行迁移语句的连接上的设置") {
-			t.Errorf("ErrLockLost 的错误后面附带了收尾的报错：%v", err)
-		}
+		return err
 	case <-time.After(40 * time.Second):
 		t.Fatalf("持锁会话被结束之后执行器没有停止")
+		return nil
 	}
-	select {
-	case <-aborted:
-	default:
-		t.Errorf("正在执行的版本没有被取消")
+}
+
+// assertLockLost 核对迁移因为锁丢失而中止时执行器的错误：包装 ErrLockLost，后面不附带收尾的报错。
+func assertLockLost(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrLockLost) {
+		t.Fatalf("持锁会话被结束之后执行器的错误 = %v, want 包装 ErrLockLost", err)
 	}
-	// 主库轨道的版本 1、版本 2 已经完成；被打断的版本 3 没有版本行，后面的日志库轨道没有开始。
-	want := freshRows(kind)[1:]
-	if got := liveRows(t, liveConn(t, livePool(t, handle)), kind); !slices.Equal(got, want) {
+	for _, line := range strings.Split(err.Error(), "\n") {
+		if !strings.Contains(line, ErrLockLost.Error()) {
+			t.Errorf("ErrLockLost 的错误后面附带了收尾的报错：%v", err)
+		}
+	}
+}
+
+// TestLiveRunAbortsWhenLockLost 是迁移进行期间持锁会话被数据库结束：保活发现锁丢失，执行器取消正在执行的
+// 版本并返回包装 ErrLockLost 的错误，被打断的版本没有版本行，后面的日志库轨道没有开始。被打断的版本开始执行
+// 之后才结束持锁会话，分两种版本各验证一次：提交单元之外逐条执行的语句，以及单事务的数据版本里正在执行的
+// 一条语句。后者的事务随取消回滚：它写入的行不留下，执行迁移语句的连接上的设置在收尾时复原。
+func TestLiveRunAbortsWhenLockLost(t *testing.T) {
+	t.Run("提交单元之外的语句", func(t *testing.T) {
+		handle, kind := openLive(t)
+		skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+		rival := openRival(t, kind)
+		aborted := make(chan struct{}, 1)
+		// started 在版本 3 的第一条语句执行之后收到信号。
+		started := make(chan struct{}, 1)
+		slow := GoVersion{Track: TrackMain, Number: 3, Name: "slow", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
+			Run: func(c Context) error {
+				// 一直发语句，直到执行器取消这个版本的上下文。
+				deadline := time.Now().Add(30 * time.Second)
+				for time.Now().Before(deadline) {
+					var one int
+					if err := c.DB().Raw("SELECT 1").Scan(&one).Error; err != nil {
+						aborted <- struct{}{}
+						return err
+					}
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				return errors.New("等不到执行器取消这个版本")
+			}}
+		opts := liveOptions(handle)
+		opts.keepAlive = time.Second
+		assertLockLost(t, awaitRun(t, killLockDuringRun(t, handle, kind, rival, samplePlan(t, slow), opts, started)))
+		select {
+		case <-aborted:
+		default:
+			t.Errorf("正在执行的版本没有被取消")
+		}
+		// 主库轨道的版本 1、版本 2 已经完成；被打断的版本 3 没有版本行，后面的日志库轨道没有开始。
+		assertInterrupted(t, handle, kind, freshRows(kind)[1:])
+	})
+
+	t.Run("事务里正在执行的语句", func(t *testing.T) {
+		handle, kind := openLive(t)
+		skipSQLite(t, kind, "TestLiveSQLiteLockBetweenProcesses")
+		pool := livePool(t, handle)
+		pool.SetMaxOpenConns(2)
+		seed := GoVersion{Track: TrackMain, Number: 3, Name: "seed", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
+			Run: func(c Context) error {
+				return c.DB().Exec("INSERT INTO sample_tokens (id, " + liveKeyColumn(kind) + ") VALUES (1, 'k')").Error
+			}}
+		if err := Run(context.Background(), samplePlan(t, seed), handle, liveOptions(handle)); err != nil {
+			t.Fatalf("准备一个有一行数据的库失败: %v", err)
+		}
+		before := pooledSettings(t, pool, kind)
+
+		// 挡住迁移语句的会话：一个改了这一行、还没有提交的事务，它持有这一行的行锁。
+		rival := openRival(t, kind)
+		blocker, err := rival.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("开启事务失败: %v", err)
+		}
+		defer func() { _ = blocker.Rollback() }()
+		if _, err := blocker.ExecContext(context.Background(), "UPDATE sample_tokens SET name = 'blocker' WHERE id = 1"); err != nil {
+			t.Fatalf("改这一行失败: %v", err)
+		}
+
+		entered := make(chan struct{}, 1)
+		aborted := make(chan struct{}, 1)
+		slow := GoVersion{Track: TrackMain, Number: 4, Name: "slow", Kind: KindDataTx, RollbackSafe: RollbackSafeYes,
+			Run: func(c Context) error {
+				// 这个版本的事务里先写入一行，再执行一条被挡住的语句：事务回滚时这一行也不留下。
+				if err := c.DB().Exec("INSERT INTO sample_tokens (id, " + liveKeyColumn(kind) + ") VALUES (2, 'k')").Error; err != nil {
+					return err
+				}
+				entered <- struct{}{}
+				if err := c.DB().Exec("UPDATE sample_tokens SET name = 'migrated' WHERE id = 1").Error; err != nil {
+					aborted <- struct{}{}
+					return err
+				}
+				return nil
+			}}
+		opts := liveOptions(handle)
+		opts.keepAlive = time.Second
+		done := killLockDuringRun(t, handle, kind, rival, samplePlan(t, seed, slow), opts, entered)
+		select {
+		case <-aborted:
+		case <-time.After(5 * time.Second):
+			// 正在执行的语句不随取消停止的数据库上（达梦），被挡住的语句要等挡住它的事务结束才返回。
+			_ = blocker.Rollback()
+		}
+		assertLockLost(t, awaitRun(t, done))
+		if err := blocker.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Fatalf("结束挡住迁移语句的事务失败: %v", err)
+		}
+		// 执行迁移语句的连接回到了连接池，上面的设置与迁移之前相同。
+		if after := pooledSettings(t, pool, kind); !slices.Equal(before, after) {
+			t.Errorf("迁移被打断之后连接上的设置没有复原：迁移前 %q，迁移后 %q", before, after)
+		}
+		assertInterrupted(t, handle, kind, append(freshRows(kind), "main:3:seed:1"))
+		// 这个版本的事务已经回滚：它写入的行与它对已有行的改动都不留下。
+		conn := liveConn(t, pool)
+		if got, want := liveTokenIDs(t, conn), []string{"1"}; !slices.Equal(got, want) {
+			t.Errorf("被打断的版本事务里写入的行留了下来：sample_tokens 的行 = %v, want %v", got, want)
+		}
+		if got := liveString(t, conn, "SELECT COALESCE(name, '') FROM sample_tokens WHERE id = 1"); got != "" {
+			t.Errorf("被打断的版本事务对已有行的改动留了下来：sample_tokens 里 id 为 1 的行 name = %q, want 空串", got)
+		}
+	})
+}
+
+// assertInterrupted 核对被打断的迁移留下的版本行与 want 相同，并且执行迁移语句的连接已经回到了连接池。
+func assertInterrupted(t *testing.T, handle *dbstore.Handle, kind dialect.Kind, want []string) {
+	t.Helper()
+	pool := livePool(t, handle)
+	if inUse := pool.Stats().InUse; inUse != 0 {
+		t.Errorf("迁移结束之后连接池里还有 %d 条在用的连接", inUse)
+	}
+	if got := liveRows(t, liveConn(t, pool), kind); !slices.Equal(got, want) {
 		t.Errorf("版本行 = %v, want %v", got, want)
 	}
 }

@@ -3,6 +3,7 @@ package dbschema
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
@@ -44,9 +45,10 @@ func (p *workPool) GetDBConn() (*sql.DB, error) {
 }
 
 // BeginTx 在这条连接上开始一个事务，作为句柄上的 Transaction 的事务；事务的连接池是 txPool。返回类型是
-// dbstore.ConnPool（等同 GORM 的连接池接口），GORM 因此把它交给 Transaction 的回调里的句柄。
-func (p *workPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (dbstore.ConnPool, error) {
-	tx, err := p.Conn.BeginTx(ctx, opts)
+// dbstore.ConnPool（等同 GORM 的连接池接口），GORM 因此把它交给 Transaction 的回调里的句柄。事务不带句柄的
+// 上下文开始，理由与 beginTx 相同。
+func (p *workPool) BeginTx(_ context.Context, opts *sql.TxOptions) (dbstore.ConnPool, error) {
+	tx, err := p.Conn.BeginTx(context.Background(), opts)
 	if err != nil {
 		return nil, err
 	}
@@ -102,11 +104,16 @@ func (r *migrationRun) autocommitUnit() *unit {
 	return &unit{ex: r.work, q: r.work, finish: func(bool) error { return nil }}
 }
 
-// beginTx 在执行迁移语句的连接上开始一个事务，作为提交单元。PostgreSQL 与金仓在事务里用 SET LOCAL
-// lock_timeout 设置等锁上限，openGauss 没有 lock_timeout，用 SET LOCAL statement_timeout（它同时也是每一条
-// 迁移语句的执行时限）；事务结束时设置随之失效。
+// beginTx 在执行迁移语句的连接上开始一个事务，作为提交单元。事务不带执行器的上下文开始，执行器的上下文只
+// 作用于事务里的语句：迁移锁丢失时正在执行的语句随取消而停止，事务由执行器在语句返回之后回滚，再在这条连接
+// 上复原设置。事务若带着执行器的上下文开始，database/sql 会在上下文被取消时自行回滚事务，与执行器的回滚抢
+// 同一条连接：执行器的回滚看到事务已经结束而什么都不发，收尾随即在连接上复原设置，而 database/sql 的回滚
+// 还没有发完，PostgreSQL 系的连接仍处在被终止的事务里，复原的语句随之失败。
+//
+// PostgreSQL 与金仓在事务里用 SET LOCAL lock_timeout 设置等锁上限，openGauss 没有 lock_timeout，用 SET LOCAL
+// statement_timeout（它同时也是每一条迁移语句的执行时限）；事务结束时设置随之失效。
 func (r *migrationRun) beginTx() (*unit, error) {
-	tx, err := r.work.BeginTx(r.runCtx, nil)
+	tx, err := r.work.BeginTx(context.Background(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("在执行迁移语句的连接上开始事务失败: %w", err)
 	}
@@ -125,10 +132,16 @@ func (r *migrationRun) beginTx() (*unit, error) {
 			return tx.Commit()
 		}
 		err := tx.Rollback()
-		if err != nil && !errors.Is(err, sql.ErrTxDone) {
+		switch {
+		case err == nil, errors.Is(err, sql.ErrTxDone), errors.Is(err, driver.ErrBadConn):
+			// 事务已经结束：提交失败之后 database/sql 不再接受回滚；驱动报告连接不可再用时事务随连接一起
+			// 结束，这条连接已经被 database/sql 丢弃。
+			return nil
+		default:
+			// 事务可能还开在这条连接上：这条连接不回到连接池。
+			r.discardWork()
 			return fmt.Errorf("回滚事务失败: %w", err)
 		}
-		return nil
 	}}, nil
 }
 

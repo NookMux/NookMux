@@ -620,7 +620,7 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) er
 	if transactional {
 		var err error
 		if u, err = r.beginTx(); err != nil {
-			return err
+			return r.statementFailure(track, v, 0, "", err, "")
 		}
 	}
 	committed := false
@@ -646,7 +646,7 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) er
 		}
 	}
 	if err := insertRow(r.runCtx, u.ex, r.kind, track, versionRow(v, started)); err != nil {
-		return err
+		return r.statementFailure(track, v, 0, "", err, stop())
 	}
 	if transactional {
 		if err := u.finish(true); err != nil {
@@ -668,7 +668,7 @@ func (r *migrationRun) applyGo(track Track, v Version, started time.Time) error 
 		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
 	if err := insertRow(r.runCtx, r.work, r.kind, track, versionRow(v, started)); err != nil {
-		return err
+		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
 	return nil
 }
@@ -685,7 +685,7 @@ func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) er
 	} else {
 		var err error
 		if u, err = r.beginTx(); err != nil {
-			return err
+			return r.statementFailure(track, v, 0, "", err, "")
 		}
 	}
 	committed := false
@@ -706,7 +706,7 @@ func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) er
 		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
 	if err := insertRow(r.runCtx, u.ex, r.kind, track, versionRow(v, started)); err != nil {
-		return err
+		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
 	if err := u.finish(true); err != nil {
 		return r.statementFailure(track, v, 0, "", err, blocker)
@@ -716,8 +716,8 @@ func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) er
 }
 
 // statementFailure 把执行一个版本时的出错归类：迁移锁丢失、迁移语句等锁到期，或者带位置信息的普通错误。
-// index 是出错语句在脚本里的序号，text 是它的文本，Go 迁移上两者为空；blocker 是执行期间查到的挡住迁移
-// 语句的会话，没有查到时为空串。
+// index 是出错语句在脚本里的序号，text 是它的文本；Go 迁移上、开始版本的事务与写入版本行出错时两者为空。
+// blocker 是执行期间查到的挡住迁移语句的会话，没有查到时为空串。
 func (r *migrationRun) statementFailure(track Track, v Version, index int, text string, err error, blocker string) error {
 	where := fmt.Sprintf("%s 轨道的版本 %d（%s）", track, v.Number, v.Name)
 	if index > 0 {
