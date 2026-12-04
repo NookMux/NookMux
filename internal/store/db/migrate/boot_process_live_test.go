@@ -303,10 +303,12 @@ func (c *bootChild) snapshot() []bootChildLine {
 	return slices.Clone(c.lines)
 }
 
-// done 报告子进程是否已经结束；已经结束时它的输出已经全部读到。
+// done 报告子进程是否已经结束，可以重复调用；已经结束时它的输出已经全部读到。退出状态留在 exited 里，
+// 之后调用 wait 与 awaitLine 的调用方照常取到它。
 func (c *bootChild) done() bool {
 	select {
-	case <-c.exited:
+	case err := <-c.exited:
+		c.exited <- err
 		return true
 	default:
 		return false
