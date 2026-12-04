@@ -24,6 +24,12 @@ func (s pgOwnedSequence) name() string {
 	return s.SchemaName + "." + s.SequenceName
 }
 
+// quotedName 给出序列在语句里的限定名：模式名与序列名各自加双引号后用句点连接，名字里有空格、大写字母或双引号时
+// 也指向这个序列。
+func (s pgOwnedSequence) quotedName() string {
+	return quotePostgresIdentifier(s.SchemaName) + "." + quotePostgresIdentifier(s.SequenceName)
+}
+
 // owner 给出拥有这个序列的表与列的限定名：表所在的模式名、表名加列名。
 func (s pgOwnedSequence) owner() string {
 	return s.SchemaName + "." + s.TableName + "." + s.ColumnName
@@ -95,7 +101,7 @@ func resetOnePostgresOwnedSequence(db *gorm.DB, seq pgOwnedSequence) error {
 		setTo = maxVal
 		isCalled = true
 	}
-	return db.Exec("SELECT setval(?::regclass, ?, ?)", seq.name(), setTo, isCalled).Error
+	return db.Exec("SELECT setval(?::regclass, ?, ?)", seq.quotedName(), setTo, isCalled).Error
 }
 
 // maxPostgresIntColumn 读出 schema 模式里 table 表 column 列的最大值；这一列没有数据时 hasValue 为 false。

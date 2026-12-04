@@ -19,6 +19,8 @@ import (
 //   - 列出并重置的只有应用表名清单 appTables 里在连接的当前模式中存在的表所拥有的序列，当前模式里不属于本应用的表
 //     既不读取也不改动，别的模式里的序列不动（TestListPostgresOwnedSequencesListsGivenTablesOfSchema、
 //     TestResetPostgresOwnedSequencesSetsSequencesToColumnMax）；
+//   - 取最大值的查询与设置序列的语句里，限定名由模式名、表名与序列名各自加双引号拼成
+//     （TestResetOnePostgresOwnedSequenceQuotesIdentifiers）；
 //   - 连接的当前模式为空时返回错误，不设置任何序列（TestResetPostgresOwnedSequencesRejectsEmptyCurrentSchema）；
 //   - 迁移作业里的这一步（resetPGFamilyTargetSequences）只对 PostgreSQL 系执行，出错时返回的错误与迁移记录里的信息
 //     写明出错的序列与原因（TestResetPGFamilyTargetSequencesRunsOnlyOnPostgreSQLFamily、
@@ -45,7 +47,8 @@ type sequenceRecorder struct {
 // openSequenceTestDB 打开一个内存 SQLite 库充当 PostgreSQL 系的迁移目标库，currentSchema 是这个连接的当前模式（nil
 // 表示当前模式为空）；返回连接与记下下发语句的 sequenceRecorder。连接上的两条 PostgreSQL 语句换成 SQLite 能执行的
 // 写法：SELECT current_schema() 返回 currentSchema（SQLite 没有这个函数），SELECT setval(?::regclass, ?, ?) 不执行。
-// 其余语句原样执行：列出序列的查询读 seedSequenceCatalog 建出的目录表，取最大值的查询读库里的表。
+// 其余语句原样执行：列出序列的查询读 seedSequenceCatalog 建出的目录表，取最大值的查询读库里的表。连接池只留一条
+// 连接，用例经 ATTACH 挂上的模式在之后的语句里可见。
 func openSequenceTestDB(t *testing.T, currentSchema any) (*gorm.DB, *sequenceRecorder) {
 	t.Helper()
 
@@ -60,6 +63,11 @@ func openSequenceTestDB(t *testing.T, currentSchema any) (*gorm.DB, *sequenceRec
 			_ = sqlDB.Close()
 		}
 	})
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("取出 SQLite 的连接池失败: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
 
 	rec := &sequenceRecorder{}
 	shim := func(tx *gorm.DB) {
@@ -324,9 +332,43 @@ func TestResetPostgresOwnedSequencesSetsSequencesToColumnMax(t *testing.T) {
 		`SELECT MAX("id") AS max_val FROM "main"."users"`,
 	)
 	requireSetvalCalls(t, got,
-		setvalCall{Name: "main.tokens_id_seq", Value: 1, IsCalled: false},
-		setvalCall{Name: "main.users_id_seq", Value: 7, IsCalled: true},
+		setvalCall{Name: `"main"."tokens_id_seq"`, Value: 1, IsCalled: false},
+		setvalCall{Name: `"main"."users_id_seq"`, Value: 7, IsCalled: true},
 	)
+}
+
+// TestResetOnePostgresOwnedSequenceQuotesIdentifiers 模式名、表名与序列名都需要双引号时（含空格、大写字母与双引号）
+// 序列照常重置：取最大值的查询与设置序列的语句里，限定名由各部分各自加双引号拼成，名字里的双引号写成两个。
+func TestResetOnePostgresOwnedSequenceQuotesIdentifiers(t *testing.T) {
+	const (
+		schema = `Mixed "Schema`
+		table  = `Mixed "Table`
+	)
+	db, issued := openSequenceTestDB(t, schema)
+	execSequenceTestDB(t, db,
+		`ATTACH DATABASE ':memory:' AS "Mixed ""Schema"`,
+		`CREATE TABLE "Mixed ""Schema"."Mixed ""Table" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)`,
+		`INSERT INTO "Mixed ""Schema"."Mixed ""Table" (id, name) VALUES (3, 'a'), (700, 'b')`,
+	)
+	seedSequenceCatalog(t, db,
+		pgOwnedSequence{SchemaName: schema, SequenceName: `Mixed "Seq`, TableName: table, ColumnName: "id"},
+	)
+	issued.takeIssued()
+
+	seqs, err := listPostgresOwnedSequences(db, schema, []string{table})
+	if err != nil {
+		t.Fatalf("列出模式 %s 里表 %s 的序列失败: %v", schema, table, err)
+	}
+	if len(seqs) != 1 {
+		t.Fatalf("列出的序列 = %v，want 1 个", seqs)
+	}
+	if err := resetOnePostgresOwnedSequence(db, seqs[0]); err != nil {
+		t.Fatalf("重置序列失败: %v", err)
+	}
+
+	got := issued.takeIssued()
+	requireMaxStatements(t, got, `SELECT MAX("id") AS max_val FROM "Mixed ""Schema"."Mixed ""Table"`)
+	requireSetvalCalls(t, got, setvalCall{Name: `"Mixed ""Schema"."Mixed ""Seq"`, Value: 700, IsCalled: true})
 }
 
 // TestResetPostgresOwnedSequencesRejectsEmptyCurrentSchema 连接的当前模式为空时返回写明原因的错误，不读取任何表，
