@@ -151,7 +151,7 @@ func appendMigrateLog(job migrateJobRecorder, key string, args ...map[string]any
 
 // resetPGFamilyTargetSequences 对 PostgreSQL 系（PostgreSQL、openGauss、金仓）的目标库执行自增序列重置：这些库的序列
 // 不随显式主键插值前进，拷贝迁移后必须修复，否则迁移完成后首次自增写入主键冲突；MySQL AUTO_INCREMENT 与 DM IDENTITY
-// 自动跟随显式插值，无需处理。重置的是目标库连接的当前模式里各表所拥有的序列（见 resetPostgresOwnedSequences），
+// 自动跟随显式插值，无需处理。重置的是目标库连接的当前模式里属于本应用的表所拥有的序列（见 resetPostgresOwnedSequences），
 // 目标主库与独立的目标日志库各按自己连接的当前模式重置。这一步出错时返回的错误写明出错的序列与原因。预迁移与
 // 同类型迁移两条链路共用本实现。
 func resetPGFamilyTargetSequences(job migrateJobRecorder, targetType string, mainDB *gorm.DB, logDB *gorm.DB, logDBNeedClose bool, includeLogs bool) error {

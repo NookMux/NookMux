@@ -3,6 +3,7 @@ package dbmigrate
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,18 +15,38 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// 本文件不连数据库，固定 PostgreSQL 系目标库的自增序列重置：列出的只有给定模式里的表所拥有的序列，每个序列重置到对应列
-// 的最大值，当前模式为空时返回错误；迁移作业里的这一步（resetPGFamilyTargetSequences）只对 PostgreSQL 系执行，出错时返回
-// 的错误与迁移记录里的信息写明出错的序列与原因。PostgreSQL 系的连接用内存 SQLite 库充当，见 openSequenceTestDB。
+// 本文件不连数据库，固定迁移作业末尾修复 PostgreSQL 系目标库自增序列的行为（resetPostgresOwnedSequences）：
+//   - 列出并重置的只有应用表名清单 appTables 里在连接的当前模式中存在的表所拥有的序列，当前模式里不属于本应用的表
+//     既不读取也不改动，别的模式里的序列不动（TestListPostgresOwnedSequencesListsGivenTablesOfSchema、
+//     TestResetPostgresOwnedSequencesSetsSequencesToColumnMax）；
+//   - 连接的当前模式为空时返回错误，不设置任何序列（TestResetPostgresOwnedSequencesRejectsEmptyCurrentSchema）；
+//   - 迁移作业里的这一步（resetPGFamilyTargetSequences）只对 PostgreSQL 系执行，出错时返回的错误与迁移记录里的信息
+//     写明出错的序列与原因（TestResetPGFamilyTargetSequencesRunsOnlyOnPostgreSQLFamily、
+//     TestResetPGFamilyTargetSequencesReportsFailures）。
+//
+// PostgreSQL 系的连接用内存 SQLite 库充当，见 openSequenceTestDB。
 
 // sequenceTestDBSeq 给每个充当 PostgreSQL 系目标库的内存 SQLite 库一个不同的名字。
 var sequenceTestDBSeq atomic.Int64
 
-// openSequenceTestDB 打开一个内存 SQLite 库充当 PostgreSQL 系的迁移目标库。连接上的两条 PostgreSQL 语句换成 SQLite 能
-// 执行的写法：SELECT current_schema() 返回 currentSchema（nil 表示当前模式为空，SQLite 没有这个函数），
-// SELECT setval(?::regclass, ?, ?) 的三个实参原样记进表 setval_calls(name, value, is_called)。其余语句原样执行：列出
-// 序列的查询读 seedSequenceCatalog 建出的目录表，取最大值的查询读库里的表。
-func openSequenceTestDB(t *testing.T, currentSchema any) *gorm.DB {
+// issuedStatement 是在充当 PostgreSQL 系目标库的连接上下发的一条原生语句：语句文本（占位符未代入）与绑定参数。
+type issuedStatement struct {
+	SQL  string
+	Vars []any
+}
+
+// sequenceRecorder 按先后记下一个充当 PostgreSQL 系目标库的连接上下发的原生语句（issuedStatement），记的是替代写法
+// 生效之前的语句。
+type sequenceRecorder struct {
+	issued    []issuedStatement
+	setvalErr error
+}
+
+// openSequenceTestDB 打开一个内存 SQLite 库充当 PostgreSQL 系的迁移目标库，currentSchema 是这个连接的当前模式（nil
+// 表示当前模式为空）；返回连接与记下下发语句的 sequenceRecorder。连接上的两条 PostgreSQL 语句换成 SQLite 能执行的
+// 写法：SELECT current_schema() 返回 currentSchema（SQLite 没有这个函数），SELECT setval(?::regclass, ?, ?) 不执行。
+// 其余语句原样执行：列出序列的查询读 seedSequenceCatalog 建出的目录表，取最大值的查询读库里的表。
+func openSequenceTestDB(t *testing.T, currentSchema any) (*gorm.DB, *sequenceRecorder) {
 	t.Helper()
 
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:sequence-test-%d?mode=memory&cache=shared", sequenceTestDBSeq.Add(1))), &gorm.Config{
@@ -39,11 +60,10 @@ func openSequenceTestDB(t *testing.T, currentSchema any) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	if err := db.Exec("CREATE TABLE setval_calls (name TEXT NOT NULL, value INTEGER NOT NULL, is_called INTEGER NOT NULL)").Error; err != nil {
-		t.Fatalf("建出记录 setval 的表失败: %v", err)
-	}
 
+	rec := &sequenceRecorder{}
 	shim := func(tx *gorm.DB) {
+		rec.issued = append(rec.issued, issuedStatement{SQL: tx.Statement.SQL.String(), Vars: slices.Clone(tx.Statement.Vars)})
 		switch sql := tx.Statement.SQL.String(); {
 		case strings.Contains(sql, "current_schema()"):
 			tx.Statement.SQL.Reset()
@@ -51,7 +71,12 @@ func openSequenceTestDB(t *testing.T, currentSchema any) *gorm.DB {
 			tx.Statement.Vars = []any{currentSchema}
 		case strings.HasPrefix(sql, "SELECT setval("):
 			tx.Statement.SQL.Reset()
-			tx.Statement.SQL.WriteString("INSERT INTO setval_calls (name, value, is_called) VALUES (?, ?, ?)")
+			tx.Statement.SQL.WriteString("SELECT 1")
+			tx.Statement.Vars = nil
+			if rec.setvalErr != nil {
+				_ = tx.AddError(rec.setvalErr)
+				rec.setvalErr = nil
+			}
 		}
 	}
 	// 取当前模式与取最大值经 Row 执行，设置序列经 Raw 执行：两条回调链各登记一次。
@@ -62,11 +87,110 @@ func openSequenceTestDB(t *testing.T, currentSchema any) *gorm.DB {
 	if err := db.Callback().Raw().Before("gorm:raw").Register(name, shim); err != nil {
 		t.Fatalf("登记设置序列的替代写法失败: %v", err)
 	}
-	return db
+	return db, rec
+}
+
+// takeIssued 返回到目前为止下发的原生语句，并清空记录。
+func (r *sequenceRecorder) takeIssued() []issuedStatement {
+	issued := r.issued
+	r.issued = nil
+	return issued
+}
+
+// failNextSetval 让下一条设置序列的语句以 errTargetFault 失败。
+func (r *sequenceRecorder) failNextSetval() {
+	r.setvalErr = errTargetFault
+}
+
+// setvalCallText 是设置序列的语句文本，三个占位符依次绑定序列的限定名、设置成的值与序列是否已经取过值。
+const setvalCallText = "SELECT setval(?::regclass, ?, ?)"
+
+// setvalCall 是一次设置序列的调用：序列的限定名、设置成的值，以及序列是否已经取过值。
+type setvalCall struct {
+	Name     string
+	Value    int64
+	IsCalled bool
+}
+
+// setvalCalls 按先后给出 issued 里设置序列的调用。
+func setvalCalls(t *testing.T, issued []issuedStatement) []setvalCall {
+	t.Helper()
+
+	var calls []setvalCall
+	for _, stmt := range issued {
+		if !strings.HasPrefix(stmt.SQL, "SELECT setval(") {
+			continue
+		}
+		if stmt.SQL != setvalCallText || len(stmt.Vars) != 3 {
+			t.Fatalf("设置序列的语句 = %q，绑定参数 = %v，want 语句 %q 与三个绑定参数", stmt.SQL, stmt.Vars, setvalCallText)
+		}
+		name, _ := stmt.Vars[0].(string)
+		value, valueOK := stmt.Vars[1].(int64)
+		isCalled, isCalledOK := stmt.Vars[2].(bool)
+		if !valueOK || !isCalledOK {
+			t.Fatalf("设置序列 %s 的绑定参数 = %v，want 限定名、int64 的值与是否取过值", name, stmt.Vars)
+		}
+		calls = append(calls, setvalCall{Name: name, Value: value, IsCalled: isCalled})
+	}
+	return calls
+}
+
+// requireSetvalCalls 断言 issued 里设置序列的调用与 want 逐项相同。
+func requireSetvalCalls(t *testing.T, issued []issuedStatement, want ...setvalCall) {
+	t.Helper()
+
+	calls := setvalCalls(t, issued)
+	if !slices.Equal(calls, want) {
+		t.Errorf("设置序列的调用 = %v，want %v", calls, want)
+	}
+}
+
+// maxStatements 按先后给出 issued 里取最大值的语句文本。
+func maxStatements(issued []issuedStatement) []string {
+	var stmts []string
+	for _, stmt := range issued {
+		if strings.HasPrefix(stmt.SQL, "SELECT MAX(") {
+			stmts = append(stmts, stmt.SQL)
+		}
+	}
+	return stmts
+}
+
+// requireMaxStatements 断言 issued 里取最大值的语句与 want 逐条相同。
+func requireMaxStatements(t *testing.T, issued []issuedStatement, want ...string) {
+	t.Helper()
+
+	if got := maxStatements(issued); !slices.Equal(got, want) {
+		t.Errorf("取最大值的语句 = %q，want %q", got, want)
+	}
+}
+
+// requireListTables 断言 issued 里列出序列的语句（读 pg_depend 的那一条）只有一条，绑定的参数依次是模式 schema 与
+// 清单上的表 tables。
+func requireListTables(t *testing.T, issued []issuedStatement, schema string, tables ...string) {
+	t.Helper()
+
+	var lists []issuedStatement
+	for _, stmt := range issued {
+		if strings.Contains(stmt.SQL, "pg_depend") {
+			lists = append(lists, stmt)
+		}
+	}
+	if len(lists) != 1 {
+		t.Fatalf("列出序列的语句 = %v，want 1 条", lists)
+	}
+	want := make([]any, 0, len(tables)+1)
+	want = append(want, schema)
+	for _, table := range tables {
+		want = append(want, table)
+	}
+	if !slices.Equal(lists[0].Vars, want) {
+		t.Errorf("列出序列的语句绑定的参数 = %v，want 模式 %s 与清单上的表 %v", lists[0].Vars, schema, tables)
+	}
 }
 
 // seedSequenceCatalog 在 db 所连的 SQLite 库里建出列出序列的查询要读的四张目录表（pg_class、pg_namespace、pg_depend、
-// pg_attribute），并给 seqs 里的每个序列写入它的行：序列与拥有它的表各是一行 pg_class，它们所在的模式各是一行
+// pg_attribute），并给 seqs 里的每个序列写入它的行：序列与拥有它的表各是一行 pg_class，它们所在的模式是一行
 // pg_namespace，序列对表列的拥有关系是一行 pg_depend，列是一行 pg_attribute。
 func seedSequenceCatalog(t *testing.T, db *gorm.DB, seqs ...pgOwnedSequence) {
 	t.Helper()
@@ -94,31 +218,12 @@ func seedSequenceCatalog(t *testing.T, db *gorm.DB, seqs ...pgOwnedSequence) {
 		return oid
 	}
 	for _, seq := range seqs {
-		sequenceSchema := insert("pg_namespace", "(nspname) VALUES (?)", seq.SchemaName)
-		sequence := insert("pg_class", "(relname, relnamespace, relkind) VALUES (?, ?, 'S')", seq.SequenceName, sequenceSchema)
-		tableSchema := insert("pg_namespace", "(nspname) VALUES (?)", seq.TableSchema)
-		table := insert("pg_class", "(relname, relnamespace, relkind) VALUES (?, ?, 'r')", seq.TableName, tableSchema)
+		schema := insert("pg_namespace", "(nspname) VALUES (?)", seq.SchemaName)
+		sequence := insert("pg_class", "(relname, relnamespace, relkind) VALUES (?, ?, 'S')", seq.SequenceName, schema)
+		table := insert("pg_class", "(relname, relnamespace, relkind) VALUES (?, ?, 'r')", seq.TableName, schema)
 		insert("pg_depend", "(objid, refobjid, refobjsubid, deptype) VALUES (?, ?, 1, 'a')", sequence, table)
 		insert("pg_attribute", "(attrelid, attnum, attname) VALUES (?, 1, ?)", table, seq.ColumnName)
 	}
-}
-
-// setvalCall 是一次设置序列的调用：序列的限定名、设置成的值，以及序列是否已经取过值。
-type setvalCall struct {
-	Name     string `gorm:"column:name"`
-	Value    int64  `gorm:"column:value"`
-	IsCalled bool   `gorm:"column:is_called"`
-}
-
-// recordedSetvalCalls 按先后读出 db 所连的库上设置序列的调用。
-func recordedSetvalCalls(t *testing.T, db *gorm.DB) []setvalCall {
-	t.Helper()
-
-	var calls []setvalCall
-	if err := db.Raw("SELECT name, value, is_called FROM setval_calls ORDER BY rowid").Scan(&calls).Error; err != nil {
-		t.Fatalf("读出设置序列的调用失败: %v", err)
-	}
-	return calls
 }
 
 // execSequenceTestDB 在 db 所连的库上依次执行 statements。
@@ -154,49 +259,55 @@ func requireSequenceList(t *testing.T, seqs []pgOwnedSequence, want ...pgOwnedSe
 	}
 }
 
-// TestListPostgresOwnedSequencesListsTablesOfSchema 列出序列的查询只给出给定模式里的表所拥有的序列：表在别的模式里的
-// 序列不列出，哪怕序列本身在给定的模式里；序列在别的模式里而表在给定的模式里的照常列出。库里没有序列的目录表时
-// 查询出错。
-func TestListPostgresOwnedSequencesListsTablesOfSchema(t *testing.T) {
-	db := openSequenceTestDB(t, "main")
+// TestListPostgresOwnedSequencesListsGivenTablesOfSchema 列出序列的查询只给出给定模式里清单上的表所拥有的序列：表在
+// 别的模式里的序列不列出（表名与清单上的表相同也不列出），表在给定的模式里而表名不在清单上的也不列出；查询绑定的
+// 模式与表名就是给定的那一些。库里没有序列的目录表时查询出错。
+func TestListPostgresOwnedSequencesListsGivenTablesOfSchema(t *testing.T) {
+	db, issued := openSequenceTestDB(t, "main")
 	seedSequenceCatalog(t, db,
-		pgOwnedSequence{SchemaName: "public", SequenceName: "b_seq", TableSchema: "public", TableName: "b", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "other", SequenceName: "z_seq", TableSchema: "other", TableName: "z", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "public", SequenceName: "a_seq", TableSchema: "public", TableName: "a", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "other", SequenceName: "y_seq", TableSchema: "public", TableName: "y", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "public", SequenceName: "x_seq", TableSchema: "other", TableName: "x", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "public", SequenceName: "b_seq", TableName: "b", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "other", SequenceName: "z_seq", TableName: "z", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "other", SequenceName: "a_seq", TableName: "a", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "public", SequenceName: "a_seq", TableName: "a", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "public", SequenceName: "stranger_seq", TableName: "stranger_table", ColumnName: "id"},
 	)
+	issued.takeIssued()
 
-	seqs, err := listPostgresOwnedSequences(db, "public")
+	seqs, err := listPostgresOwnedSequences(db, "public", []string{"a", "b"})
 
 	if err != nil {
-		t.Fatalf("列出模式 public 里的序列失败: %v", err)
+		t.Fatalf("列出模式 public 里清单上的表的序列失败: %v", err)
 	}
 	requireSequenceList(t, seqs,
-		pgOwnedSequence{SchemaName: "other", SequenceName: "y_seq", TableSchema: "public", TableName: "y", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "public", SequenceName: "a_seq", TableSchema: "public", TableName: "a", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "public", SequenceName: "b_seq", TableSchema: "public", TableName: "b", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "public", SequenceName: "a_seq", TableName: "a", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "public", SequenceName: "b_seq", TableName: "b", ColumnName: "id"},
 	)
+	requireListTables(t, issued.takeIssued(), "public", "a", "b")
 
-	if _, err := listPostgresOwnedSequences(openSequenceTestDB(t, "main"), "public"); err == nil {
+	db, _ = openSequenceTestDB(t, "main")
+	if _, err := listPostgresOwnedSequences(db, "public", []string{"a"}); err == nil {
 		t.Error("列不出序列时应返回错误")
 	}
 }
 
-// TestResetPostgresOwnedSequencesSetsSequencesToColumnMax 当前模式里的每个序列都重置到对应列的最大值，列里没有数据时
-// 序列回到尚未取值的初始状态；表在别的模式里的序列不动，取它的最大值会出错的表也不去读。
+// TestResetPostgresOwnedSequencesSetsSequencesToColumnMax 迁移作业的序列重置只处理应用表名清单 appTables 里在当前模式中
+// 存在的表，清单就是列出序列的查询绑定的表：清单上的表 users（主键 3、7、5）的序列重置到列的最大值，清单上的空表
+// tokens 的序列回到尚未取值的初始状态。当前模式里不属于本应用的表（stranger_table）与别的模式里的表（other_rows）
+// 既不读取也不改动，它们在库里没有可读的表，读取会出错。
 func TestResetPostgresOwnedSequencesSetsSequencesToColumnMax(t *testing.T) {
-	db := openSequenceTestDB(t, "main")
+	db, issued := openSequenceTestDB(t, "main")
 	execSequenceTestDB(t, db,
 		"CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
 		"INSERT INTO users (id, name) VALUES (3, 'a'), (7, 'b'), (5, 'c')",
-		"CREATE TABLE empty_table (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
+		"CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
 	)
 	seedSequenceCatalog(t, db,
-		pgOwnedSequence{SchemaName: "main", SequenceName: "users_id_seq", TableSchema: "main", TableName: "users", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "main", SequenceName: "empty_table_id_seq", TableSchema: "main", TableName: "empty_table", ColumnName: "id"},
-		pgOwnedSequence{SchemaName: "main", SequenceName: "other_rows_id_seq", TableSchema: "other", TableName: "other_rows", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "main", SequenceName: "stranger_id_seq", TableName: "stranger_table", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "main", SequenceName: "tokens_id_seq", TableName: "tokens", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "main", SequenceName: "users_id_seq", TableName: "users", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "other", SequenceName: "other_rows_id_seq", TableName: "other_rows", ColumnName: "id"},
 	)
+	issued.takeIssued()
 
 	updated, err := resetPostgresOwnedSequences(db)
 
@@ -206,27 +317,26 @@ func TestResetPostgresOwnedSequencesSetsSequencesToColumnMax(t *testing.T) {
 	if updated != 2 {
 		t.Errorf("重置的序列数 = %d，want 2", updated)
 	}
-	want := []setvalCall{
-		{Name: "main.empty_table_id_seq", Value: 1, IsCalled: false},
-		{Name: "main.users_id_seq", Value: 7, IsCalled: true},
-	}
-	calls := recordedSetvalCalls(t, db)
-	if len(calls) != len(want) {
-		t.Fatalf("设置序列的调用 = %v，want %v", calls, want)
-	}
-	for i := range want {
-		if calls[i] != want[i] {
-			t.Errorf("第 %d 次设置序列 = %+v，want %+v", i+1, calls[i], want[i])
-		}
-	}
+	got := issued.takeIssued()
+	requireListTables(t, got, "main", appTables...)
+	requireMaxStatements(t, got,
+		`SELECT MAX("id") AS max_val FROM "main"."tokens"`,
+		`SELECT MAX("id") AS max_val FROM "main"."users"`,
+	)
+	requireSetvalCalls(t, got,
+		setvalCall{Name: "main.tokens_id_seq", Value: 1, IsCalled: false},
+		setvalCall{Name: "main.users_id_seq", Value: 7, IsCalled: true},
+	)
 }
 
-// TestResetPostgresOwnedSequencesRejectsEmptyCurrentSchema 连接的当前模式为空时返回写明原因的错误，不设置任何序列。
+// TestResetPostgresOwnedSequencesRejectsEmptyCurrentSchema 连接的当前模式为空时返回写明原因的错误，不读取任何表，
+// 不设置任何序列。
 func TestResetPostgresOwnedSequencesRejectsEmptyCurrentSchema(t *testing.T) {
-	db := openSequenceTestDB(t, nil)
+	db, issued := openSequenceTestDB(t, nil)
 	seedSequenceCatalog(t, db,
-		pgOwnedSequence{SchemaName: "main", SequenceName: "users_id_seq", TableSchema: "main", TableName: "users", ColumnName: "id"},
+		pgOwnedSequence{SchemaName: "main", SequenceName: "users_id_seq", TableName: "users", ColumnName: "id"},
 	)
+	issued.takeIssued()
 
 	updated, err := resetPostgresOwnedSequences(db)
 
@@ -236,9 +346,9 @@ func TestResetPostgresOwnedSequencesRejectsEmptyCurrentSchema(t *testing.T) {
 	if updated != 0 {
 		t.Errorf("当前模式为空时重置的序列数 = %d，want 0", updated)
 	}
-	if calls := recordedSetvalCalls(t, db); len(calls) != 0 {
-		t.Errorf("当前模式为空时不应设置序列，得到 %v", calls)
-	}
+	got := issued.takeIssued()
+	requireMaxStatements(t, got)
+	requireSetvalCalls(t, got)
 }
 
 // TestResetPGFamilyTargetSequencesRunsOnlyOnPostgreSQLFamily 目标库不属于 PostgreSQL 系时迁移作业里的这一步什么都不做：
@@ -284,38 +394,40 @@ func requireFailureText(t *testing.T, failure *i18n.Error, zhParts, enParts []st
 func TestResetPGFamilyTargetSequencesReportsFailures(t *testing.T) {
 	initGuardI18n(t)
 
-	// openFailingTarget 打开一个当前模式为 main 的目标库，库里有表 users（主键 3、7、5）与四个序列：main.missing_id_seq
-	// 的表 no_such_table 不存在，main.users_id_seq 属于 users，main.empty_table_id_seq 属于空表 empty_table，
-	// other.other_rows_id_seq 的表在别的模式里。
-	openTarget := func(t *testing.T) *gorm.DB {
+	// openTarget 打开一个当前模式为 main 的目标库：库里有应用表 users（主键 3、7、5）与空的应用表 channels；序列的
+	// 目录里有四个序列，按处理的先后依次是 main.channels_id_seq（属于 channels）、main.redemptions_id_seq（属于表
+	// redemptions，库里没有这张表，取最大值会出错）、main.users_id_seq（属于 users）与 other.other_rows_id_seq
+	// （表在别的模式里，不属于当前模式）。
+	openTarget := func(t *testing.T) (*gorm.DB, *sequenceRecorder) {
 		t.Helper()
 
-		db := openSequenceTestDB(t, "main")
+		db, issued := openSequenceTestDB(t, "main")
 		execSequenceTestDB(t, db,
 			"CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
 			"INSERT INTO users (id, name) VALUES (3, 'a'), (7, 'b'), (5, 'c')",
-			"CREATE TABLE empty_table (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
+			"CREATE TABLE channels (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
 		)
 		seedSequenceCatalog(t, db,
-			pgOwnedSequence{SchemaName: "main", SequenceName: "empty_table_id_seq", TableSchema: "main", TableName: "empty_table", ColumnName: "id"},
-			pgOwnedSequence{SchemaName: "main", SequenceName: "missing_id_seq", TableSchema: "main", TableName: "no_such_table", ColumnName: "id"},
-			pgOwnedSequence{SchemaName: "main", SequenceName: "users_id_seq", TableSchema: "main", TableName: "users", ColumnName: "id"},
-			pgOwnedSequence{SchemaName: "other", SequenceName: "other_rows_id_seq", TableSchema: "other", TableName: "other_rows", ColumnName: "id"},
+			pgOwnedSequence{SchemaName: "main", SequenceName: "channels_id_seq", TableName: "channels", ColumnName: "id"},
+			pgOwnedSequence{SchemaName: "main", SequenceName: "redemptions_id_seq", TableName: "redemptions", ColumnName: "id"},
+			pgOwnedSequence{SchemaName: "main", SequenceName: "users_id_seq", TableName: "users", ColumnName: "id"},
+			pgOwnedSequence{SchemaName: "other", SequenceName: "other_rows_id_seq", TableName: "other_rows", ColumnName: "id"},
 		)
-		return db
+		return db, issued
 	}
 
 	for _, c := range []struct {
-		name     string
-		open     func(t *testing.T) *gorm.DB
-		zhParts  []string
-		enParts  []string
-		cause    error
-		setvalOK bool
+		name    string
+		open    func(t *testing.T) (*gorm.DB, *sequenceRecorder)
+		zhParts []string
+		enParts []string
+		cause   error
 	}{
 		{
 			name: "当前模式为空",
-			open: func(t *testing.T) *gorm.DB { return openSequenceTestDB(t, nil) },
+			open: func(t *testing.T) (*gorm.DB, *sequenceRecorder) {
+				return openSequenceTestDB(t, nil)
+			},
 			zhParts: []string{
 				"修复 PostgreSQL 系（主库）自增序列失败：连接的 search_path 上没有存在的模式，当前模式为空",
 			},
@@ -326,7 +438,9 @@ func TestResetPGFamilyTargetSequencesReportsFailures(t *testing.T) {
 		},
 		{
 			name: "列不出序列",
-			open: func(t *testing.T) *gorm.DB { return openSequenceTestDB(t, "main") },
+			open: func(t *testing.T) (*gorm.DB, *sequenceRecorder) {
+				return openSequenceTestDB(t, "main")
+			},
 			zhParts: []string{
 				"修复 PostgreSQL 系（主库）自增序列失败：列出当前模式 main 里的自增序列失败：",
 				"no such table: pg_class",
@@ -339,41 +453,42 @@ func TestResetPGFamilyTargetSequencesReportsFailures(t *testing.T) {
 		},
 		{
 			name: "取不到最大值",
-			open: func(t *testing.T) *gorm.DB { return openTarget(t) },
+			open: openTarget,
 			zhParts: []string{
 				"修复 PostgreSQL 系（主库）自增序列失败：",
-				"重置自增序列 main.missing_id_seq（main.no_such_table.id）失败：",
-				"获取 main.no_such_table.id 最大值失败：",
-				"no such table: main.no_such_table",
+				"重置自增序列 main.redemptions_id_seq（main.redemptions.id）失败：",
+				"获取 main.redemptions.id 最大值失败：",
+				"no such table: main.redemptions",
 			},
 			enParts: []string{
 				"Failed to fix PostgreSQL-family sequences on main database",
-				"Failed to reset sequence main.missing_id_seq (main.no_such_table.id)",
-				"Failed to query max value for main.no_such_table.id",
-				"no such table: main.no_such_table",
+				"Failed to reset sequence main.redemptions_id_seq (main.redemptions.id)",
+				"Failed to query max value for main.redemptions.id",
+				"no such table: main.redemptions",
 			},
 		},
 		{
 			name: "设置序列失败",
-			open: func(t *testing.T) *gorm.DB {
-				db := openTarget(t)
-				failFirstStatementContaining(t, db, "INSERT INTO setval_calls")
-				return db
+			open: func(t *testing.T) (*gorm.DB, *sequenceRecorder) {
+				db, issued := openTarget(t)
+				issued.failNextSetval()
+				return db, issued
 			},
 			zhParts: []string{
-				"重置自增序列 main.empty_table_id_seq（main.empty_table.id）失败：" + errTargetFault.Error(),
+				"重置自增序列 main.channels_id_seq（main.channels.id）失败：" + errTargetFault.Error(),
 			},
 			enParts: []string{
-				"Failed to reset sequence main.empty_table_id_seq (main.empty_table.id): " + errTargetFault.Error(),
+				"Failed to reset sequence main.channels_id_seq (main.channels.id): " + errTargetFault.Error(),
 			},
 			cause: errTargetFault,
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			for _, targetType := range []string{infradb.DatabaseTypePostgreSQL, infradb.DatabaseTypeOpenGauss, infradb.DatabaseTypeKingbase} {
+				db, _ := c.open(t)
 				job := newDBPreMigrateJob("", infradb.DatabaseTypeSQLite, targetType, DBPreMigrateStartParams{IncludeLogs: true})
 
-				err := resetPGFamilyTargetSequences(job, targetType, c.open(t), nil, false, true)
+				err := resetPGFamilyTargetSequences(job, targetType, db, nil, false, true)
 
 				requireFailureText(t, requireI18nError(t, err, i18n.MsgDBMigrateFixPGSeqMainFail), c.zhParts, c.enParts)
 				if c.cause != nil && !errors.Is(err, c.cause) {
@@ -400,22 +515,22 @@ func TestResetPGFamilyTargetSequencesReportsFailures(t *testing.T) {
 	}
 
 	t.Run("出错的原因按作业的语言写进迁移记录", func(t *testing.T) {
-		db := openTarget(t)
+		db, _ := openTarget(t)
 		job := newDBSameTypeMigrateJob("", infradb.DatabaseTypePostgreSQL, DBSameTypeMigrateStartParams{Lang: i18n.LangEn})
 
 		err := resetPGFamilyTargetSequences(job, infradb.DatabaseTypePostgreSQL, db, nil, false, true)
 
 		job.markFailed(err)
-		if snap := job.snapshot(); snap.Error != i18n.ResolveError(i18n.LangEn, err, "") || !strings.Contains(snap.Error, "main.missing_id_seq") {
+		if snap := job.snapshot(); snap.Error != i18n.ResolveError(i18n.LangEn, err, "") || !strings.Contains(snap.Error, "main.redemptions_id_seq") {
 			t.Errorf("英文作业的迁移记录 = %q，want 英文的信息并写明出错的序列", snap.Error)
 		}
 	})
 
 	t.Run("独立的目标日志库出错", func(t *testing.T) {
-		mainDB := openSequenceTestDB(t, "main")
+		mainDB, _ := openSequenceTestDB(t, "main")
 		seedSequenceCatalog(t, mainDB)
-		logDB := openTarget(t)
-		failFirstStatementContaining(t, logDB, "INSERT INTO setval_calls")
+		logDB, logIssued := openTarget(t)
+		logIssued.failNextSetval()
 		job := newDBPreMigrateJob("", infradb.DatabaseTypeSQLite, infradb.DatabaseTypePostgreSQL, DBPreMigrateStartParams{IncludeLogs: true})
 
 		err := resetPGFamilyTargetSequences(job, infradb.DatabaseTypePostgreSQL, mainDB, logDB, true, true)
@@ -423,11 +538,11 @@ func TestResetPGFamilyTargetSequencesReportsFailures(t *testing.T) {
 		requireFailureText(t, requireI18nError(t, err, i18n.MsgDBMigrateFixPGSeqLogFail),
 			[]string{
 				"修复 PostgreSQL 系（日志库）自增序列失败：",
-				"重置自增序列 main.empty_table_id_seq（main.empty_table.id）失败：",
+				"重置自增序列 main.channels_id_seq（main.channels.id）失败：",
 			},
 			[]string{
 				"Failed to fix PostgreSQL-family sequences on log database",
-				"Failed to reset sequence main.empty_table_id_seq (main.empty_table.id)",
+				"Failed to reset sequence main.channels_id_seq (main.channels.id)",
 			})
 		if snap := job.snapshot(); !strings.Contains(strings.Join(snap.Logs, "\n"), "目标主库自增序列已修复：0 个") {
 			t.Errorf("目标主库的序列修复成功后应记日志，得到 %v", snap.Logs)
