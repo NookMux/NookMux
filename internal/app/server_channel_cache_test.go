@@ -122,12 +122,40 @@ func assertWarmChannelCacheReturnsReadError(t *testing.T) {
 	}
 }
 
-// assertWarmChannelCacheRebuildsAbilitiesAfterPanic 启用的渠道在分组下没有任何能力行时，缓存构建
-// panic；预热随即重建渠道能力表并再次构建，返回 nil，能力表与缓存都已就绪。
+// panicChannelCacheBuildOnce 让随后第一次渠道缓存构建在读能力表时以 injected 崩溃，之后的构建不受影响；
+// 返回的函数撤销注入，测试结束时也会撤销。
+func panicChannelCacheBuildOnce(t *testing.T, injected error) (stop func()) {
+	t.Helper()
+
+	var once atomic.Bool
+	queries := dbstore.DB.Callback().Query()
+	name := fmt.Sprintf("app_test:panic_channel_cache_build_%d", channelCacheFaultSequence.Add(1))
+	if err := queries.Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "abilities" && once.CompareAndSwap(false, true) {
+			panic(injected)
+		}
+	}); err != nil {
+		t.Fatalf("注册崩溃注入回调失败: %v", err)
+	}
+	var remove sync.Once
+	stop = func() {
+		remove.Do(func() {
+			if err := queries.Remove(name); err != nil {
+				t.Errorf("移除崩溃注入回调失败: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// assertWarmChannelCacheRebuildsAbilitiesAfterPanic 渠道缓存构建崩溃时，预热随即重建渠道能力表并再次构建，
+// 返回 nil，能力表与缓存都已就绪。
 func assertWarmChannelCacheRebuildsAbilitiesAfterPanic(t *testing.T) {
 	t.Helper()
 
 	channelID := seedEnabledChannel(t, "warm-channel")
+	panicChannelCacheBuildOnce(t, errors.New("注入的渠道缓存构建崩溃"))
 
 	if err := warmChannelCache(); err != nil {
 		t.Fatalf("缓存构建 panic 后预热渠道缓存: %v", err)
