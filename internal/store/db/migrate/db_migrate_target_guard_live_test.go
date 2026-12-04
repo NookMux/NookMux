@@ -868,7 +868,7 @@ func TestLiveSameTypeLogTargetInSeparateSchema(t *testing.T) {
 				t.Error("日志目标库就绪之后，日志连接的当前模式里没有日志表")
 			}
 			assertIndexesComplete(t, logTarget.DB, &logstore.Log{})
-			assertVersionRows(t, logTarget, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+			assertVersionRows(t, logTarget, dbschema.TrackLog, kind, freshRows(dbschema.TrackLog))
 			assertVersionRows(t, logTarget, dbschema.TrackMain, kind, nil)
 			for _, model := range mainDBModels() {
 				if _, isLog := model.(*logstore.Log); isLog {
@@ -959,7 +959,7 @@ func TestLivePremigrateLogTargetInSeparateSchema(t *testing.T) {
 		if rows := targetRows(t, targetHandle.DB, &logstore.Log{}); rows != 0 {
 			t.Errorf("Force=%t 时迁移结束后目标主库里的日志表应没有数据，行数 = %d（日志只写入日志连接的当前模式）", force, rows)
 		}
-		assertVersionRows(t, targetHandle, dbschema.TrackMain, kind, []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, targetHandle, dbschema.TrackMain, kind, freshRows(dbschema.TrackMain))
 		assertVersionRows(t, targetHandle, dbschema.TrackLog, kind, nil)
 
 		if !logHandle.Migrator().HasTable(&logstore.Log{}) {
@@ -968,7 +968,7 @@ func TestLivePremigrateLogTargetInSeparateSchema(t *testing.T) {
 		if rows := targetRows(t, logHandle.DB, &logstore.Log{}); rows != wantLogs {
 			t.Errorf("Force=%t 时迁移结束后日志连接的当前模式里 logs 的行数 = %d，want %d", force, rows, wantLogs)
 		}
-		assertVersionRows(t, logHandle, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+		assertVersionRows(t, logHandle, dbschema.TrackLog, kind, freshRows(dbschema.TrackLog))
 		assertVersionRows(t, logHandle, dbschema.TrackMain, kind, nil)
 		for _, model := range mainDBModels() {
 			if _, isLog := model.(*logstore.Log); isLog {

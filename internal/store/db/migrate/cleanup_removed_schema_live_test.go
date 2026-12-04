@@ -153,8 +153,7 @@ func TestLivePremigrateTargetOnLegacyTables(t *testing.T) {
 			t.Fatalf("旧表里没有数据的目标主库应通过空库检查并完成就绪，得到 %v", err)
 		}
 
-		assertVersionRows(t, target, dbschema.TrackMain, target.Kind(),
-			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		assertVersionRows(t, target, dbschema.TrackMain, target.Kind(), legacyRows(dbschema.TrackMain))
 		if target.Migrator().HasTable(legacyMinimaxVoicesTable) || !target.Migrator().HasTable(voicesTable) {
 			t.Errorf("对账迁移应把旧表 %s 改名为 %s", legacyMinimaxVoicesTable, voicesTable)
 		}
