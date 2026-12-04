@@ -1,11 +1,15 @@
 package dbmigrate
 
 import (
+	"context"
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/i18n"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/option"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
 )
@@ -33,22 +37,71 @@ func TestLiveBootCleansRemovedLegacySchema(t *testing.T) {
 	assertRemovedLegacySchemaCleaned(t)
 }
 
-// TestLivePremigrateTargetDropsRemovedQuotaDataColumns 数据库预迁移的目标库里 quota_data 带着
-// 经典数据看板的三列时，建图步骤（autoMigrateTargetMainSchema）把这三列删除，那一行的
-// 其余列原样保留。
-func TestLivePremigrateTargetDropsRemovedQuotaDataColumns(t *testing.T) {
-	storetest.Boot(t)
+// openLegacyQuotaDataTarget 打开当前库充当迁移的目标库，库里只有一张旧结构的 quota_data 表（带着经典数据看板的
+// 三列）；withRow 为 true 时表里有一行数据。
+func openLegacyQuotaDataTarget(t *testing.T, withRow bool) *dbstore.Handle {
+	t.Helper()
+
 	target := openMainHandleForSeeding(t)
-	handle := target.DB
-	if err := handle.AutoMigrate(&legacyCacheStatsQuotaData{}); err != nil {
+	storetest.DropAllTables(t, target.DB)
+	if err := target.AutoMigrate(&legacyCacheStatsQuotaData{}); err != nil {
 		t.Fatalf("建旧版本的 quota_data 表失败: %v", err)
 	}
-	insertLegacyQuotaDataRow(t, handle)
-
-	if err := autoMigrateTargetMainSchema(target); err != nil {
-		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
+	if withRow {
+		insertLegacyQuotaDataRow(t, target.DB)
 	}
-	assertQuotaDataCacheColumnsDropped(t, handle)
+	return target
+}
+
+// TestLivePremigrateTargetOnLegacyQuotaData 迁移的目标库里只有一张旧结构的 quota_data 表时，目标主库就绪步骤
+// （readyTargetMainDB）按下面的规则处理：
+//   - 未带 Force、表里有数据：空库检查拒绝，表的结构与数据不变，库里没有版本表；
+//   - 未带 Force、表里没有数据：空库检查通过。库里有应用表，全新安装按存量库执行：留下基线行，三列缓存统计由
+//     只对存量库执行的对账迁移删除；
+//   - 带 Force：表删除后全新安装，quota_data 是全新安装出的结构，没有三列缓存统计，表里没有数据，版本表记录的
+//     是全新库。
+func TestLivePremigrateTargetOnLegacyQuotaData(t *testing.T) {
+	storetest.Boot(t)
+	ctx := context.Background()
+
+	t.Run("未带 Force、表里有数据", func(t *testing.T) {
+		target := openLegacyQuotaDataTarget(t, true)
+
+		err := readyTargetMainDB(ctx, target, false)
+
+		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "quota_data")
+		assertLegacyQuotaDataColumns(t, target.DB, true)
+		assertLegacyQuotaDataRowKept(t, target.DB)
+		assertNoVersionTable(t, target, dbschema.TrackMain)
+	})
+
+	t.Run("未带 Force、表里没有数据", func(t *testing.T) {
+		target := openLegacyQuotaDataTarget(t, false)
+
+		if err := readyTargetMainDB(ctx, target, false); err != nil {
+			t.Fatalf("表里没有数据的目标库应通过空库检查，得到 %v", err)
+		}
+
+		assertVersionRows(t, target, dbschema.TrackMain, target.Kind(),
+			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		assertLegacyQuotaDataColumns(t, target.DB, false)
+		assertIndexesComplete(t, target.DB, &usedatastore.QuotaData{})
+	})
+
+	t.Run("带 Force", func(t *testing.T) {
+		target := openLegacyQuotaDataTarget(t, true)
+
+		if err := readyTargetMainDB(ctx, target, true); err != nil {
+			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
+		}
+
+		assertLegacyQuotaDataColumns(t, target.DB, false)
+		assertIndexesComplete(t, target.DB, &usedatastore.QuotaData{})
+		if rows := targetRows(t, target.DB, &usedatastore.QuotaData{}); rows != 0 {
+			t.Errorf("带 Force 时就绪之后 quota_data 的行数 = %d，want 0", rows)
+		}
+		requireFreshTargetMain(t, target, target.Kind())
+	})
 }
 
 // openMainHandleForSeeding 按生产方式打开主库，供测试在 InitDB 之前写入旧数据，或让主库充当迁移

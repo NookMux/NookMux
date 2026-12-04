@@ -878,6 +878,7 @@ const (
 	MsgDBMigrateVerifySameDBFail       = "db_migrate.verify_same_db_failed"
 	MsgDBMigrateRecheckSrcIDFail       = "db_migrate.recheck_src_id_failed"
 	MsgDBMigrateSrcIDChanged           = "db_migrate.src_id_changed"
+	MsgDBMigrateVerifyTargetLogFail    = "db_migrate.verify_target_log_failed"
 	MsgDBMigrateFixPGSeqMainFail       = "db_migrate.fix_pg_seq_main_failed"
 	MsgDBMigrateFixPGSeqLogFail        = "db_migrate.fix_pg_seq_log_failed"
 	MsgDBMigrateSourceLogDBEmpty       = "db_migrate.source_log_db_empty"

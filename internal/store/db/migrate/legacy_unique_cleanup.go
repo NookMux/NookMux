@@ -20,7 +20,7 @@ import (
 // idx_passkey_credentials_by_user），不落在 GORM 默认命名的 idx_<表>_<列> 上：与清单里的名字
 // 相同的模型索引，每次启动都会先被清理删掉、再由 AutoMigrate 建回来。
 //
-// 主库启动迁移与数据库预迁移的目标库建图共用下面这一份清单，每种方言只执行它支持的语句，
+// 主库启动迁移与存量库的对账迁移共用下面这一份清单，每种方言只执行它支持的语句，
 // 见 dbstore.CleanupLegacyUniqueConstraints。
 type legacyUniqueConstraint struct {
 	table   string
@@ -45,7 +45,7 @@ var legacyUniqueConstraints = []legacyUniqueConstraint{
 
 // legacyUniqueConstraintsFor 给出 dialect 的库在 AutoMigrate 之前要清理的旧约束，按库的方言名取舍
 // （openGauss 复用 postgres 方言，方言名同为 postgres）。启动迁移按主库的方言名取舍，对账迁移按它所处理
-// 的库取舍，数据库预迁移按目标库的方言名取舍。
+// 的库取舍。
 //
 // PostgreSQL 系与 SQLite 清理整份清单。MySQL 不执行这份清单：它的 AutoMigrate 会自己删掉列上多余的
 // 唯一索引。达梦不执行这份清单：它没有对应的语句，对账迁移也不为它补这项清理。这几处索引的改动早于

@@ -48,6 +48,26 @@ func openDBByType(dsn string, dbType string) (*dbstore.Handle, error) {
 	return target, nil
 }
 
+// openTargetLogDB 按连接串 targetLogDSN 打开日志目标库，它与目标主库是不是同一个库按连接标识判断
+// （sameDatabase）。是同一个库时日志随主库写入这个库：关闭刚打开的连接，返回目标主库的句柄
+// mainDB；是两个库时返回新打开的句柄，它是独立的日志目标库。连接失败与取不到连接标识都返回错误。
+func openTargetLogDB(targetLogDSN string, logType string, mainDB *dbstore.Handle, targetType string) (*dbstore.Handle, error) {
+	targetLogDB, err := openDBByType(targetLogDSN, logType)
+	if err != nil {
+		return nil, i18n.NewError(i18n.MsgDBMigrateConnectTargetLogFail).WithCause(err)
+	}
+	same, err := sameDatabase(targetLogDB.DB, mainDB.DB, targetType)
+	if err != nil {
+		_ = closeTarget(targetLogDB)
+		return nil, i18n.NewError(i18n.MsgDBMigrateVerifyTargetLogFail).WithCause(err)
+	}
+	if same {
+		_ = closeTarget(targetLogDB)
+		return mainDB, nil
+	}
+	return targetLogDB, nil
+}
+
 // closeTarget 关闭迁移目标库的连接池，空句柄不做任何事。
 func closeTarget(target *dbstore.Handle) error {
 	if target == nil {

@@ -1,22 +1,23 @@
 package dbmigrate
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/NookMux/NookMux/internal/i18n"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/NookMux/NookMux/internal/store/user"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
-// 本文件与 cleanup_removed_schema_live_test.go 共用旧版本库的结构定义，并在 SQLite 上
-// 验证数据库预迁移的目标库建图步骤：目标库的 quota_data 带着经典数据看板的三列时，
-// 建图之后这三列被删除；删列失败时建图步骤返回错误并带着列名。
+// 本文件与 cleanup_removed_schema_live_test.go 共用旧版本库的结构定义，并在 SQLite 上固定迁移的目标库里只有一张
+// 旧结构的 quota_data 表时目标主库就绪步骤（readyTargetMainDB）的处理。
 
 // legacyOAuthUser 是移除 Telegram 登录与 Discord OAuth 之前的 users 表（540d24d5c）：比
 // 现在多 discord_id、telegram_id 两列，两列各带一个索引。
@@ -120,38 +121,94 @@ func failFirstStatementContaining(t *testing.T, handle *gorm.DB, fragment string
 	})
 }
 
-// openLegacyTargetTestDB 打开一个内存 SQLite 库当作预迁移的目标库，quota_data 带着三列
-// 缓存统计并有一行数据。
-func openLegacyTargetTestDB(t *testing.T) *gorm.DB {
+// openLegacyStructureTargetTestDB 打开一个内存 SQLite 库当作迁移的目标库，按旧版本库的结构准备好：users 表多
+// discord_id、telegram_id 两列，留着 custom_oauth_providers、user_oauth_bindings 两张旧表，quota_data 表多三列
+// 缓存统计，每张表里有一行数据。
+func openLegacyStructureTargetTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
-	handle, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	return openTargetEmptyTestDB(t, "legacy-structure", func(db *dbstore.Handle) error {
+		seedLegacyRemovedSchemaOn(t, db.DB)
+		return nil
 	})
-	if err != nil {
-		t.Fatalf("打开 SQLite 目标库失败: %v", err)
-	}
-	t.Cleanup(func() {
-		if sqlDB, err := handle.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	if err := handle.AutoMigrate(&legacyCacheStatsQuotaData{}); err != nil {
-		t.Fatalf("建旧版本的 quota_data 表失败: %v", err)
-	}
-	insertLegacyQuotaDataRow(t, handle)
-	return handle
 }
 
-// TestAutoMigrateTargetMainSchemaDropsRemovedQuotaDataColumns 目标库的 quota_data 带着
-// 经典数据看板的三列时，建图之后这三列被删除，那一行的其余列原样保留。
-func TestAutoMigrateTargetMainSchemaDropsRemovedQuotaDataColumns(t *testing.T) {
-	handle := openLegacyTargetTestDB(t)
+// openLegacyQuotaDataTargetTestDB 打开一个内存 SQLite 库当作迁移的目标库，库里只有一张旧结构的 quota_data 表
+// （带着经典数据看板的三列）；withRow 为 true 时表里有一行数据。
+func openLegacyQuotaDataTargetTestDB(t *testing.T, withRow bool) *gorm.DB {
+	t.Helper()
 
-	if err := autoMigrateTargetMainSchema(copyTestHandle(handle)); err != nil {
-		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
+	return openTargetEmptyTestDB(t, "legacy-quota-data", func(db *dbstore.Handle) error {
+		if err := db.AutoMigrate(&legacyCacheStatsQuotaData{}); err != nil {
+			return err
+		}
+		if withRow {
+			insertLegacyQuotaDataRow(t, db.DB)
+		}
+		return nil
+	})
+}
+
+// TestReadyTargetMainDBOnLegacyQuotaDataTarget 迁移的目标库里只有一张旧结构的 quota_data 表时，目标主库就绪步骤
+// （readyTargetMainDB）按下面的规则处理：
+//   - 未带 Force、表里有数据：空库检查拒绝，表的结构与数据不变，库里没有版本表；
+//   - 未带 Force、表里没有数据：空库检查通过。库里有应用表，全新安装按存量库执行：留下基线行，三列缓存统计由
+//     只对存量库执行的对账迁移删除；
+//   - 带 Force：表删除后全新安装，quota_data 是全新安装出的结构，没有三列缓存统计，表里没有数据，版本表记录的
+//     是全新库。
+func TestReadyTargetMainDBOnLegacyQuotaDataTarget(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("未带 Force、表里有数据", func(t *testing.T) {
+		handle := openLegacyQuotaDataTargetTestDB(t, true)
+
+		err := readyTargetMainDB(ctx, copyTestHandle(handle), false)
+
+		requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "quota_data")
+		assertLegacyQuotaDataColumns(t, handle, true)
+		assertLegacyQuotaDataRowKept(t, handle)
+		assertNoVersionTable(t, copyTestHandle(handle), dbschema.TrackMain)
+	})
+
+	t.Run("未带 Force、表里没有数据", func(t *testing.T) {
+		handle := openLegacyQuotaDataTargetTestDB(t, false)
+
+		if err := readyTargetMainDB(ctx, copyTestHandle(handle), false); err != nil {
+			t.Fatalf("表里没有数据的目标库应通过空库检查，得到 %v", err)
+		}
+
+		assertVersionRows(t, copyTestHandle(handle), dbschema.TrackMain, dialect.SQLite,
+			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		assertLegacyQuotaDataColumns(t, handle, false)
+		assertIndexesComplete(t, handle, &usedatastore.QuotaData{})
+	})
+
+	t.Run("带 Force", func(t *testing.T) {
+		handle := openLegacyQuotaDataTargetTestDB(t, true)
+
+		if err := readyTargetMainDB(ctx, copyTestHandle(handle), true); err != nil {
+			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
+		}
+
+		assertLegacyQuotaDataColumns(t, handle, false)
+		assertIndexesComplete(t, handle, &usedatastore.QuotaData{})
+		if rows := targetRows(t, handle, &usedatastore.QuotaData{}); rows != 0 {
+			t.Errorf("带 Force 时就绪之后 quota_data 的行数 = %d，want 0", rows)
+		}
+		requireFreshTargetMain(t, copyTestHandle(handle), dialect.SQLite)
+	})
+}
+
+// assertLegacyQuotaDataColumns 断言 handle 上 quota_data 的三列缓存统计是否都在：present 为 true 时都在，
+// 为 false 时都不在。
+func assertLegacyQuotaDataColumns(t *testing.T, handle *gorm.DB, present bool) {
+	t.Helper()
+
+	for _, column := range removedQuotaDataCacheColumns {
+		if got := handle.Migrator().HasColumn(&usedatastore.QuotaData{}, column); got != present {
+			t.Errorf("列 quota_data.%s 存在 = %v，want %v", column, got, present)
+		}
 	}
-	assertQuotaDataCacheColumnsDropped(t, handle)
 }
 
 // assertQuotaDataCacheColumnsDropped 断言 handle 上 quota_data 的三列缓存统计都不在，
@@ -170,24 +227,5 @@ func assertQuotaDataCacheColumnsDropped(t *testing.T, handle *gorm.DB) {
 	}
 	if len(tokenUsed) != 1 || tokenUsed[0] != 42 {
 		t.Errorf("quota_data 的 token_used = %v, want [42]", tokenUsed)
-	}
-}
-
-// TestAutoMigrateTargetMainSchemaReturnsCleanupError 删列失败时建图步骤返回错误并带着
-// 列名，删除失败的那一列留在目标库里。
-func TestAutoMigrateTargetMainSchemaReturnsCleanupError(t *testing.T) {
-	handle := openLegacyTargetTestDB(t)
-	// SQLite 删列时先把表重建为 quota_data__temp，让重建的第一条语句失败。
-	failFirstStatementContaining(t, handle, "`quota_data__temp`")
-
-	err := autoMigrateTargetMainSchema(copyTestHandle(handle))
-	if !errors.Is(err, errTargetFault) {
-		t.Fatalf("删列失败时建图步骤应返回带注入错误的错误，得到 %v", err)
-	}
-	if !strings.Contains(err.Error(), "quota_data.input_tokens") {
-		t.Errorf("错误 %q 应提到 quota_data.input_tokens", err.Error())
-	}
-	if !handle.Migrator().HasColumn(&usedatastore.QuotaData{}, "input_tokens") {
-		t.Error("删除失败的列 quota_data.input_tokens 不应消失")
 	}
 }

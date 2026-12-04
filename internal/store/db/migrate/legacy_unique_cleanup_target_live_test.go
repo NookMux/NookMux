@@ -1,9 +1,12 @@
 package dbmigrate
 
 import (
+	"context"
 	"testing"
 
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
 )
@@ -34,8 +37,8 @@ func seedLegacyIndexesOnDamengTarget(t *testing.T, handle *gorm.DB) {
 	}
 }
 
-// assertLegacyIndexesRemainOnDameng 断言清理清单涉及的旧版痕迹在达梦目标库上原样留着：uni_ 开头的
-// 仍是唯一约束，idx_ 开头的仍是索引。
+// assertLegacyIndexesRemainOnDameng 断言清理清单涉及的旧版痕迹都在达梦目标库上：uni_ 开头的
+// 是唯一约束，idx_ 开头的仍是索引。
 func assertLegacyIndexesRemainOnDameng(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
@@ -49,51 +52,91 @@ func assertLegacyIndexesRemainOnDameng(t *testing.T, handle *gorm.DB) {
 	}
 }
 
-// TestLivePremigrateTargetCleansLegacyUniqueIndexes 数据库预迁移的目标库里，清理清单涉及的四列上
-// 留着旧版唯一索引时，建图步骤（autoMigrateTargetMainSchema）按目标库的方言各有结果，建图都成功，
-// 模型声明的索引都在：
-//   - PostgreSQL 系与 SQLite：建图之前按清单把旧索引全部清掉；
-//   - MySQL：建图之前不执行清单，旧索引由 AutoMigrate 自己删除——它清掉同一列上名字多余的
-//     唯一索引与名为 uni_<表>_<列> 的唯一约束；
-//   - 达梦：建图之前不执行清单，AutoMigrate 也不动这些旧索引，它们原样留着。
+// openTargetWithLegacyUniqueIndexes 打开当前库充当迁移的目标库：清理清单涉及的四张表按当前模型建出，四个列上
+// 按各方言存量实例的样子留下旧版唯一索引，表里没有数据。
+func openTargetWithLegacyUniqueIndexes(t *testing.T) *dbstore.Handle {
+	t.Helper()
+
+	target := openMainHandleForSeeding(t)
+	storetest.DropAllTables(t, target.DB)
+	switch dialect := target.DB.Dialector.Name(); dialect {
+	case infradb.DatabaseTypeMySQL:
+		// 存量 MySQL 实例的样子：模型在这四列上的索引还没有，每一列上留着旧版 uniqueIndex 建出的唯一索引
+		// （idx_<表>_<列>）与 GORM 的 unique 标签建出的唯一约束（uni_<表>_<列>）。
+		seedLegacyUniqueIndexesOnBootDB(t, target.DB)
+		assertLegacyIndexState(t, target.DB, everyLegacyIndexName())
+	case infradb.DatabaseTypeDM:
+		seedLegacyIndexesOnDamengTarget(t, target.DB)
+		assertLegacyIndexesRemainOnDameng(t, target.DB)
+	default:
+		seedLegacyUniqueIndexes(t, target.DB)
+		assertLegacyIndexState(t, target.DB, everyLegacyIndexName())
+	}
+	return target
+}
+
+// TestLivePremigrateTargetOnLegacyUniqueIndexes 迁移的目标库里，清理清单涉及的四列上留着旧版唯一索引时，目标主库
+// 就绪步骤（readyTargetMainDB）按下面的规则处理：
+//   - 带 Force：目标库里属于本应用的表删除后全新安装，旧索引不在，模型声明的索引都在，各库结果相同，版本表记录的是
+//     全新库；
+//   - 未带 Force 而表里没有数据：空库检查通过。库里有应用表，全新安装按存量库执行，留下基线行。
+//
+// 未带 Force 时旧索引由只对存量库执行的对账迁移按目标库的方言处理，处理之后模型声明的索引都在：
+//   - PostgreSQL 系与 SQLite：对账迁移在 AutoMigrate 之前按清单把旧索引全部清掉；
+//   - MySQL：对账迁移不执行清单，旧索引由 AutoMigrate 自己删除——它清掉同一列上名字多余的唯一索引与名为
+//     uni_<表>_<列> 的唯一约束；
+//   - 达梦：对账迁移不执行清单，AutoMigrate 也不动这些旧索引，它们原样留着。
 //
 // 清单在各方言上的取舍由 TestLegacyUniqueConstraintsFor 固定。
-func TestLivePremigrateTargetCleansLegacyUniqueIndexes(t *testing.T) {
+func TestLivePremigrateTargetOnLegacyUniqueIndexes(t *testing.T) {
 	storetest.Boot(t)
-	target := openMainHandleForSeeding(t)
-	handle := target.DB
-	switch dialect := handle.Dialector.Name(); dialect {
-	case infradb.DatabaseTypeMySQL:
-		// 存量 MySQL 实例的样子：模型在这四列上的索引还没有，每一列上留着旧版 uniqueIndex 建出的
-		// 唯一索引（idx_<表>_<列>）与 GORM 的 unique 标签建出的唯一约束（uni_<表>_<列>）。
-		seedLegacyUniqueIndexesOnBootDB(t, handle)
-		assertLegacyIndexState(t, handle, everyLegacyIndexName())
+	ctx := context.Background()
+	dialectName := openMainHandleForSeeding(t).DB.Dialector.Name()
 
-		if err := autoMigrateTargetMainSchema(target); err != nil {
-			t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
+	t.Run("带 Force", func(t *testing.T) {
+		target := openTargetWithLegacyUniqueIndexes(t)
+
+		if err := readyTargetMainDB(ctx, target, true); err != nil {
+			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 		}
 
-		assertLegacyIndexState(t, handle, nil)
-	case infradb.DatabaseTypeDM:
-		seedLegacyIndexesOnDamengTarget(t, handle)
-		assertLegacyIndexesRemainOnDameng(t, handle)
+		assertLegacyIndexesGone(t, target.DB)
+		for _, legacy := range legacyUniqueIndexes {
+			assertIndexesComplete(t, target.DB, legacy.model)
+		}
+		requireFreshTargetMain(t, target, target.Kind())
+	})
 
-		if err := autoMigrateTargetMainSchema(target); err != nil {
-			t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
+	t.Run("未带 Force、表里没有数据", func(t *testing.T) {
+		target := openTargetWithLegacyUniqueIndexes(t)
+
+		if err := readyTargetMainDB(ctx, target, false); err != nil {
+			t.Fatalf("表里没有数据的目标库应通过空库检查，得到 %v", err)
 		}
 
-		assertLegacyIndexesRemainOnDameng(t, handle)
-	default:
-		seedLegacyUniqueIndexes(t, handle)
-		assertLegacyIndexState(t, handle, everyLegacyIndexName())
-
-		if err := autoMigrateTargetMainSchema(target); err != nil {
-			t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
+		assertVersionRows(t, target, dbschema.TrackMain, target.Kind(),
+			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+		if dialectName == infradb.DatabaseTypeDM {
+			assertLegacyIndexesRemainOnDameng(t, target.DB)
+		} else {
+			assertLegacyIndexesGone(t, target.DB)
 		}
+		for _, legacy := range legacyUniqueIndexes {
+			assertIndexesComplete(t, target.DB, legacy.model)
+		}
+	})
+}
 
-		assertLegacyIndexState(t, handle, nil)
-	}
+// assertLegacyIndexesGone 断言清理清单涉及的旧索引在 handle 上一个都不在，不论它建成的是索引还是唯一约束。
+func assertLegacyIndexesGone(t *testing.T, handle *gorm.DB) {
+	t.Helper()
+
+	migrator := handle.Migrator()
 	for _, legacy := range legacyUniqueIndexes {
-		assertIndexesComplete(t, handle, legacy.model)
+		for _, name := range []string{legacy.uniqueIndex, legacy.plainIndex} {
+			if migrator.HasIndex(legacy.model, name) || migrator.HasConstraint(legacy.model, name) {
+				t.Errorf("旧索引 %s 仍在", name)
+			}
+		}
 	}
 }

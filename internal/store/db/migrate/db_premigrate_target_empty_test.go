@@ -16,8 +16,9 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// openTargetEmptyTestDB 打开一个内存 SQLite 库，按生产路径的建表步骤建好主库或日志库的表。
-func openTargetEmptyTestDB(t *testing.T, role string, migrate func(*dbstore.Handle) error) *gorm.DB {
+// openTargetEmptyTestDB 打开一个内存 SQLite 库，用 prepare 给它准备初始结构：给出不做事的函数时库里没有任何表，
+// 其余用例给出 freshTargetMain 或 freshTargetLog，得到与迁移的目标库同样的结构。
+func openTargetEmptyTestDB(t *testing.T, role string, prepare func(*dbstore.Handle) error) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%s?mode=memory&cache=shared", t.Name(), role)), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
@@ -30,10 +31,36 @@ func openTargetEmptyTestDB(t *testing.T, role string, migrate func(*dbstore.Hand
 			_ = sqlDB.Close()
 		}
 	})
-	if err := migrate(copyTestHandle(db)); err != nil {
-		t.Fatalf("建表失败: %v", err)
+	if err := prepare(copyTestHandle(db)); err != nil {
+		t.Fatalf("准备目标库失败: %v", err)
 	}
 	return db
+}
+
+// freshTargetMain 与迁移的目标主库走同一条路径：确认目标库是空库之后做全新安装，执行主库轨道与日志库轨道。
+func freshTargetMain(target *dbstore.Handle) error {
+	return readyTargetMainDB(context.Background(), target, false)
+}
+
+// openFreshTargetMain 打开一个按 freshTargetMain 建好全部表的目标主库，返回它的句柄，测试结束时关闭。
+func openFreshTargetMain(t *testing.T, role string) *dbstore.Handle {
+	t.Helper()
+
+	handle := copyTestHandle(openTargetEmptyTestDB(t, role, freshTargetMain))
+	t.Cleanup(func() {
+		if err := handle.Close(); err != nil {
+			t.Errorf("关闭目标主库失败: %v", err)
+		}
+	})
+	return handle
+}
+
+// freshTargetLog 与迁移的独立日志目标库走同一条路径：确认目标库是空库之后做全新安装，只执行日志库轨道。
+// mainDB 是这个日志库所在实例的目标主库的句柄。
+func freshTargetLog(mainDB *dbstore.Handle) func(*dbstore.Handle) error {
+	return func(target *dbstore.Handle) error {
+		return readyTargetLogDB(context.Background(), target, mainDB, false)
+	}
 }
 
 // insertTargetRows 用 map行给表写入数据。
@@ -79,7 +106,7 @@ func requireNotEmptyError(t *testing.T, err error, key string, tables ...string)
 // 有数据都判为非空：不在少数几张常用表里的表、只有软删行的表、与主库同库的日志表
 // 都算，错误里列出全部非空表。Force 时不检查。
 func TestEnsureTargetMainDBEmptyCoversEveryTable(t *testing.T) {
-	target := openTargetEmptyTestDB(t, "main", autoMigrateTargetMainSchema)
+	target := openTargetEmptyTestDB(t, "main", freshTargetMain)
 	ctx := context.Background()
 	if err := ensureTargetMainDBEmptyOrForce(ctx, target, false); err != nil {
 		t.Fatalf("刚建好的目标库应为空库: %v", err)
@@ -100,7 +127,7 @@ func TestEnsureTargetMainDBEmptyCoversEveryTable(t *testing.T) {
 // TestEnsureTargetLogDBEmptyCountsEveryRow 独立的日志目标库有数据即判为非空，Force 时
 // 不检查。
 func TestEnsureTargetLogDBEmptyCountsEveryRow(t *testing.T) {
-	target := openTargetEmptyTestDB(t, "log", autoMigrateTargetLogSchema)
+	target := openTargetEmptyTestDB(t, "log", freshTargetLog(openFreshTargetMain(t, "main-of-log")))
 	ctx := context.Background()
 	if err := ensureTargetLogDBEmptyOrForce(ctx, target, false); err != nil {
 		t.Fatalf("刚建好的日志目标库应为空库: %v", err)

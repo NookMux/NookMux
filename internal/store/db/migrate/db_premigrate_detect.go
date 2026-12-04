@@ -6,6 +6,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	"github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm"
 )
 
 // currentMainDBType 返回主库在 internal/infra/db 里的类型名；主库句柄未打开时报错。
@@ -25,6 +26,33 @@ func currentLogDBType() (string, error) {
 		return "", i18n.NewError(i18n.MsgDBMigrateDetectLogTypeFail)
 	}
 	return dbstore.KindToDBType(dbstore.LOG_DB.Kind()), nil
+}
+
+// migrateSources 是一次迁移的源库：主库与日志库的连接，以及各自按数据库种类识别出的类型名。同库判定按类型名
+// 取连接标识（见 checkNotSameDB）。日志库与主库同库时日志库的连接就是主库的连接。
+type migrateSources struct {
+	main     *gorm.DB
+	mainType string
+	log      *gorm.DB
+	logType  string
+}
+
+// currentMigrateSources 给出这个实例的源库。主库或日志库的句柄没有打开时返回错误。
+func currentMigrateSources() (migrateSources, error) {
+	mainType, err := currentMainDBType()
+	if err != nil {
+		return migrateSources{}, err
+	}
+	logType, err := currentLogDBType()
+	if err != nil {
+		return migrateSources{}, err
+	}
+	return migrateSources{
+		main:     dbstore.DB.DB,
+		mainType: mainType,
+		log:      dbstore.LOG_DB.DB,
+		logType:  logType,
+	}, nil
 }
 
 // preMigratableTargets 是预迁移允许的目标数据库类型及展示名的有序清单

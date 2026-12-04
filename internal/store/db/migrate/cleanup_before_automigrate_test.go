@@ -1,12 +1,16 @@
 package dbmigrate
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/NookMux/NookMux/internal/common"
+	"github.com/NookMux/NookMux/internal/i18n"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
@@ -14,10 +18,9 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// 本文件在 SQLite 上验证已下线功能的旧列在 AutoMigrate 之前删除：启动迁移（migrateDB）与
-// 数据库预迁移的目标库建图（autoMigrateTargetMainSchema）走完之后，users 与 quota_data 的
-// 索引与模型声明的一致，users 的唯一约束生效。SQLite 上删列会重建表，表上的索引随旧表
-// 一起消失，要由排在删列之后的 AutoMigrate 建齐。cleanup_before_automigrate_live_test.go
+// 本文件在 SQLite 上验证已下线功能的旧列在 AutoMigrate 之前删除：启动迁移（migrateDB）走完之后，
+// users 与 quota_data 的旧列已删除、索引与模型声明的一致，users 的唯一约束生效。SQLite 上删列会重建表，
+// 表上的索引随旧表一起消失，要由排在删列之后的 AutoMigrate 建齐。cleanup_before_automigrate_live_test.go
 // 在六库上验证同一条生产启动路径，并共用这里的准备与断言。
 
 // modelIndexNames 给出 model 在 handle 上以 index、uniqueIndex 标签声明的索引名，按名字升序。
@@ -199,16 +202,50 @@ func TestMigrateDBDropsRemovedColumnsBeforeAutoMigrate(t *testing.T) {
 	assertLegacyQuotaDataRowKept(t, handle)
 }
 
-// TestAutoMigrateTargetMainSchemaDropsRemovedColumnsBeforeAutoMigrate 数据库预迁移的目标库里
-// quota_data 带着经典数据看板的三列时，建图步骤（autoMigrateTargetMainSchema）走完之后
-// 三列已删除，quota_data 与新建出的 users 的索引都与模型声明的一致。
-func TestAutoMigrateTargetMainSchemaDropsRemovedColumnsBeforeAutoMigrate(t *testing.T) {
-	handle := openLegacyTargetTestDB(t)
+// TestReadyTargetMainDBRebuildsLegacyTarget 迁移的目标主库里留着旧版本的结构与数据时，目标主库就绪步骤
+// （readyTargetMainDB）按下面的规则处理：
+//   - 未带 Force：目标库里有数据，空库检查拒绝，旧列、旧表与数据原样未动，库里没有版本表；
+//   - 带 Force：目标库里属于本应用的表删除后做全新安装，users 与 quota_data 没有旧列，索引与模型声明的一致，
+//     users 的唯一约束生效，旧数据不在，版本表记录的是全新库；已下线功能留下的两张旧表不属于本应用的表，
+//     连同其中的数据保持不动。
+func TestReadyTargetMainDBRebuildsLegacyTarget(t *testing.T) {
+	ctx := context.Background()
+	handle := openLegacyStructureTargetTestDB(t)
+	armIndexTrigger(t, handle, &userstore.User{}, "idx_users_created_at")
+	before := snapshotTarget(t, handle, mainDBModels())
 
-	if err := autoMigrateTargetMainSchema(copyTestHandle(handle)); err != nil {
-		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
+	err := readyTargetMainDB(ctx, copyTestHandle(handle), false)
+
+	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users", "quota_data")
+	requireSameSnapshot(t, "目标主库", before, snapshotTarget(t, handle, mainDBModels()))
+	for _, column := range []string{"discord_id", "telegram_id"} {
+		if !handle.Migrator().HasColumn(&userstore.User{}, column) {
+			t.Errorf("未带 Force 时列 users.%s 不应被改动", column)
+		}
+	}
+	for _, table := range []string{"custom_oauth_providers", "user_oauth_bindings"} {
+		if !handle.Migrator().HasTable(table) {
+			t.Errorf("未带 Force 时表 %s 不应被改动", table)
+		}
+	}
+	assertNoVersionTable(t, copyTestHandle(handle), dbschema.TrackMain)
+
+	if err := readyTargetMainDB(ctx, copyTestHandle(handle), true); err != nil {
+		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 	}
 
 	assertRemovedColumnsDroppedBeforeIndexes(t, handle)
-	assertLegacyQuotaDataRowKept(t, handle)
+	for _, table := range []string{"custom_oauth_providers", "user_oauth_bindings"} {
+		if !handle.Migrator().HasTable(table) {
+			t.Errorf("带 Force 时已下线功能的旧表应保持不动，表 %s 已不在", table)
+		}
+	}
+	if rows := targetRows(t, handle, &userstore.User{}); rows != 0 {
+		t.Errorf("带 Force 时就绪之后 users 的行数 = %d，want 0", rows)
+	}
+	if rows := targetRows(t, handle, &usedatastore.QuotaData{}); rows != 0 {
+		t.Errorf("带 Force 时就绪之后 quota_data 的行数 = %d，want 0", rows)
+	}
+	requireFreshTargetMain(t, copyTestHandle(handle), dialect.SQLite)
+	assertUserUniqueColumnsEnforced(t, handle)
 }

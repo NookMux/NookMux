@@ -1,12 +1,16 @@
 package dbmigrate
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	prefillgroupstore "github.com/NookMux/NookMux/internal/store/prefill_group"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
@@ -14,11 +18,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// 本文件固定旧版唯一约束清理清单在两条路径上的取舍：主库启动迁移与数据库预迁移的目标库建图
-// 共用同一份清单，按库的方言取舍；在内存 SQLite 上验证两条路径都按清单的顺序逐个删掉旧索引，
-// 出错即停。
+// 本文件固定旧版唯一约束清理清单在主库启动迁移上的取舍：按库的方言取清单；在内存 SQLite 上验证启动迁移按
+// 清单的顺序逐个删掉旧索引，出错即停。迁移的目标库里留着这些旧索引时由目标主库就绪步骤处理，见
+// TestReadyTargetMainDBOnLegacyUniqueIndexes。
 // legacy_unique_cleanup_target_live_test.go 与 legacy_unique_cleanup_boot_live_test.go 在真实库上
-// 分别验证目标库建图路径与主库启动路径，并共用这里的旧索引准备与断言。
+// 分别验证目标库路径与主库启动路径，并共用这里的旧索引准备与断言。
 
 // legacyUniqueIndexes 描述清理清单涉及的四处：每一处有表名、列名与清单里的两个索引名
 // （uni_<表>_<列>、idx_<表>_<列>）。表名、列名与索引名写在这里而不取自生产清单，清单写错时
@@ -103,9 +107,8 @@ func everyLegacyIndexName() []string {
 	return names
 }
 
-// TestLegacyUniqueConstraintsFor 主库启动迁移与数据库预迁移的目标库建图共用的清理清单按方言
-// 取舍：PostgreSQL 系与 SQLite 是整份清单（prefill_groups、models、vendors、passkey_credentials），
-// MySQL 与达梦不清理。
+// TestLegacyUniqueConstraintsFor 主库启动迁移的清理清单按方言取舍：PostgreSQL 系与 SQLite 是整份清单
+// （prefill_groups、models、vendors、passkey_credentials），MySQL 与达梦不清理。
 func TestLegacyUniqueConstraintsFor(t *testing.T) {
 	everyTable := []string{"prefill_groups", "models", "vendors", "passkey_credentials"}
 	for _, c := range []struct {
@@ -215,19 +218,57 @@ func TestCleanupLegacyUniqueIndexesStopsAtFirstError(t *testing.T) {
 	}
 }
 
-// TestAutoMigrateTargetMainSchemaCleansLegacyUniqueIndexesOnSQLite SQLite 目标库按目标库的方言取
-// 整份清单：建图步骤清掉四列上的旧版唯一索引与同名普通索引，模型声明的索引都在。
-func TestAutoMigrateTargetMainSchemaCleansLegacyUniqueIndexesOnSQLite(t *testing.T) {
-	handle := openStartupFailureTestDB(t, false)
-	seedLegacyUniqueIndexes(t, handle)
-	assertLegacyIndexState(t, handle, everyLegacyIndexName())
+// openLegacyUniqueIndexesTargetTestDB 打开一个内存 SQLite 库当作迁移的目标库：清理清单涉及的四张表按当前模型
+// 建出，四个列上各留着旧版的唯一索引与同名普通索引，表里没有数据。
+func openLegacyUniqueIndexesTargetTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
 
-	if err := autoMigrateTargetMainSchema(copyTestHandle(handle)); err != nil {
-		t.Fatalf("autoMigrateTargetMainSchema 失败: %v", err)
-	}
+	return openTargetEmptyTestDB(t, "legacy-unique-indexes", func(db *dbstore.Handle) error {
+		seedLegacyUniqueIndexes(t, db.DB)
+		return nil
+	})
+}
 
-	assertLegacyIndexState(t, handle, nil)
-	for _, legacy := range legacyUniqueIndexes {
-		assertIndexesComplete(t, handle, legacy.model)
-	}
+// TestReadyTargetMainDBOnLegacyUniqueIndexes SQLite 目标库的清理清单涉及的四列上留着旧版唯一索引时，目标主库
+// 就绪步骤（readyTargetMainDB）按下面的规则处理：
+//   - 未带 Force：四张表里没有数据，空库检查通过。库里有应用表，全新安装按存量库执行：留下基线行，对账迁移按
+//     整份清单清掉四列上的旧版唯一索引与同名普通索引；
+//   - 带 Force：目标库里属于本应用的表删除后全新安装，旧索引不在，表里原有的数据不在，模型声明的索引都在，版本表
+//     记录的是全新库。
+func TestReadyTargetMainDBOnLegacyUniqueIndexes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("未带 Force", func(t *testing.T) {
+		target := openLegacyUniqueIndexesTargetTestDB(t)
+		assertLegacyIndexState(t, target, everyLegacyIndexName())
+
+		if err := readyTargetMainDB(ctx, copyTestHandle(target), false); err != nil {
+			t.Fatalf("表里没有数据的目标库应通过空库检查，得到 %v", err)
+		}
+
+		assertLegacyIndexState(t, target, nil)
+		for _, legacy := range legacyUniqueIndexes {
+			assertIndexesComplete(t, target, legacy.model)
+		}
+		assertVersionRows(t, copyTestHandle(target), dbschema.TrackMain, dialect.SQLite,
+			[]wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+	})
+
+	t.Run("带 Force", func(t *testing.T) {
+		target := openLegacyUniqueIndexesTargetTestDB(t)
+		seedGuardRows(t, target, &passkeystore.PasskeyCredential{}, 2)
+
+		if err := readyTargetMainDB(ctx, copyTestHandle(target), true); err != nil {
+			t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
+		}
+
+		assertLegacyIndexState(t, target, nil)
+		for _, legacy := range legacyUniqueIndexes {
+			assertIndexesComplete(t, target, legacy.model)
+		}
+		if rows := targetRows(t, target, &passkeystore.PasskeyCredential{}); rows != 0 {
+			t.Errorf("带 Force 时就绪之后 passkey_credentials 的行数 = %d，want 0", rows)
+		}
+		requireFreshTargetMain(t, copyTestHandle(target), dialect.SQLite)
+	})
 }

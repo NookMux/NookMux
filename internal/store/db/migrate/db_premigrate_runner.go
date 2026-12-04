@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"gorm.io/gorm"
 )
@@ -33,20 +34,16 @@ func runDBPreMigrateJobWithContext(ctx context.Context, job *DBPreMigrateJob, pa
 	if err != nil {
 		return err
 	}
-	sourceType, err := currentMainDBType()
-	if err != nil {
-		return err
-	}
-	sourceLogType, err := currentLogDBType()
+	sources, err := currentMigrateSources()
 	if err != nil {
 		return err
 	}
 
 	logDBPreMigrateStart(job, targetType, params)
 
-	// 目标库通过检查之前不执行任何 DDL：每一个目标库（主库、独立的日志库）打开之后，先确认它
-	// 不是对应的源库、是空库（或已带 Force），两项都通过才建图。
-	targetMainDB, err := prepareTargetMainDB(ctx, job, dbstore.DB.DB, sourceType, params, targetType)
+	// 目标库通过检查之前不改动它：每一个目标库（主库、独立的日志库）打开之后，先确认它
+	// 不是任何一个源库、是空库（或已带 Force），两项都通过才清空（带 Force 时）并做全新安装。
+	targetMainDB, err := prepareTargetMainDB(ctx, job, sources, params, targetType)
 	if err != nil {
 		return err
 	}
@@ -56,7 +53,7 @@ func runDBPreMigrateJobWithContext(ctx context.Context, job *DBPreMigrateJob, pa
 		return err
 	}
 
-	targetLogDB, needCloseLogDB, err := prepareTargetLogDB(ctx, job, dbstore.LOG_DB.DB, sourceLogType, params, targetMainDB, targetType)
+	targetLogDB, needCloseLogDB, err := prepareTargetLogDB(ctx, job, sources, params, targetMainDB, targetType)
 	if err != nil {
 		return err
 	}
@@ -85,22 +82,23 @@ func logDBPreMigrateStart(job *DBPreMigrateJob, targetType string, params DBPreM
 
 // prepareTargetMainDB 打开数据库预迁移的目标主库，让它按 prepareOpenedTargetMainDB 的顺序具备
 // 迁移条件，返回它的句柄。
-func prepareTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sourceMainDB *gorm.DB, sourceType string, params DBPreMigrateStartParams, targetType string) (*dbstore.Handle, error) {
+func prepareTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, params DBPreMigrateStartParams, targetType string) (*dbstore.Handle, error) {
 	targetMainDB, err := openDBByType(params.TargetDSN, targetType)
 	if err != nil {
 		return nil, i18n.NewError(i18n.MsgDBMigrateConnectTargetMainFail).WithCause(err)
 	}
-	if err := prepareOpenedTargetMainDB(ctx, job, sourceMainDB, sourceType, targetMainDB, targetType, params.Force); err != nil {
+	if err := prepareOpenedTargetMainDB(ctx, job, sources, targetMainDB, targetType, params.Force); err != nil {
 		_ = closeTarget(targetMainDB)
 		return nil, err
 	}
 	return targetMainDB, nil
 }
 
-// prepareOpenedTargetMainDB 让已连接的目标主库具备迁移条件：先确认它不是源主库、是空库（或已带
-// Force），两项都通过之后才建图。任何一项不通过都返回错误，此时目标库上没有发生任何 DDL。
-func prepareOpenedTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sourceMainDB *gorm.DB, sourceType string, targetMainDB *dbstore.Handle, targetType string, force bool) error {
-	if err := checkNotSameDB(job, sourceMainDB, sourceType, targetMainDB.DB, targetType, i18n.MsgDBMigrateMainLabel); err != nil {
+// prepareOpenedTargetMainDB 让已连接的目标主库具备迁移条件：先确认它不是任何一个源库（见
+// checkTargetMainDBNotSource）、是空库（或已带 Force），两项都通过之后才改动目标库。任何一项不通过
+// 都返回错误，此时目标库上没有发生任何 DDL。
+func prepareOpenedTargetMainDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, targetMainDB *dbstore.Handle, targetType string, force bool) error {
+	if err := checkTargetMainDBNotSource(job, sources, targetMainDB.DB, targetType); err != nil {
 		return err
 	}
 	return readyTargetMainDB(ctx, targetMainDB, force)
@@ -172,32 +170,49 @@ func resetPGFamilyTargetSequences(job migrateJobRecorder, targetType string, mai
 	return nil
 }
 
-// readyTargetMainDB 让已确认不是源库的目标主库就绪：先确认它是空库（已带 Force 时不检查），通过
-// 之后才建图。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。同类型迁移与数据库
-// 预迁移共用。
+// readyTargetMainDB 让已确认不是任何一个源库的目标主库就绪：先确认它是空库（已带 Force 时不检查），通过之后
+// 才改动目标库——带 Force 时先删掉目标库里属于本应用的表（dropTargetTables），再对它执行全新安装
+// （dbmigrate.InstallFresh，
+// 执行 targetMainTracks 里的两条轨道）。空库检查不通过时返回错误，此时目标库上没有发生任何 DDL。全新安装之后
+// 目标主库的结构由内嵌的版本 1 脚本建出，版本表记录的是全新库、全部已应用，与随后拷贝进来的数据一致。
+// 同类型迁移与数据库预迁移共用。
 func readyTargetMainDB(ctx context.Context, target *dbstore.Handle, force bool) error {
 	if err := ensureTargetMainDBEmptyOrForce(ctx, target.DB, force); err != nil {
 		return err
 	}
-	if err := autoMigrateTargetMainSchema(target); err != nil {
+	if force {
+		if err := dropTargetTables(target); err != nil {
+			return i18n.NewError(i18n.MsgDBMigrateSchemaTargetMainFail).WithCause(err)
+		}
+	}
+	if err := InstallFresh(ctx, target, FreshInstallOptions{Tracks: targetMainTracks}); err != nil {
 		return i18n.NewError(i18n.MsgDBMigrateSchemaTargetMainFail).WithCause(err)
 	}
 	return nil
 }
 
-// readyTargetLogDB 让已确认不是源日志库的独立日志目标库就绪，顺序同 readyTargetMainDB。
-func readyTargetLogDB(ctx context.Context, target *dbstore.Handle, force bool) error {
+// readyTargetLogDB 让已确认不是任何一个源库的独立日志目标库就绪，顺序同 readyTargetMainDB：空库检查通过
+// 之后，带 Force 时先删掉目标库里属于本应用的表，再对它执行全新安装的日志库轨道；mainDB 是这个实例的目标
+// 主库的句柄，供日志库轨道的 Go 迁移经 Context 的 MainDB 读主库。
+func readyTargetLogDB(ctx context.Context, target *dbstore.Handle, mainDB *dbstore.Handle, force bool) error {
 	if err := ensureTargetLogDBEmptyOrForce(ctx, target.DB, force); err != nil {
 		return err
 	}
-	if err := autoMigrateTargetLogSchema(target); err != nil {
+	if force {
+		if err := dropTargetTables(target); err != nil {
+			return i18n.NewError(i18n.MsgDBMigrateSchemaTargetLogFail).WithCause(err)
+		}
+	}
+	options := FreshInstallOptions{Tracks: []dbschema.Track{dbschema.TrackLog}, MainDB: mainDB}
+	if err := InstallFresh(ctx, target, options); err != nil {
 		return i18n.NewError(i18n.MsgDBMigrateSchemaTargetLogFail).WithCause(err)
 	}
 	return nil
 }
 
 // ensureTargetMainDBEmptyOrForce 要求目标主库是空库：主库建表清单里的每张表（含与
-// 主库同库的日志表）都没有数据，尚未建出的表不算。Force 时逐表清空后重拷，不检查。
+// 主库同库的日志表）都没有数据，尚未建出的表不算。带 Force 时不检查，目标库由就绪步骤清空后全新安装，
+// 拷贝每张表时再清空一次。
 func ensureTargetMainDBEmptyOrForce(ctx context.Context, target *gorm.DB, force bool) error {
 	return requireEmptyDB(ctx, target, mainDBModels(), force,
 		i18n.MsgDBMigrateCheckEmptyMainFail, i18n.MsgDBMigrateTargetMainNotEmpty)
@@ -225,7 +240,7 @@ func requireEmptyDB(ctx context.Context, target *gorm.DB, models []any, force bo
 	return nil
 }
 
-// nonEmptyTables 按 models 的顺序返回有数据的表名，软删行也算数据。空库检查在目标库建图之前
+// nonEmptyTables 按 models 的顺序返回有数据的表名，软删行也算数据。空库检查在目标库被改动之前
 // 执行，目标库尚未建出的表没有数据，不在返回之列。
 func nonEmptyTables(ctx context.Context, target *gorm.DB, models []any) ([]string, error) {
 	if target == nil {
@@ -255,10 +270,11 @@ func nonEmptyTables(ctx context.Context, target *gorm.DB, models []any) ([]strin
 	return tables, nil
 }
 
-// prepareTargetLogDB 给出日志表的迁移目标：不拷贝日志、或目标日志库与目标主库是同一个库时，它
-// 就是目标主库的句柄（needClose 为 false，不予关闭，由调用方管理）；目标日志库是独立的库时打开
-// 它，并让它按 prepareOpenedTargetLogDB 的顺序具备迁移条件，返回它的句柄，由调用方关闭。
-func prepareTargetLogDB(ctx context.Context, job *DBPreMigrateJob, sourceLogDB *gorm.DB, sourceLogType string, params DBPreMigrateStartParams, targetMainDB *dbstore.Handle, targetType string) (*dbstore.Handle, bool, error) {
+// prepareTargetLogDB 给出日志表的迁移目标：不拷贝日志、或目标日志库与目标主库是同一个库（连接串相同，
+// 或连接串写法不同但按连接标识判断是同一个库）时，它就是目标主库的句柄（needClose 为 false，不予关闭，
+// 由调用方管理）；目标日志库是独立的库时打开它，并让它按 prepareOpenedTargetLogDB 的顺序具备迁移
+// 条件，返回它的句柄，由调用方关闭。
+func prepareTargetLogDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, params DBPreMigrateStartParams, targetMainDB *dbstore.Handle, targetType string) (*dbstore.Handle, bool, error) {
 	if !params.IncludeLogs {
 		return targetMainDB, false, nil
 	}
@@ -274,30 +290,35 @@ func prepareTargetLogDB(ctx context.Context, job *DBPreMigrateJob, sourceLogDB *
 	if logType != targetType {
 		return nil, false, i18n.NewError(i18n.MsgDBMigrateTargetLogTypeMismatch)
 	}
-	if strings.TrimSpace(targetLogDSN) == strings.TrimSpace(params.TargetDSN) {
+	if targetLogDSN == strings.TrimSpace(params.TargetDSN) {
+		return targetMainDB, false, nil
+	}
+
+	targetLogDB, err := openTargetLogDB(targetLogDSN, logType, targetMainDB, targetType)
+	if err != nil {
+		return nil, false, err
+	}
+	if targetLogDB == targetMainDB {
 		return targetMainDB, false, nil
 	}
 
 	appendMigrateLog(job, i18n.MsgDBMigrateLogSeparateLog)
-	targetLogDB, err := openDBByType(targetLogDSN, logType)
-	if err != nil {
-		return nil, false, i18n.NewError(i18n.MsgDBMigrateConnectTargetLogFail).WithCause(err)
-	}
-	if err := prepareOpenedTargetLogDB(ctx, job, sourceLogDB, sourceLogType, targetLogDB, logType, params.Force); err != nil {
+	if err := prepareOpenedTargetLogDB(ctx, job, sources, targetLogDB, logType, targetMainDB, params.Force); err != nil {
 		_ = closeTarget(targetLogDB)
 		return nil, false, err
 	}
 	return targetLogDB, true, nil
 }
 
-// prepareOpenedTargetLogDB 让已连接的独立日志目标库具备迁移条件：先确认它不是源日志库，再确认
-// 它是空库（或已带 Force），两项都通过之后才建图。任何一项不通过都返回错误，此时目标库上没有
-// 发生任何 DDL。
-func prepareOpenedTargetLogDB(ctx context.Context, job *DBPreMigrateJob, sourceLogDB *gorm.DB, sourceLogType string, targetLogDB *dbstore.Handle, targetType string, force bool) error {
-	if err := checkNotSameDB(job, sourceLogDB, sourceLogType, targetLogDB.DB, targetType, i18n.MsgDBMigrateLogLabel); err != nil {
+// prepareOpenedTargetLogDB 让已连接的独立日志目标库具备迁移条件：先确认它不是任何一个源库（见
+// checkTargetLogDBNotSource），再确认它是空库（或已带 Force），两项都通过之后才改动目标库。任何一项
+// 不通过都返回错误，此时目标库上没有发生任何 DDL。mainDB 是目标主库的句柄，供目标日志库全新安装时
+// 日志库轨道的 Go 迁移读主库。
+func prepareOpenedTargetLogDB(ctx context.Context, job *DBPreMigrateJob, sources migrateSources, targetLogDB *dbstore.Handle, targetType string, mainDB *dbstore.Handle, force bool) error {
+	if err := checkTargetLogDBNotSource(job, sources, targetLogDB.DB, targetType); err != nil {
 		return err
 	}
-	return readyTargetLogDB(ctx, targetLogDB, force)
+	return readyTargetLogDB(ctx, targetLogDB, mainDB, force)
 }
 
 func migrateMainDBTables(ctx context.Context, job *DBPreMigrateJob, src, dst *dbstore.Handle, params DBPreMigrateStartParams) error {

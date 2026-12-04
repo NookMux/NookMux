@@ -272,7 +272,7 @@ func migrateLOGDB() error {
 	return nil
 }
 
-// mainDBModels 主库 AutoMigrate 模型清单，由 migrateDB 与跨库 DDL 兼容性测试共用。
+// mainDBModels 是主库的应用表模型清单：启动迁移 migrateDB 按它 AutoMigrate，迁移的目标主库按它做空库检查。
 func mainDBModels() []any {
 	return []any{
 		&channelstore.Channel{},
@@ -304,8 +304,7 @@ func mainDBModels() []any {
 }
 
 // dropLegacyUniqueIndexes 清理 h 所连数据库里旧版 uniqueIndex 标签留下的 UNIQUE 约束与索引，清单与各方言的
-// 取舍见 legacyUniqueConstraint，按 h 的方言取舍。启动迁移 migrateDB、存量库的对账迁移与数据库预迁移的目标库建图
-// 共用这一个函数。
+// 取舍见 legacyUniqueConstraint，按 h 的方言取舍。启动迁移 migrateDB 与存量库的对账迁移共用这一个函数。
 //
 // 根因：GORM AutoMigrate 的 MigrateColumnUnique 会查询 information_schema.table_constraints，
 // 如果检测到列有 UNIQUE 约束而模型定义中 field.Unique 为 false（因为用的是 uniqueIndex tag），

@@ -154,7 +154,7 @@ func copyLiveOpenSQLite(t *testing.T) *dbstore.Handle {
 	return dbstore.NewHandle(db, dialect.SQLite)
 }
 
-// copyLiveOpenPeer 按迁移目标库的方式打开并准备 peer：清空、建表、确认为空库。
+// copyLiveOpenPeer 按迁移目标库的方式打开并准备 peer：清空之后做全新安装，再确认它是空库。
 // 测试结束时把 peer 里的数据表全部删掉，不留给别的测试。
 func copyLiveOpenPeer(t *testing.T, peer storetest.Target) *dbstore.Handle {
 	t.Helper()
@@ -171,8 +171,8 @@ func copyLiveOpenPeer(t *testing.T, peer storetest.Target) *dbstore.Handle {
 		copyLiveClose(t, "目标库 "+string(peer.Kind), handle.DB)
 	})
 	storetest.DropAllTables(t, handle.DB)
-	if err := autoMigrateTargetMainSchema(handle); err != nil {
-		t.Fatalf("目标库 %s 建表失败: %v", peer.Kind, err)
+	if err := readyTargetMainDB(context.Background(), handle, false); err != nil {
+		t.Fatalf("目标库 %s 全新安装失败: %v", peer.Kind, err)
 	}
 	if err := ensureTargetMainDBEmptyOrForce(context.Background(), handle.DB, false); err != nil {
 		t.Fatalf("刚建好的目标库 %s 应为空库: %v", peer.Kind, err)

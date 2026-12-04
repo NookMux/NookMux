@@ -11,6 +11,8 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/log"
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/user"
@@ -18,12 +20,19 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// 本文件在内存 SQLite 上固定迁移目标库的检查顺序。目标库先通过检查、之后才建图：
-//   - 空库检查在建图之前执行，目标库尚未建出的表不算有数据（TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt）；
-//   - 目标库不是空库而又未带 Force 时，同类型迁移与数据库预迁移共用的就绪步骤在建图之前拒绝，
-//     目标库的结构与数据不变；带 Force 时不检查空库，直接建图（TestReadyTarget*RejectsNonEmptyTargetBeforeDDL、
+// 本文件在内存 SQLite 上固定迁移目标库的检查顺序与就绪之后的状态。目标库先通过检查、之后才改动它：
+//   - 空库检查在改动之前执行，目标库尚未建出的表不算有数据（TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt）；
+//   - 目标库不是空库而又未带 Force 时，同类型迁移与数据库预迁移共用的就绪步骤在改动之前拒绝，目标库的结构与
+//     数据不变；带 Force 时不检查空库（TestReadyTarget*RejectsNonEmptyTargetBeforeDDL、
 //     TestSameTypeTargetRejectsNonEmptyTargetBeforeDDL）；
-//   - 同库判定对 SQLite 源库不做比较，其余源库取不到连接标识时拒绝继续（TestCheckNotSameDB*）。
+//   - 带 Force 时目标库里属于本应用的表（应用表与版本表）删除，再做全新安装：全部的表与索引齐全，原有数据
+//     不在，版本表记录的是全新库；不属于本应用的表连同它的数据保持不动
+//     （TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL、TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL、
+//     TestReadyTargetMainDBForceDropsVersionTable）；清空出错时返回带着表名的错误，全新安装不执行
+//     （TestReadyTargetMainDBReturnsDropTableError）；
+//   - 同库判定对 SQLite 源库不做比较，其余源库取不到连接标识时拒绝继续（TestCheckNotSameDB*）；
+//   - 目标库的同库校验覆盖两个源库：目标主库、独立的目标日志库各与源主库和源日志库比较，错误指出的是
+//     实际比较的那两个库（TestTargetChecksCompareBothSources）。
 //
 // db_migrate_target_guard_live_test.go 在真实数据库上验证同一条路径，并共用这里的数据准备与断言。
 
@@ -91,6 +100,25 @@ func requireSameSnapshot(t *testing.T, label string, before, after targetSnapsho
 	}
 }
 
+// requireFreshTargetMain 断言 handle 上的目标主库是全新安装出的库：主库轨道与日志库轨道的版本行都是版本 1 的 init
+// 与版本 2 的 reconcile_legacy，没有基线行。
+func requireFreshTargetMain(t *testing.T, handle *dbstore.Handle, kind dialect.Kind) {
+	t.Helper()
+
+	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
+		assertVersionRows(t, handle, track, kind, []wantApplied{initVersionRow, reconcileRow})
+	}
+}
+
+// requireFreshTargetLog 断言 handle 上的独立日志目标库是全新安装出的库：日志库轨道的版本行是版本 1 的 init 与
+// 版本 2 的 reconcile_legacy，没有基线行；主库轨道没有版本行。
+func requireFreshTargetLog(t *testing.T, handle *dbstore.Handle, kind dialect.Kind) {
+	t.Helper()
+
+	assertVersionRows(t, handle, dbschema.TrackLog, kind, []wantApplied{initVersionRow, reconcileRow})
+	assertVersionRows(t, handle, dbschema.TrackMain, kind, nil)
+}
+
 // seedGuardRows 给 handle 上 model 对应的表写入 count 行完整数据。
 func seedGuardRows(t *testing.T, handle *gorm.DB, model any, count int) {
 	t.Helper()
@@ -105,8 +133,8 @@ func seedGuardRows(t *testing.T, handle *gorm.DB, model any, count int) {
 	}
 }
 
-// armIndexTrigger 删除 handle 上 model 声明的普通索引 name，并确认它已不在。建图会把它建回来：
-// 检查之后它仍然不在，就说明目标库上没有执行建图。
+// armIndexTrigger 删除 handle 上 model 声明的普通索引 name，并确认它已不在。就绪步骤一旦改动目标库就会把它
+// 建回来：检查之后它仍然不在，就说明目标库上没有执行全新安装。
 func armIndexTrigger(t *testing.T, handle *gorm.DB, model any, name string) {
 	t.Helper()
 
@@ -141,22 +169,39 @@ func initGuardI18n(t *testing.T) {
 	}
 }
 
-// requireSameDBError 断言 err 是 same_db 错误，指出的是 labelKey 对应的那一个库，错误里带着源库
-// 与目标库的连接标识。
-func requireSameDBError(t *testing.T, err error, labelKey string) {
+// requireI18nError 断言 err 是 key 所指的本地化错误，返回它。
+func requireI18nError(t *testing.T, err error, key string) *i18n.Error {
 	t.Helper()
 
-	var sameDB *i18n.Error
-	if !errors.As(err, &sameDB) || sameDB.Key != i18n.MsgDBMigrateSameDB {
-		t.Fatalf("目标库与源库是同一个库，应报 %s，得到 %v", i18n.MsgDBMigrateSameDB, err)
+	var failure *i18n.Error
+	if !errors.As(err, &failure) || failure.Key != key {
+		t.Fatalf("应报 %s，得到 %v", key, err)
 	}
 	if err := i18n.Init(); err != nil {
 		t.Fatalf("i18n.Init 失败: %v", err)
 	}
-	want := i18n.Translate(i18n.DefaultLang, labelKey, nil)
-	if got := sameDB.Params["Label"]; got != want {
-		t.Errorf("错误指出的是 %v，want %v", got, want)
+	return failure
+}
+
+// requireSameDBLabels 断言同库校验错误 failure 的信息里，目标库与源库的名称分别是 targetLabelKey 与
+// sourceLabelKey 对应的名称。
+func requireSameDBLabels(t *testing.T, failure *i18n.Error, targetLabelKey, sourceLabelKey string) {
+	t.Helper()
+
+	for param, labelKey := range map[string]string{"TargetLabel": targetLabelKey, "SourceLabel": sourceLabelKey} {
+		if want := i18n.Translate(i18n.DefaultLang, labelKey, nil); failure.Params[param] != want {
+			t.Errorf("错误里的 %s = %v，want %v", param, failure.Params[param], want)
+		}
 	}
+}
+
+// requireSameDBError 断言 err 是 same_db 错误：它指出 targetLabelKey 与 sourceLabelKey 对应的两个库是同一个
+// 库，错误里带着源库与目标库的连接标识。
+func requireSameDBError(t *testing.T, err error, targetLabelKey, sourceLabelKey string) {
+	t.Helper()
+
+	sameDB := requireI18nError(t, err, i18n.MsgDBMigrateSameDB)
+	requireSameDBLabels(t, sameDB, targetLabelKey, sourceLabelKey)
 	sourceID, _ := sameDB.Params["SourceID"].(string)
 	targetID, _ := sameDB.Params["TargetID"].(string)
 	if sourceID == "" || sourceID != targetID {
@@ -169,7 +214,7 @@ func requireSameDBError(t *testing.T, err error, labelKey string) {
 	}
 }
 
-// TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt 空库检查在目标库建图之前执行：目标库里还没有任何
+// TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt 空库检查在目标库被改动之前执行：目标库里还没有任何
 // 表时判为空库；只建了一部分表时，尚未建出的表不算有数据，有数据的表才让检查不通过。
 func TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt(t *testing.T) {
 	ctx := context.Background()
@@ -196,13 +241,20 @@ func TestEnsureTargetEmptyCheckRunsBeforeSchemaBuilt(t *testing.T) {
 }
 
 // TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL 数据库预迁移与同类型迁移共用的目标主库就绪步骤：
-// 目标主库里有数据而未带 Force 时返回目标主库非空的错误，目标库的结构与数据不变；带 Force 时不检查
-// 空库，建图补齐全部的表与索引，原有数据保留。
+// 目标主库里有数据而未带 Force 时返回目标主库非空的错误，目标库的结构与数据不变，也没有版本表；带 Force 时
+// 不检查空库，目标库里属于本应用的表（应用表与版本表）删除后做全新安装：全部的表与索引齐全，原有数据不在，
+// 版本表记录的是全新库。不属于本应用的表不在清空之列，它的结构与数据保持不变。
 func TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	ctx := context.Background()
 	target := openTargetEmptyTestDB(t, "main", func(db *dbstore.Handle) error {
 		return db.AutoMigrate(&userstore.User{}, &logstore.Log{})
 	})
+	if err := target.Exec("CREATE TABLE unrelated_table (id integer primary key, note text)").Error; err != nil {
+		t.Fatalf("建不属于本应用的表失败: %v", err)
+	}
+	if err := target.Exec("INSERT INTO unrelated_table (id, note) VALUES (1, 'keep')").Error; err != nil {
+		t.Fatalf("写入不属于本应用的表失败: %v", err)
+	}
 	seedGuardRows(t, target, &userstore.User{}, 3)
 	armIndexTrigger(t, target, &userstore.User{}, "idx_users_created_at")
 	before := snapshotTarget(t, target, mainDBModels())
@@ -211,46 +263,134 @@ func TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetMainNotEmpty, "users")
 	requireSameSnapshot(t, "目标主库", before, snapshotTarget(t, target, mainDBModels()))
+	assertNoVersionTable(t, copyTestHandle(target), dbschema.TrackMain)
 
 	if err := readyTargetMainDB(ctx, copyTestHandle(target), true); err != nil {
 		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
 	}
 	for _, model := range mainDBModels() {
 		if !target.Migrator().HasTable(model) {
-			t.Errorf("带 Force 时建图应建出表 %T", model)
+			t.Errorf("带 Force 时全新安装应建出表 %T", model)
 		}
 		assertIndexesComplete(t, target, model)
 	}
-	if rows := targetRows(t, target, &userstore.User{}); rows != 3 {
-		t.Errorf("建图之后 users 的行数 = %d，want 3", rows)
+	if rows := targetRows(t, target, &userstore.User{}); rows != 0 {
+		t.Errorf("带 Force 时就绪之后 users 的行数 = %d，want 0", rows)
 	}
+	if !target.Migrator().HasTable("unrelated_table") {
+		t.Fatal("带 Force 时不属于本应用的表应保持不动，unrelated_table 已不在")
+	}
+	var note string
+	if err := target.Raw("SELECT note FROM unrelated_table WHERE id = 1").Scan(&note).Error; err != nil {
+		t.Fatalf("读取不属于本应用的表失败: %v", err)
+	}
+	if note != "keep" {
+		t.Errorf("带 Force 时 unrelated_table 里原有的数据 = %q，want keep", note)
+	}
+	requireFreshTargetMain(t, copyTestHandle(target), dialect.SQLite)
 }
 
-// TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL 独立的日志目标库的规则同目标主库。
+// TestReadyTargetMainDBForceDropsVersionTable 带 Force 的目标主库里原有的版本表一并删除、由全新安装重新建出：
+// 未带 Force 时按存量库准备的目标主库（版本表里有基线行）带 Force 再准备一次之后，两条轨道的版本行都是全新库
+// 的那几行，没有基线行，原有数据不在。
+func TestReadyTargetMainDBForceDropsVersionTable(t *testing.T) {
+	ctx := context.Background()
+	target := openTargetEmptyTestDB(t, "main", func(db *dbstore.Handle) error {
+		return db.AutoMigrate(&userstore.User{})
+	})
+	if err := readyTargetMainDB(ctx, copyTestHandle(target), false); err != nil {
+		t.Fatalf("未带 Force 时目标主库就绪失败: %v", err)
+	}
+	for _, track := range []dbschema.Track{dbschema.TrackMain, dbschema.TrackLog} {
+		assertVersionRows(t, copyTestHandle(target), track, dialect.SQLite, []wantApplied{baselineVersionRow, initVersionRow, reconcileRow})
+	}
+	seedGuardRows(t, target, &userstore.User{}, 3)
+
+	if err := readyTargetMainDB(ctx, copyTestHandle(target), true); err != nil {
+		t.Fatalf("带 Force 时目标主库就绪失败: %v", err)
+	}
+
+	if rows := targetRows(t, target, &userstore.User{}); rows != 0 {
+		t.Errorf("带 Force 时就绪之后 users 的行数 = %d，want 0", rows)
+	}
+	requireFreshTargetMain(t, copyTestHandle(target), dialect.SQLite)
+}
+
+// TestReadyTargetMainDBReturnsDropTableError 带 Force 时清空目标主库出错：返回「目标主库建表/迁移失败」错误，
+// 本地化之后的信息里带着出错的表名与原因，原因也保持在错误链里；全新安装没有执行，删除失败的表连同它的数据
+// 留在库里，库里没有版本表。
+func TestReadyTargetMainDBReturnsDropTableError(t *testing.T) {
+	ctx := context.Background()
+	initGuardI18n(t)
+	target := openTargetEmptyTestDB(t, "main", func(db *dbstore.Handle) error {
+		return db.AutoMigrate(&userstore.User{})
+	})
+	seedGuardRows(t, target, &userstore.User{}, 3)
+	failFirstStatementContaining(t, target, "DROP TABLE IF EXISTS `users`")
+
+	err := readyTargetMainDB(ctx, copyTestHandle(target), true)
+
+	if !errors.Is(err, errTargetFault) {
+		t.Fatalf("清空目标库出错时应返回带注入错误的错误，得到 %v", err)
+	}
+	var failure *i18n.Error
+	if !errors.As(err, &failure) || failure.Key != i18n.MsgDBMigrateSchemaTargetMainFail {
+		t.Fatalf("清空目标库出错时应报 %s，得到 %v", i18n.MsgDBMigrateSchemaTargetMainFail, err)
+	}
+	if message := failure.TranslateLocalized(i18n.DefaultLang); !strings.Contains(message, "users") {
+		t.Errorf("错误信息 %q 里没有出错的表名 users", message)
+	}
+	if !target.Migrator().HasTable(&userstore.User{}) {
+		t.Error("删除失败的表 users 不应消失")
+	}
+	if rows := targetRows(t, target, &userstore.User{}); rows != 3 {
+		t.Errorf("清空出错之后 users 的行数 = %d，want 3", rows)
+	}
+	assertNoVersionTable(t, copyTestHandle(target), dbschema.TrackMain)
+}
+
+// TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL 独立的日志目标库的规则同目标主库，全新安装执行的是
+// 日志库轨道；带 Force 时库里的应用表与版本表删除，不属于本应用的表连同它的数据保持不动。
 func TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	ctx := context.Background()
-	target := openTargetEmptyTestDB(t, "log", autoMigrateTargetLogSchema)
+	mainDB := openFreshTargetMain(t, "main-of-log")
+	target := openTargetEmptyTestDB(t, "log", freshTargetLog(mainDB))
+	if err := target.Exec("CREATE TABLE unrelated_table (id integer primary key, note text)").Error; err != nil {
+		t.Fatalf("建不属于本应用的表失败: %v", err)
+	}
+	if err := target.Exec("INSERT INTO unrelated_table (id, note) VALUES (1, 'keep')").Error; err != nil {
+		t.Fatalf("写入不属于本应用的表失败: %v", err)
+	}
 	seedGuardRows(t, target, &logstore.Log{}, 3)
 	armIndexTrigger(t, target, &logstore.Log{}, "idx_created_at_type")
 	models := []any{&logstore.Log{}}
 	before := snapshotTarget(t, target, models)
 
-	err := readyTargetLogDB(ctx, copyTestHandle(target), false)
+	err := readyTargetLogDB(ctx, copyTestHandle(target), mainDB, false)
 
 	requireNotEmptyError(t, err, i18n.MsgDBMigrateTargetLogNotEmpty, "logs")
 	requireSameSnapshot(t, "目标日志库", before, snapshotTarget(t, target, models))
+	assertVersionRows(t, copyTestHandle(target), dbschema.TrackLog, dialect.SQLite, []wantApplied{initVersionRow, reconcileRow})
 
-	if err := readyTargetLogDB(ctx, copyTestHandle(target), true); err != nil {
+	if err := readyTargetLogDB(ctx, copyTestHandle(target), mainDB, true); err != nil {
 		t.Fatalf("带 Force 时目标日志库就绪失败: %v", err)
 	}
 	assertIndexesComplete(t, target, &logstore.Log{})
-	if rows := targetRows(t, target, &logstore.Log{}); rows != 3 {
-		t.Errorf("建图之后 logs 的行数 = %d，want 3", rows)
+	if rows := targetRows(t, target, &logstore.Log{}); rows != 0 {
+		t.Errorf("带 Force 时就绪之后 logs 的行数 = %d，want 0", rows)
 	}
+	var note string
+	if err := target.Raw("SELECT note FROM unrelated_table WHERE id = 1").Scan(&note).Error; err != nil {
+		t.Fatalf("读取不属于本应用的表失败: %v", err)
+	}
+	if note != "keep" {
+		t.Errorf("带 Force 时 unrelated_table 里的数据 = %q，want keep", note)
+	}
+	requireFreshTargetLog(t, copyTestHandle(target), dialect.SQLite)
 }
 
 // TestSameTypeTargetRejectsNonEmptyTargetBeforeDDL 同类型迁移的目标主库在通过同库校验之后，先做空库
-// 检查、后建图：未带 Force 时非空的目标主库被拒绝，结构与数据不变。
+// 检查、后就绪：未带 Force 时非空的目标主库被拒绝，结构与数据不变；带 Force 时目标库清空后全新安装。
 func TestSameTypeTargetRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	ctx := context.Background()
 	target := openTargetEmptyTestDB(t, "same-type-main", func(db *dbstore.Handle) error {
@@ -274,15 +414,20 @@ func TestSameTypeTargetRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	}
 	for _, model := range mainDBModels() {
 		if !target.Migrator().HasTable(model) {
-			t.Errorf("带 Force 时建图应建出表 %T", model)
+			t.Errorf("带 Force 时全新安装应建出表 %T", model)
 		}
 	}
+	if rows := targetRows(t, target, &userstore.User{}); rows != 0 {
+		t.Errorf("带 Force 时就绪之后 users 的行数 = %d，want 0", rows)
+	}
+	requireFreshTargetMain(t, copyTestHandle(target), dialect.SQLite)
 }
 
 // TestCheckNotSameDBSkipsSQLiteSource 源库为 SQLite 时不比较连接标识：两个连接都是 nil 也照常通过。
 func TestCheckNotSameDBSkipsSQLiteSource(t *testing.T) {
 	job := newDBPreMigrateJob("", infradb.DatabaseTypeSQLite, infradb.DatabaseTypeMySQL, DBPreMigrateStartParams{})
-	if err := checkNotSameDB(job, nil, infradb.DatabaseTypeSQLite, nil, infradb.DatabaseTypeMySQL, i18n.MsgDBMigrateMainLabel); err != nil {
+	if err := checkNotSameDB(job, nil, infradb.DatabaseTypeSQLite, nil, infradb.DatabaseTypeMySQL,
+		i18n.MsgDBMigrateMainLabel, i18n.MsgDBMigrateMainLabel); err != nil {
 		t.Errorf("SQLite 源库不做同库比较，得到 %v", err)
 	}
 	if got := job.snapshot().Logs; len(got) != 0 {
@@ -293,17 +438,49 @@ func TestCheckNotSameDBSkipsSQLiteSource(t *testing.T) {
 // TestCheckNotSameDBFailsWhenIdentityUnavailable 源库或目标库的连接标识取不到时拒绝继续，返回列出
 // 两侧原因的校验失败错误。这里让一个 SQLite 连接冒充 MySQL 连接，它的连接标识查询必然出错。
 func TestCheckNotSameDBFailsWhenIdentityUnavailable(t *testing.T) {
+	initGuardI18n(t)
 	handle := openTargetEmptyTestDB(t, "identity", func(*dbstore.Handle) error { return nil })
 	job := newDBPreMigrateJob("", infradb.DatabaseTypeMySQL, infradb.DatabaseTypeMySQL, DBPreMigrateStartParams{})
 
-	err := checkNotSameDB(job, handle, infradb.DatabaseTypeMySQL, handle, infradb.DatabaseTypeMySQL, i18n.MsgDBMigrateMainLabel)
+	err := checkNotSameDB(job, handle, infradb.DatabaseTypeMySQL, handle, infradb.DatabaseTypeMySQL,
+		i18n.MsgDBMigrateMainLabel, i18n.MsgDBMigrateMainLabel)
 
-	var failure *i18n.Error
-	if !errors.As(err, &failure) || failure.Key != i18n.MsgDBMigrateVerifySameDBFail {
-		t.Fatalf("连接标识取不到时应报 %s，得到 %v", i18n.MsgDBMigrateVerifySameDBFail, err)
-	}
+	failure := requireI18nError(t, err, i18n.MsgDBMigrateVerifySameDBFail)
+	requireSameDBLabels(t, failure, i18n.MsgDBMigrateMainLabel, i18n.MsgDBMigrateMainLabel)
 	if failure.Params["SourceErr"] == nil || failure.Params["TargetErr"] == nil {
 		t.Errorf("校验失败错误应列出两侧的原因：%v", failure.Params)
+	}
+}
+
+// TestTargetChecksCompareBothSources 目标库的同库校验覆盖两个源库：目标主库依次与源主库、源日志库比较，独立的
+// 目标日志库依次与源日志库、源主库比较，错误信息指出的是实际比较的那两个库。这里让一个 SQLite 连接冒充
+// MySQL 连接：它的连接标识取不到，与它比较时就报出校验失败；另一个源库按 SQLite 给出，不做比较。
+func TestTargetChecksCompareBothSources(t *testing.T) {
+	initGuardI18n(t)
+	handle := openTargetEmptyTestDB(t, "identity", func(*dbstore.Handle) error { return nil })
+	job := newDBPreMigrateJob("", infradb.DatabaseTypeSQLite, infradb.DatabaseTypeMySQL, DBPreMigrateStartParams{})
+	const mysql, sqlite = infradb.DatabaseTypeMySQL, infradb.DatabaseTypeSQLite
+
+	sources := migrateSources{main: handle, mainType: sqlite, log: handle, logType: mysql}
+	err := checkTargetMainDBNotSource(job, sources, handle, mysql)
+	requireSameDBLabels(t, requireI18nError(t, err, i18n.MsgDBMigrateVerifySameDBFail),
+		i18n.MsgDBMigrateMainLabel, i18n.MsgDBMigrateLogLabel)
+
+	sources = migrateSources{main: handle, mainType: mysql, log: handle, logType: sqlite}
+	err = checkTargetLogDBNotSource(job, sources, handle, mysql)
+	requireSameDBLabels(t, requireI18nError(t, err, i18n.MsgDBMigrateVerifySameDBFail),
+		i18n.MsgDBMigrateLogLabel, i18n.MsgDBMigrateMainLabel)
+
+	// 两个源库都是 SQLite 时两次比较都不做，校验通过，也不记同库校验的日志。
+	sources = migrateSources{main: handle, mainType: sqlite, log: handle, logType: sqlite}
+	if err := checkTargetMainDBNotSource(job, sources, handle, mysql); err != nil {
+		t.Errorf("源库都是 SQLite 时不做同库比较，目标主库的校验得到 %v", err)
+	}
+	if err := checkTargetLogDBNotSource(job, sources, handle, mysql); err != nil {
+		t.Errorf("源库都是 SQLite 时不做同库比较，目标日志库的校验得到 %v", err)
+	}
+	if got := job.snapshot().Logs; len(got) != 0 {
+		t.Errorf("不做比较时不记同库校验的日志，得到 %v", got)
 	}
 }
 
