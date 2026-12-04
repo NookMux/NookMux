@@ -113,10 +113,12 @@ func initScriptChecksum(t *testing.T, kind dialect.Kind, track dbschema.Track) s
 	return hex.EncodeToString(sum[:])
 }
 
-// wantApplied 是一行期望的版本：版本号与名称。
+// wantApplied 是一行期望的版本：版本号、名称与校验和。
 type wantApplied struct {
 	version int
 	name    string
+	// checksum 是脚本版本的版本行里的校验和（脚本的 SHA-256）；没有给出时取占位值。
+	checksum string
 }
 
 // baselineVersionRow 与 initVersionRow 是存量库打基线之后一定有的两行：版本 0 的基线行与版本 1 的行。
@@ -129,7 +131,8 @@ var (
 var reconcileRow = wantApplied{version: reconcileLegacyVersion, name: reconcileLegacyName}
 
 // assertVersionRows 断言 track 轨道的版本行与 want 逐行相同：名称、校验和与 rollback_safe 声明。
-// 版本 1 的校验和是这个库种类版本 1 脚本的 SHA-256，其余版本是 Go 迁移与基线的占位值。
+// 版本 1 的校验和是这个库种类版本 1 脚本的 SHA-256；其余版本给出 checksum 时是它，没有给出时取 Go 迁移与基线的
+// 占位值。
 func assertVersionRows(t *testing.T, handle *dbstore.Handle, track dbschema.Track, kind dialect.Kind, want []wantApplied) {
 	t.Helper()
 	applied, exists, err := dbschema.ReadApplied(context.Background(), handle, track)
@@ -142,8 +145,11 @@ func assertVersionRows(t *testing.T, handle *dbstore.Handle, track dbschema.Trac
 	wantRows := make([]dbschema.Applied, 0, len(want))
 	for _, w := range want {
 		row := dbschema.Applied{Version: w.version, Name: w.name, Checksum: dbschema.ChecksumPlaceholder, RollbackSafe: true}
-		if w.version == 1 {
+		switch {
+		case w.version == 1:
 			row.Checksum = initScriptChecksum(t, kind, track)
+		case w.checksum != "":
+			row.Checksum = w.checksum
 		}
 		wantRows = append(wantRows, row)
 	}
@@ -670,8 +676,8 @@ func (runs sampleRuns) assertTrack(t *testing.T, track dbschema.Track, marked, u
 }
 
 // sampleRows 给出示例数据版本的版本行。
-var sampleRows = []wantApplied{{3, sampleMainMarked}, {4, sampleMainUnmarked}}
-var sampleLogRows = []wantApplied{{3, sampleLogMarked}, {4, sampleLogUnmarked}}
+var sampleRows = []wantApplied{{version: 3, name: sampleMainMarked}, {version: 4, name: sampleMainUnmarked}}
+var sampleLogRows = []wantApplied{{version: 3, name: sampleLogMarked}, {version: 4, name: sampleLogUnmarked}}
 
 // reconcileUnit 记录对账迁移里一个提交单元（一个模型）的耗时与它发出的 DDL 语句。
 type reconcileUnit struct {

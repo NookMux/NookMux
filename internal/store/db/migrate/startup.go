@@ -23,6 +23,14 @@ var replicaVersionWait = dbschema.DefaultLockWait
 // replicaRecheckInterval 是从节点等待主节点完成迁移期间两次重读版本行之间的间隔。
 var replicaRecheckInterval = 3 * time.Second
 
+// startupLockWait 是主节点的启动迁移等迁移锁的上限，零值取执行器的默认值（dbschema.DefaultLockWait）。等待到期时
+// 启动以包装 dbschema.ErrLockHeld 的错误终止。用例经它调短等待上限。
+var startupLockWait time.Duration
+
+// startupScriptFS 给出启动迁移与从节点核对构造计划所用的脚本目录：内嵌目录 sql/，其下按数据库种类与轨道分目录。
+// 用例经它换成改写过的脚本目录，或者带有只供测试的版本的脚本目录。
+var startupScriptFS = func() (fs.FS, error) { return fs.Sub(dbschema.ScriptFS, initScriptRoot) }
+
 // startupStatementObserver 在启动迁移期间接在执行器的语句观测入口上，执行器每下发一条脚本语句调用它一次；为 nil 时
 // 不观察。用例经它记录一次启动发出的全部脚本语句。
 var startupStatementObserver func(dbschema.Statement)
@@ -41,11 +49,11 @@ func startupTracks() []dbschema.Track {
 	return []dbschema.Track{dbschema.TrackMain}
 }
 
-// startupPlan 用内嵌的脚本目录与 GoVersions 登记的 Go 迁移构造计划，启动迁移与从节点核对共用它。
+// startupPlan 用 startupScriptFS 给出的脚本目录与 GoVersions 登记的 Go 迁移构造计划，启动迁移与从节点核对共用它。
 func startupPlan() (*dbschema.Plan, error) {
-	scripts, err := fs.Sub(dbschema.ScriptFS, initScriptRoot)
+	scripts, err := startupScriptFS()
 	if err != nil {
-		return nil, fmt.Errorf("取出内嵌的脚本目录失败: %w", err)
+		return nil, fmt.Errorf("取出启动迁移的脚本目录失败: %w", err)
 	}
 	plan, err := dbschema.NewPlan(scripts, GoVersions())
 	if err != nil {
@@ -81,8 +89,8 @@ func logMigrationProgress(format string, args ...any) {
 }
 
 // migrateStartupDatabase 是主节点对主库的启动迁移：读出主库里的旧标记，经执行器执行 startupTracks 给出的轨道。全新库从
-// 版本 1 起执行；存量库按旧标记打基线之后执行其余版本，只对存量库执行的对账迁移也在其中。等待迁移锁与迁移语句等锁的
-// 时限取执行器的默认值。读标记、构造计划与执行迁移的失败都返回带上下文的错误。
+// 版本 1 起执行；存量库按旧标记打基线之后执行其余版本，只对存量库执行的对账迁移也在其中。等迁移锁的时限取
+// startupLockWait，迁移语句等锁的时限取执行器的默认值。读标记、构造计划与执行迁移的失败都返回带上下文的错误。
 func migrateStartupDatabase(ctx context.Context) error {
 	markers, err := readLegacyMarkerKeys()
 	if err != nil {
@@ -96,6 +104,7 @@ func migrateStartupDatabase(ctx context.Context) error {
 		Tracks:           startupTracks(),
 		AppTables:        appTables,
 		LegacyMarkers:    markers,
+		LockWait:         startupLockWait,
 		Logf:             logMigrationProgress,
 		ObserveStatement: startupStatementObserver,
 	})
@@ -106,8 +115,8 @@ func migrateStartupDatabase(ctx context.Context) error {
 }
 
 // migrateStartupLog 是主节点对独立部署的日志库的启动迁移：经执行器只执行日志库轨道，主库句柄交给执行器，供日志库轨道
-// 的数据版本读主库的渠道清单。日志库是存量库时打基线要用的旧标记同样从主库的 options 表读出。主库连接尚未建立时
-// 返回错误：没有主库句柄，日志库轨道的迁移不能执行。
+// 的数据版本读主库的渠道清单。日志库是存量库时打基线要用的旧标记同样从主库的 options 表读出。等迁移锁的时限与
+// 迁移主库时相同。主库连接尚未建立时返回错误：没有主库句柄，日志库轨道的迁移不能执行。
 func migrateStartupLog(ctx context.Context) error {
 	if dbstore.DB == nil {
 		return errors.New("迁移日志库失败: 主库连接尚未建立，日志库轨道的迁移要读主库")
@@ -124,6 +133,7 @@ func migrateStartupLog(ctx context.Context) error {
 		Tracks:           []dbschema.Track{dbschema.TrackLog},
 		AppTables:        appTables,
 		LegacyMarkers:    markers,
+		LockWait:         startupLockWait,
 		MainDB:           dbstore.DB,
 		Logf:             logMigrationProgress,
 		ObserveStatement: startupStatementObserver,
