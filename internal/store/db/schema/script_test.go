@@ -170,6 +170,15 @@ func TestLoadAcceptsRepeatableStatements(t *testing.T) {
 		{"加列语句的默认值是括号", "mysql", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c varchar(10) DEFAULT '('\n{{- end }}")},
 		{"条件外面带括号", "postgres", script("true", "{{- if (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
 		{"not 与条件外面都带括号", "mysql", script("true", "{{- if (not (hasColumn \"t\" \"c\"))}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}")},
+		{"MySQL 的建表语句带等号两侧有空格的表选项", "mysql", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ENGINE = InnoDB AUTO_INCREMENT = 3")},
+		{"PostgreSQL 的建表语句带存储参数", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int) WITH (fillfactor = 70)")},
+		{"PostgreSQL 的建表语句带 ON COMMIT DROP", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ON COMMIT DROP")},
+		{"守卫之内的建表语句带 ON COMMIT PRESERVE ROWS", "postgres", script("true", "{{- if not (hasTable \"t\")}}\nCREATE TABLE t (a int) ON COMMIT PRESERVE ROWS\n{{- end }}")},
+		{"PostgreSQL 的建索引语句带存储参数与条件", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t USING gin (a) WITH (fastupdate = off) WHERE b IS NULL")},
+		{"PostgreSQL 的删表语句带 RESTRICT", "postgres", script("true", "DROP TABLE IF EXISTS t RESTRICT")},
+		{"PostgreSQL 的删索引语句带 CASCADE", "postgres", script("true", "DROP INDEX IF EXISTS i CASCADE")},
+		{"加列语句的类型带长度与小数位、默认值带括号", "postgres", script("true", "ALTER TABLE t ADD COLUMN IF NOT EXISTS c numeric(10, 2) DEFAULT (0)")},
+		{"行尾只有 -- 的注释", "postgres", "-- @rollback_safe true\n--\n-- @statement\n--\nCREATE TABLE IF NOT EXISTS t (a int) -- 说明 --\n--"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { loadOK(t, c.dir, 2, "change", c.body) })
@@ -240,6 +249,17 @@ func TestLoadRejectsNonRepeatableStatements(t *testing.T) {
 		{"条件相同的两个守卫各有一条语句", "sqlite", script("true", "{{if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{end}}{{if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{end}}"), "一个语句块里只能有一条语句"},
 		{"嵌套守卫的内外各有一条语句", "sqlite", script("true", "{{if hasTable \"t\"}}\n{{if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{end}}\nDROP TABLE t\n{{end}}"), "一个语句块里只能有一条语句"},
 		{"外层守卫之内并列的两条语句", "postgres", script("true", "{{if hasTable \"t\"}}\n{{if not (hasColumn \"t\" \"a\")}}\nALTER TABLE t ADD COLUMN a int\n{{end}}\n{{if not (hasColumn \"t\" \"b\")}}\nALTER TABLE t ADD COLUMN b int\n{{end}}\n{{end}}"), "一个语句块里只能有一条语句"},
+		{"建表语句的表选项后面跟着第二条语句", "mysql", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ENGINE=InnoDB ALTER TABLE t ADD COLUMN b int"), "一个语句块里只能有一条语句"},
+		{"建表语句的表选项与第二条语句之间隔着注释", "mysql", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ENGINE = InnoDB\n-- 注释\nDROP TABLE t"), "一个语句块里只能有一条语句"},
+		{"建表语句的存储参数后面跟着第二条语句", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int) WITH (fillfactor = 70) ALTER TABLE t ADD COLUMN b int"), "一个语句块里只能有一条语句"},
+		{"建表语句的 ON COMMIT DROP 后面跟着第二条语句", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ON COMMIT DROP DROP TABLE t"), "一个语句块里只能有一条语句"},
+		{"带 CASCADE 的删表语句后面跟着第二条语句", "postgres", script("true", "DROP TABLE IF EXISTS t CASCADE CREATE INDEX IF NOT EXISTS i ON u (c)"), "一个语句块里只能有一条语句"},
+		{"带 CASCADE 的删索引语句后面跟着第二条语句", "postgres", script("true", "DROP INDEX IF EXISTS i CASCADE ALTER TABLE t ADD COLUMN IF NOT EXISTS c int"), "一个语句块里只能有一条语句"},
+		{"部分索引的条件后面跟着第二条语句", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t (a) WHERE b IS NULL DROP TABLE t"), "一个语句块里只能有一条语句"},
+		{"建索引语句的存储参数后面跟着第二条语句", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t USING gin (a) WITH (fastupdate = off) DROP INDEX j"), "一个语句块里只能有一条语句"},
+		{"守卫之内的建表语句在表选项后面跟着第二条语句", "mysql", script("true", "{{- if not (hasTable \"t\")}}\nCREATE TABLE t (a int) ENGINE=InnoDB DROP TABLE t\n{{- end }}"), "一个语句块里只能有一条语句"},
+		{"守卫之内的加列语句在类型后面跟着第二条语句", "mysql", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int DROP TABLE t\n{{- end }}"), "一个语句块里只能有一条语句"},
+		{"守卫之内的删表语句在 CASCADE 后面跟着第二条语句", "postgres", script("true", "{{- if hasTable \"t\"}}\nDROP TABLE t CASCADE DROP TABLE u\n{{- end }}"), "一个语句块里只能有一条语句"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

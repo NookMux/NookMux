@@ -299,7 +299,7 @@ func splitScript(text string, p string) (header []string, blocks []string, err e
 }
 
 // parseScriptHeader 核对脚本第一个标记行之前的文本：只允许空行、行注释与 -- @rollback_safe 声明，并且
-// rollback_safe 必须恰好声明一次。
+// rollback_safe 必须恰好声明一次。行注释是 -- 后面跟空白的行，或者整行只有 --。
 func parseScriptHeader(p string, header []string) (bool, error) {
 	rollbackSafe := RollbackSafeUnset
 	for _, line := range header {
@@ -307,7 +307,7 @@ func parseScriptHeader(p string, header []string) (bool, error) {
 		if trimmed == "" {
 			continue
 		}
-		if !strings.HasPrefix(trimmed, "-- ") {
+		if trimmed != "--" && !strings.HasPrefix(trimmed, "-- ") {
 			return false, fmt.Errorf("脚本 %s 的第一个标记行之前只能有注释与声明，这里是 %q", p, trimmed)
 		}
 		body := strings.TrimSpace(strings.TrimPrefix(trimmed, "--"))
@@ -596,7 +596,8 @@ func preview(text string) string {
 	return text
 }
 
-// stripSQLComments 去掉 SQL 文本里的注释，保留其余内容。行注释 -- 的后面必须跟空白或行尾。
+// stripSQLComments 去掉 SQL 文本里的注释，保留其余内容。行注释 -- 的后面直接接着文字时报错：它的后面必须是
+// 空白或者行尾。
 func stripSQLComments(text string) (string, error) {
 	var out strings.Builder
 	for i := 0; i < len(text); {
@@ -620,7 +621,7 @@ func stripSQLComments(text string) (string, error) {
 				i++
 			}
 		case c == '-' && i+1 < len(text) && text[i+1] == '-':
-			if end := i + 2; end < len(text) && text[end] != ' ' && text[end] != '\t' {
+			if dashCommentTouchesText(text, i) {
 				return "", errDashComment
 			}
 			for i < len(text) && text[i] != '\n' {

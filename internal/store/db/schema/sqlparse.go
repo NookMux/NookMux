@@ -30,20 +30,33 @@ const (
 	tokenPunct                   // 标点
 )
 
-// errDashComment 表示行注释 -- 的后面没有跟空白：MySQL 把这种写法当作语法错误。
+// errDashComment 表示行注释 -- 的后面直接接着文字：MySQL 把这种写法当作语法错误。行注释的后面必须是空白
+// （换行也算空白）或者行尾。
 var errDashComment = fmt.Errorf("行注释 -- 的后面必须跟空白")
 
+// isSQLSpace 判断 c 是不是 SQL 文本里的空白字符：空格、制表符、换行、回车等。
+func isSQLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+// dashCommentTouchesText 判断 text 里从 i 起的行注释 -- 的后面是不是直接接着文字。行注释的后面必须是空白
+// 或者行尾：注释之后是换行，或者文本到此结束。
+func dashCommentTouchesText(text string, i int) bool {
+	return i+2 < len(text) && !isSQLSpace(text[i+2])
+}
+
 // tokenizeSQL 把一段不含模板写法的 SQL 文本切成词法单元，跳过注释与空白。字符串字面量与带引用符的
-// 标识符各成一个单元，里面的内容不再切分。行注释 -- 的后面不是空白时报错。
+// 标识符各成一个单元，里面的内容不再切分。行注释 -- 的后面直接接着文字时报错：它的后面必须是空白
+// （换行也算空白）或者行尾。
 func tokenizeSQL(text string) ([]sqlToken, error) {
 	var tokens []sqlToken
 	for i := 0; i < len(text); {
 		c := text[i]
 		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f':
+		case isSQLSpace(c):
 			i++
 		case c == '-' && i+1 < len(text) && text[i+1] == '-':
-			if end := i + 2; end < len(text) && text[end] != ' ' && text[end] != '\t' {
+			if dashCommentTouchesText(text, i) {
 				return nil, errDashComment
 			}
 			for i < len(text) && text[i] != '\n' {
@@ -203,9 +216,10 @@ var (
 
 // parseStatement 从一条不带注释与模板写法的 SQL 语句里读出操作与对象。首词只能是 CREATE、ALTER 或
 // DROP；语句里不得有分号；括号必须配对；语句形式必须是加载核对认识的那几种，括号外不得有逗号（一条
-// 语句只带一个子句）；语句的对象之后不得再出现另一条语句。对象之后其余的内容不在核对范围内：建表的表
-// 选项、DROP TABLE … CASCADE、部分索引的 WHERE 子句、列的类型与默认值都可以出现在那里。任何一项不成立
-// 都返回错误并写明原因。
+// 语句只带一个子句）。语句的对象之后只能跟着这一条语句自己的内容：建表的表选项与 ON COMMIT 子句、DROP
+// TABLE … CASCADE、部分索引的 WHERE 子句、列的类型与默认值都可以出现在那里，它们的具体写法不在核对范围内；
+// 但括号外不得再出现以 CREATE、ALTER 或 DROP 开始的内容，那是另一条语句的开头。任何一项不成立都返回错误
+// 并写明原因。
 func parseStatement(sql string) (sqlStatement, error) {
 	tokens, err := tokenizeSQL(sql)
 	if err != nil {
@@ -252,32 +266,30 @@ func parseStatement(sql string) (sqlStatement, error) {
 	if err != nil {
 		return sqlStatement{}, err
 	}
-	if len(tail) == 0 {
-		return stmt, nil
-	}
-	if startsStatement(tail[0]) {
-		return sqlStatement{}, secondStatementError(tail[0])
-	}
-	if !isWord(tokens[0], "ALTER") {
-		return stmt, nil
-	}
-	// CREATE TABLE、CREATE INDEX 与 DROP 的对象到括号清单或名字为止，另一条语句只能紧跟在它后面，上面已经
-	// 核对。ALTER TABLE 的对象是列或索引，后面还跟着列的类型与选项，另一条语句也可能出现在它们之后：括号外
-	// 的词法单元逐个核对。
+	// 语句的对象到括号清单或名字为止，后面是表选项、级联与限制、部分索引的条件、列的类型与选项这些属于这一条
+	// 语句的内容，另一条语句可以出现在它们之后：对象之后的词法单元逐个核对到结尾。括号里的内容是列的类型、
+	// 默认值与存储参数，不属于语句的结构，只跟踪括号的层数。建表语句的 ON COMMIT DROP 是它自己的子句，其中的
+	// DROP 不是语句的开头。
 	depth = 0
-	for _, tok := range tail[1:] {
+	for i := 0; i < len(tail); i++ {
+		tok := tail[i]
 		switch {
 		case isPunct(tok, "("):
 			depth++
 		case isPunct(tok, ")"):
 			depth--
-		default:
-			if depth == 0 && startsStatement(tok) {
-				return sqlStatement{}, secondStatementError(tok)
-			}
+		case depth == 0 && isOnCommitDrop(tail, i):
+			i += 2
+		case depth == 0 && startsStatement(tok):
+			return sqlStatement{}, secondStatementError(tok)
 		}
 	}
 	return stmt, nil
+}
+
+// isOnCommitDrop 判断 tokens[i] 起是不是建表语句的 ON COMMIT DROP 子句。
+func isOnCommitDrop(tokens []sqlToken, i int) bool {
+	return i+2 < len(tokens) && isWord(tokens[i], "ON") && isWord(tokens[i+1], "COMMIT") && isWord(tokens[i+2], "DROP")
 }
 
 // startsStatement 判断 tok 是不是加载核对认识的语句的首词：CREATE、ALTER 或 DROP。
