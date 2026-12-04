@@ -14,6 +14,7 @@
 - **模板参数插值**：文案支持模板变量 `{{.Var}}`，通过 `i18n.T` 或 `httpapi.ApiErrorI18n` 的 args map 动态传入。
 - **自动语言协商**：客户端语言由 `GetLangFromContext` 统一解析请求的 `Accept-Language` header（目前支持 `zh` 与 `en`，默认回落至中文 `DefaultLang`），业务层不得自行重复解析语言。
 - **非翻译场景隔离**：内部系统级日志（`SysError` / `SysLog`）、调试输出及发送给上游大模型服务商的请求体严禁接入翻译。
+- **带原因的错误**：提示里要带上底层原因时，用 `i18n.NewError(key).WithCause(err)` 把原因挂在错误上，文案以 `{{.Error}}` 占位；`Error()` 与 `TranslateLocalized` 都把原因（`Cause`，以及参数里的错误值与本地化错误）翻译后写进占位处，返回的错误与按语言本地化的文本都不会剩下 `<no value>`。
 - **底层依赖守则**：i18n 包不承载业务逻辑；JSON 序列化严格遵守项目规范，调用 `pkg/jsonx`。
 
 ## 初始化

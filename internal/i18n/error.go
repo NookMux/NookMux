@@ -42,7 +42,8 @@ func (e *Error) WithCause(err error) *Error {
 	return e
 }
 
-// Error implements error using Fallback if non-empty, otherwise DefaultLang translation.
+// Error 返回错误的文本：Fallback 非空时就是它，否则是默认语言下的翻译，参数里的错误与 Cause 的取法同
+// TranslateLocalized（参数里的本地化错误与错误值、Cause 都翻译后写进信息）。
 func (e *Error) Error() string {
 	if e == nil {
 		return ""
@@ -50,7 +51,7 @@ func (e *Error) Error() string {
 	if e.Fallback != "" {
 		return e.Fallback
 	}
-	return Translate(DefaultLang, e.Key, e.Params)
+	return e.TranslateLocalized(DefaultLang)
 }
 
 // Unwrap returns the underlying cause error if present.
