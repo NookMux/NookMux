@@ -804,8 +804,9 @@ func TestLiveSameTypeLogTargetInSeparateSchema(t *testing.T) {
 	sourceType := guardDBType(t, peers[0])
 	sources := migrateSources{main: source.DB, mainType: sourceType, log: source.DB, logType: sourceType}
 
+	// 目标主库带着全部主库表：日志库轨道的数据版本经主库句柄读渠道表。
 	targetMain := openMainHandleForSeeding(t)
-	if err := targetMain.AutoMigrate(&userstore.User{}, &logstore.Log{}); err != nil {
+	if err := targetMain.AutoMigrate(mainDBModels()...); err != nil {
 		t.Fatalf("准备目标主库失败: %v", err)
 	}
 	seedGuardRows(t, targetMain.DB, &userstore.User{}, 3)
