@@ -13,9 +13,6 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
-// initScriptRoot 是嵌入目录里脚本所在的子目录，其下按数据库种类与轨道分目录。
-const initScriptRoot = "sql"
-
 // initScriptName 是版本 1 初始脚本的文件名。
 const initScriptName = "0001_init.sql"
 
