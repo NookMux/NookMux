@@ -1,11 +1,13 @@
 package dbcleanup
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -73,7 +75,7 @@ func assertSortedConditions(t *testing.T, got, want []string) {
 	}
 }
 
-// TestOptionRowDeletionsGoThroughDeleteOptions 按键删除配置行的五个入口发出的删除语句都是
+// TestOptionRowDeletionsGoThroughDeleteOptions 按键删除配置行的三个入口发出的删除语句都是
 // optionstore.DeleteOptions 的写法：条件是 key 列的 IN 列表，只含目标键。
 func TestOptionRowDeletionsGoThroughDeleteOptions(t *testing.T) {
 	t.Run("Telegram 登录与 Discord OAuth 下线清理", func(t *testing.T) {
@@ -97,27 +99,6 @@ func TestOptionRowDeletionsGoThroughDeleteOptions(t *testing.T) {
 		assertSortedConditions(t, conditions(), inListDeletes([]string{"token_setting.max_user_tokens"}))
 	})
 
-	t.Run("聊天广场清理", func(t *testing.T) {
-		handle := openChatPlaygroundCleanupDB(t)
-		conditions := recordOptionKeyDeletes(t, handle)
-
-		if err := CleanupRemovedChatPlaygroundData(); err != nil {
-			t.Fatalf("CleanupRemovedChatPlaygroundData 失败: %v", err)
-		}
-		assertSortedConditions(t, conditions(), inListDeletes(removedChatPlaygroundOptionKeys))
-	})
-
-	t.Run("第三方多模态转文本清理", func(t *testing.T) {
-		handle := openMultimodalCleanupDB(t)
-		createOptionRows(t, handle, removedThirdPartyMultimodalOptionKeys[2:]...)
-		conditions := recordOptionKeyDeletes(t, handle)
-
-		if err := CleanupRemovedMultimodalTextMode(); err != nil {
-			t.Fatalf("CleanupRemovedMultimodalTextMode 失败: %v", err)
-		}
-		assertSortedConditions(t, conditions(), inListDeletes(removedThirdPartyMultimodalOptionKeys))
-	})
-
 	t.Run("在用键的旧写法归到规范键时删除旧写法的行", func(t *testing.T) {
 		handle := openOptionsTestDB(t, true)
 		createOptionRows(t, handle, "modelPrice", "ModelPrice")
@@ -128,6 +109,17 @@ func TestOptionRowDeletionsGoThroughDeleteOptions(t *testing.T) {
 		}
 		assertSortedConditions(t, conditions(), inListDeletes([]string{"modelPrice"}))
 	})
+}
+
+// captureSysLog 把 common.SysLog 的输出接到返回的缓冲区，测试结束后复原。
+func captureSysLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	var buffer bytes.Buffer
+	previous := gin.DefaultWriter
+	gin.DefaultWriter = &buffer
+	t.Cleanup(func() { gin.DefaultWriter = previous })
+	return &buffer
 }
 
 // TestRemoveOptionRowIsQuietForAbsentKeys 要删的键已经不在时 removeOptionRow 不报错、不记日志。

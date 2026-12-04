@@ -1,4 +1,4 @@
-package dbcleanup
+package dbmigrate
 
 import (
 	"database/sql"
@@ -9,33 +9,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// 本文件验证带一次性迁移标记的清理在标记出错时的行为：标记读取失败时清理不执行，直接返回
-// 错误——读取失败不代表没有做过，照常执行会把只该完整跑一次的清理再跑一遍；标记落库失败
-// 同样返回错误，由调用方终止迁移。两种情况都不输出 SysError。
-// marker_failure_live_test.go 在真实库上验证同样的行为，并共用这里的故障注入。
-
-// failQueries 让 match 命中的读取语句在执行前失败，其余语句不受影响。
-func failQueries(t *testing.T, handle *gorm.DB, match func(*gorm.DB) bool) (stop func()) {
-	t.Helper()
-
-	queries := handle.Callback().Query()
-	return injectFault(t, callbackSlot{add: queries.Before("gorm:query").Register, remove: queries.Remove}, match)
-}
-
-// failCreates 让 match 命中的插入语句在执行前失败，其余语句不受影响。
-func failCreates(t *testing.T, handle *gorm.DB, match func(*gorm.DB) bool) (stop func()) {
-	t.Helper()
-
-	creates := handle.Callback().Create()
-	return injectFault(t, callbackSlot{add: creates.Before("gorm:create").Register, remove: creates.Remove}, match)
-}
-
-// statementsOnTable 判定一条语句作用在 table 上。
-func statementsOnTable(table string) func(*gorm.DB) bool {
-	return func(tx *gorm.DB) bool {
-		return tx.Statement.Table == table
-	}
-}
+// 本文件验证聊天广场与第三方多模态转文本两个数据版本在启动路径上的一次性迁移标记出错时的行为：标记读取
+// 失败时清理不执行，直接返回错误——读取失败不代表没有做过，照常执行会把只该完整跑一次的清理再跑一遍；标记
+// 落库失败同样返回错误，由调用方终止迁移。两种情况都不输出 SysError。
+// cleanup_marker_failure_live_test.go 在真实库上验证同样的行为，并共用这里的断言。
 
 // assertMarkerRowAbsent 断言 options 表里没有 marker 这一行。
 func assertMarkerRowAbsent(t *testing.T, marker string) {
@@ -82,8 +59,9 @@ func assertSidebarModulesKept(t *testing.T, handle *gorm.DB) {
 // SysError；排除故障后再执行，清理走完并落下标记。
 func TestCleanupRemovedChatPlaygroundDataStopsWhenMarkerReadFails(t *testing.T) {
 	handle := openChatPlaygroundCleanupDB(t)
-	logs := captureSysError(t)
-	stop := failQueries(t, handle, statementsOnTable("options"))
+	logs := captureMigrateSysError(t)
+	injected := errFaultInjected
+	stop := failQueriesOfTable(t, handle, "options", injected)
 
 	requireFaultError(t, CleanupRemovedChatPlaygroundData(), markerRemovedChatPlayground)
 	assertSidebarModulesKept(t, handle)
@@ -105,8 +83,8 @@ func TestCleanupRemovedChatPlaygroundDataStopsWhenMarkerReadFails(t *testing.T) 
 // SysError；排除故障后再执行，清理跑完并留下标记。
 func TestCleanupRemovedChatPlaygroundDataReturnsMarkerWriteError(t *testing.T) {
 	handle := openChatPlaygroundCleanupDB(t)
-	logs := captureSysError(t)
-	stop := failCreates(t, handle, statementsOnTable("options"))
+	logs := captureMigrateSysError(t)
+	stop := failCreatesOfTable(t, handle, "options", errFaultInjected)
 
 	requireFaultError(t, CleanupRemovedChatPlaygroundData(), markerRemovedChatPlayground)
 	assertOptionRows(t, []string{"Notice"})
@@ -129,8 +107,8 @@ func TestCleanupRemovedChatPlaygroundDataReturnsMarkerWriteError(t *testing.T) {
 // 也不输出 SysError；排除故障后再执行，清理走完并落下标记。
 func TestCleanupRemovedMultimodalTextModeStopsWhenMarkerReadFails(t *testing.T) {
 	handle := openMultimodalCleanupDB(t)
-	logs := captureSysError(t)
-	stop := failQueries(t, handle, statementsOnTable("options"))
+	logs := captureMigrateSysError(t)
+	stop := failQueriesOfTable(t, handle, "options", errFaultInjected)
 
 	requireFaultError(t, CleanupRemovedMultimodalTextMode(), markerRemovedMultimodalTextMode)
 	if settings := channelSettings(t, handle); settings["image_auto_convert_to_url"] != true {
@@ -154,8 +132,8 @@ func TestCleanupRemovedMultimodalTextModeStopsWhenMarkerReadFails(t *testing.T) 
 // SysError；排除故障后再执行，清理跑完并留下标记。
 func TestCleanupRemovedMultimodalTextModeReturnsMarkerWriteError(t *testing.T) {
 	handle := openMultimodalCleanupDB(t)
-	logs := captureSysError(t)
-	stop := failCreates(t, handle, statementsOnTable("options"))
+	logs := captureMigrateSysError(t)
+	stop := failCreatesOfTable(t, handle, "options", errFaultInjected)
 
 	requireFaultError(t, CleanupRemovedMultimodalTextMode(), markerRemovedMultimodalTextMode)
 	assertOptionRows(t, []string{"Notice"})

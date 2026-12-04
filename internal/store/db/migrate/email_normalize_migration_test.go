@@ -111,7 +111,7 @@ func TestNormalizeUserEmails(t *testing.T) {
 
 	// 待归一的是 upper、padded、deleted 三个样本与一批填充行。
 	wantUpdated := int64(emailNormalizeBatchSize + 3)
-	updated, err := normalizeUserEmails(handle)
+	updated, err := normalizeUserEmails(mainHandleContext())
 	if err != nil {
 		t.Fatalf("normalizeUserEmails 失败: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestNormalizeUserEmails(t *testing.T) {
 	}
 	assertUserEmails(t, want)
 
-	updated, err = normalizeUserEmails(handle)
+	updated, err = normalizeUserEmails(mainHandleContext())
 	if err != nil {
 		t.Fatalf("重跑 normalizeUserEmails 失败: %v", err)
 	}
@@ -295,7 +295,7 @@ func TestNormalizeUserEmailsKeepsWrittenBatchesWhenLaterBatchFails(t *testing.T)
 		t.Fatalf("注册更新回调失败: %v", err)
 	}
 
-	updated, err := normalizeUserEmails(handle)
+	updated, err := normalizeUserEmails(mainHandleContext())
 	if !errors.Is(err, injected) {
 		t.Fatalf("后一批写回失败时 normalizeUserEmails 报错 = %v, want %v", err, injected)
 	}
@@ -320,7 +320,7 @@ func TestNormalizeUserEmailsKeepsWrittenBatchesWhenLaterBatchFails(t *testing.T)
 	if err := handle.Callback().Update().Remove(failLaterBatch); err != nil {
 		t.Fatalf("移除更新回调失败: %v", err)
 	}
-	updated, err = normalizeUserEmails(handle)
+	updated, err = normalizeUserEmails(mainHandleContext())
 	if err != nil {
 		t.Fatalf("失败排除后重跑 normalizeUserEmails 失败: %v", err)
 	}

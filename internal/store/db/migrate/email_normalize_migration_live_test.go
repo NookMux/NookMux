@@ -108,7 +108,7 @@ func TestLiveEmailNormalizationBackfill(t *testing.T) {
 	}
 
 	// 重跑：已是规范形式的邮箱不再写回。
-	updated, err := normalizeUserEmails(dbstore.DB.DB)
+	updated, err := normalizeUserEmails(mainHandleContext())
 	if err != nil {
 		t.Fatalf("重跑回填失败: %v", err)
 	}

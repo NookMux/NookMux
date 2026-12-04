@@ -27,8 +27,6 @@ func TestCleanupRequiresMainDatabase(t *testing.T) {
 	}{
 		{"CleanupRemovedOptions", CleanupRemovedOptions},
 		{"CleanupRemovedOAuth", CleanupRemovedOAuth},
-		{"CleanupRemovedChatPlaygroundData", CleanupRemovedChatPlaygroundData},
-		{"CleanupRemovedMultimodalTextMode", CleanupRemovedMultimodalTextMode},
 		{"CleanupRemovedTokenSetting", CleanupRemovedTokenSetting},
 		{"NormalizeLegacyOptionKeys", NormalizeLegacyOptionKeys},
 		{"CleanupRemovedQuotaDataCacheStats", func() error {

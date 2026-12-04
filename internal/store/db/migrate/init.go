@@ -240,13 +240,13 @@ func migrateDB() error {
 	if err := mergeLegacyStoredMediaTables(); err != nil {
 		return err
 	}
-	if err := dbcleanup.CleanupRemovedChatPlaygroundData(); err != nil {
+	if err := CleanupRemovedChatPlaygroundData(); err != nil {
 		return err
 	}
 	if err := dbcleanup.CleanupRemovedTokenSetting(); err != nil {
 		return err
 	}
-	if err := dbcleanup.CleanupRemovedMultimodalTextMode(); err != nil {
+	if err := CleanupRemovedMultimodalTextMode(); err != nil {
 		return err
 	}
 	// 在用配置键以小写旧写法存着的行先归到规范键：加载配置时按规范键精确匹配。
