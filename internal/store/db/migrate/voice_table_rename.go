@@ -2,16 +2,22 @@ package dbmigrate
 
 import (
 	"fmt"
+
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/voice"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const legacyMinimaxVoicesTable = "minimax_voices"
 
 // 与 stored_media 合并批次一致的单批读取行数。
 const mergeVoiceBatchSize = 100
+
+// voicesTable 是音色表 voices 的表名。
+const voicesTable = "voices"
 
 // legacyMinimaxVoiceIndexes 是旧表 minimax_voices 上的旧命名索引。
 // RenameTable 不会重命名索引，需要删除后由 AutoMigrate 按新模型重建。
@@ -29,36 +35,56 @@ var legacyMinimaxVoiceIndexes = []string{
 //   - 新旧表并存（升级后回滚旧版本，旧版本重新建表写入）：以 voice_id 为合并键
 //     把旧表数据并入 voices，主键重新分配，完成后删除旧表；
 //   - 并存的旧表为空：直接删除。
-//
-// 旧名索引的清理不依赖旧表存在：RenameTable 成功后若 DropIndex 中途失败，
-// 下次启动时旧表已不存在，凭 voices 表上的残留旧名索引继续完成清理。
 func renameLegacyMinimaxVoicesTable() error {
 	m := dbstore.DB.Migrator()
-	if m.HasTable(legacyMinimaxVoicesTable) {
-		if m.HasTable(voicestore.Voice{}) {
-			if err := mergeLegacyMinimaxVoicesIntoVoices(m); err != nil {
-				return err
-			}
-		} else {
-			if err := m.RenameTable(legacyMinimaxVoicesTable, voicestore.Voice{}); err != nil {
-				return fmt.Errorf("重命名表 %s 为 voices 失败: %w", legacyMinimaxVoicesTable, err)
-			}
-			common.SysLog("renamed table minimax_voices to voices")
+	if m.HasTable(legacyMinimaxVoicesTable) && m.HasTable(voicesTable) {
+		if err := mergeLegacyMinimaxVoicesIntoVoices(m); err != nil {
+			return err
 		}
 	}
-	// voices 表尚未创建（全新安装）时无从清理索引，交给 AutoMigrate 建表建索引。
-	if !m.HasTable(voicestore.Voice{}) {
+	return renameLegacyVoiceTable(dbstore.DB, &voicestore.Voice{})
+}
+
+// renameLegacyVoiceTable 是音色表改名的结构部分：库里只有旧表 minimax_voices 而没有 voices 时，把旧表整表改名为
+// voices，数据原样保留；随后删除 voices 上旧名字的索引，由 AutoMigrate 按新模型重建。voice 是 voices 表的模型，
+// 旧索引是否存在的查询按它定位表。启动迁移每次执行的 renameLegacyMinimaxVoicesTable 与存量库的对账迁移共用这个
+// 函数，两处都先于 AutoMigrate(&voicestore.Voice{}) 执行。
+//
+// 新旧表并存时不在这里处理：对账迁移只含结构变更，旧表数据的合并由启动迁移在 AutoMigrate 之后完成。
+//
+// 旧名索引的清理不依赖旧表存在：RenameTable 成功后若删索引中途失败，下次执行时旧表已不存在，
+// 凭 voices 表上的残留旧名索引继续完成清理。voices 表尚未创建（全新安装）时无从清理索引，
+// 交给 AutoMigrate 建表建索引。
+func renameLegacyVoiceTable(h *dbstore.Handle, voice any) error {
+	m := h.Migrator()
+	if m.HasTable(legacyMinimaxVoicesTable) && !m.HasTable(voicesTable) {
+		if err := m.RenameTable(legacyMinimaxVoicesTable, voicesTable); err != nil {
+			return fmt.Errorf("重命名表 %s 为 voices 失败: %w", legacyMinimaxVoicesTable, err)
+		}
+		common.SysLog("renamed table minimax_voices to voices")
+	}
+	if !m.HasTable(voicesTable) {
 		return nil
 	}
 	for _, idx := range legacyMinimaxVoiceIndexes {
-		if !m.HasIndex(voicestore.Voice{}, idx) {
+		if !m.HasIndex(voice, idx) {
 			continue
 		}
-		if err := m.DropIndex(voicestore.Voice{}, idx); err != nil {
-			return fmt.Errorf("删除旧索引 %s 失败: %w", idx, err)
+		if err := dropVoiceIndexIfExists(h, idx); err != nil {
+			return fmt.Errorf("删除表 voices 上的旧索引 %s 失败: %w", idx, err)
 		}
 	}
 	return nil
+}
+
+// dropVoiceIndexIfExists 删除 voices 表上名为 name 的索引。MySQL 没有 DROP INDEX IF EXISTS 的写法，用
+// ALTER TABLE … DROP INDEX，调用方先确认索引存在；其余数据库用 DROP INDEX IF EXISTS。不用迁移器的
+// DropIndex：它在金仓上生成的语句有语法错误。
+func dropVoiceIndexIfExists(h *dbstore.Handle, name string) error {
+	if h.Kind() == dialect.MySQL {
+		return h.Exec("ALTER TABLE ? DROP INDEX ?", clause.Table{Name: voicesTable}, clause.Column{Name: name}).Error
+	}
+	return h.Exec("DROP INDEX IF EXISTS ?", clause.Column{Name: name}).Error
 }
 
 // mergeLegacyMinimaxVoicesIntoVoices 把旧表数据按 voice_id 去重并入 voices 后删除旧表。

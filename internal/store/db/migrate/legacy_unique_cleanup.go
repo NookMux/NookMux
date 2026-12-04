@@ -43,13 +43,13 @@ var legacyUniqueConstraints = []legacyUniqueConstraint{
 	{table: "passkey_credentials", column: "user_id", indexes: []string{"uni_passkey_credentials_user_id", "idx_passkey_credentials_user_id"}},
 }
 
-// legacyUniqueConstraintsFor 给出 dialect 的库在 AutoMigrate 之前要清理的旧约束。主库启动迁移按
-// 主库的方言名取舍，数据库预迁移按目标库的方言名取舍（openGauss 复用 postgres 方言，方言名
-// 同为 postgres）。
+// legacyUniqueConstraintsFor 给出 dialect 的库在 AutoMigrate 之前要清理的旧约束，按库的方言名取舍
+// （openGauss 复用 postgres 方言，方言名同为 postgres）。启动迁移按主库的方言名取舍，对账迁移按它所处理
+// 的库取舍，数据库预迁移按目标库的方言名取舍。
 //
-// PostgreSQL 系与 SQLite 清理整份清单。MySQL 不执行这份清单：它的 AutoMigrate 会自己删掉列上
-// 多余的唯一索引。达梦没有对应的语句，是已知限制，由阶段 2 的原生迁移脚本补齐；达梦支持晚于
-// 这几处索引的改动，存量实例上没有这些旧索引。
+// PostgreSQL 系与 SQLite 清理整份清单。MySQL 不执行这份清单：它的 AutoMigrate 会自己删掉列上多余的
+// 唯一索引。达梦不执行这份清单：它没有对应的语句，对账迁移也不为它补这项清理。这几处索引的改动早于
+// 达梦与金仓得到支持的时间，这两种数据库的存量实例上没有这些旧索引。
 func legacyUniqueConstraintsFor(dialect string) []legacyUniqueConstraint {
 	switch dialect {
 	case infradb.DatabaseTypePostgreSQL, infradb.DatabaseTypeKingbase, infradb.DatabaseTypeSQLite:

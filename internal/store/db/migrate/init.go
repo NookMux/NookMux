@@ -303,18 +303,24 @@ func mainDBModels() []any {
 	}
 }
 
-// cleanupLegacyUniqueIndexes 清理旧版 uniqueIndex 标签留下的 UNIQUE 约束与索引，清单与各方言的
-// 取舍见 legacyUniqueConstraint。主库启动迁移与数据库预迁移的目标库建图共用同一份清单，这里按
-// 主库的方言取舍。
+// dropLegacyUniqueIndexes 清理 h 所连数据库里旧版 uniqueIndex 标签留下的 UNIQUE 约束与索引，清单与各方言的
+// 取舍见 legacyUniqueConstraint，按 h 的方言取舍。启动迁移 migrateDB、存量库的对账迁移与数据库预迁移的目标库建图
+// 共用这一个函数。
 //
 // 根因：GORM AutoMigrate 的 MigrateColumnUnique 会查询 information_schema.table_constraints，
-// 如果检测到列有 UNIQUE 约束但模型定义中 field.Unique 为 false（因为用的是 uniqueIndex tag），
+// 如果检测到列有 UNIQUE 约束而模型定义中 field.Unique 为 false（因为用的是 uniqueIndex tag），
 // 就会调用 DropConstraint（不带 IF EXISTS），导致 SQLSTATE 42704。
 //
-// 此函数在 AutoMigrate 之前执行，动态查询并删除所有相关的旧 UNIQUE 约束和索引。
+// 它在 AutoMigrate 之前执行，动态查询并删除所有相关的旧 UNIQUE 约束和索引。
 // 任何一张表清理出错都原样返回，由调用方终止迁移。
+func dropLegacyUniqueIndexes(h *dbstore.Handle) error {
+	return dropLegacyUniqueConstraints(h.DB, legacyUniqueConstraintsFor(h.Dialector.Name()))
+}
+
+// cleanupLegacyUniqueIndexes 是启动迁移里清理旧版唯一约束与索引的入口，作用于主库句柄；清理本身见
+// dropLegacyUniqueIndexes。
 func cleanupLegacyUniqueIndexes() error {
-	return dropLegacyUniqueConstraints(dbstore.DB.DB, legacyUniqueConstraintsFor(dbstore.DB.Dialector.Name()))
+	return dropLegacyUniqueIndexes(dbstore.DB)
 }
 
 // isPostgreSQLFamily 判断主库句柄是否连着 PostgreSQL 家族的数据库（PostgreSQL、openGauss、金仓）。
@@ -322,26 +328,32 @@ func isPostgreSQLFamily(h *dbstore.Handle) bool {
 	return h.Dialect.Family() == dialect.FamilyPostgreSQL
 }
 
-// cleanupLegacyChannelJSONColumns 把 PostgreSQL 旧库中可能漂移成 json/jsonb 的渠道
-// JSON-like 列改回 TEXT。当前模型意图是把这些字段当作 JSON 文本存储（TEXT），
-// 这样写入空字符串或非 JSON 内容不会被 PostgreSQL 校验拒绝。
+// alterLegacyChannelJSONColumnsToText 把 h 所连的 PostgreSQL 系数据库里可能漂移成 json/jsonb 的渠道 JSON-like 列
+// 改回 TEXT。当前模型意图是把这些字段当作 JSON 文本存储（TEXT），这样写入空字符串或非 JSON 内容不会被
+// PostgreSQL 校验拒绝。启动迁移 migrateDB 与存量库的对账迁移共用这一个函数。
 //
 // 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须在
 // AutoMigrate(&Channel{}) 之前执行，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
 //
 // 幂等：只对实际类型为 json/jsonb 的列执行 ALTER，列已是 text 时跳过。查询列类型或 ALTER
 // 失败都返回错误，由调用方终止迁移。
-func cleanupLegacyChannelJSONColumns() error {
-	if !isPostgreSQLFamily(dbstore.DB) {
+func alterLegacyChannelJSONColumnsToText(h *dbstore.Handle) error {
+	if !isPostgreSQLFamily(h) {
 		return nil
 	}
 	// 当前模型中这些字段都是 TEXT 存储意图（gorm:"type:text" 或无 JSON 类型）
 	for _, column := range []string{"other", "setting", "param_override", "header_override", "settings"} {
-		if err := alterChannelColumnToTextIfJSON(dbstore.DB.DB, "channels", column); err != nil {
+		if err := alterChannelColumnToTextIfJSON(h.DB, "channels", column); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// cleanupLegacyChannelJSONColumns 是启动迁移里这一项处理的入口，作用于主库句柄；处理本身见
+// alterLegacyChannelJSONColumnsToText。
+func cleanupLegacyChannelJSONColumns() error {
+	return alterLegacyChannelJSONColumnsToText(dbstore.DB)
 }
 
 // alterChannelColumnToTextIfJSON 检查指定列的数据类型，若为 json/jsonb 则转为 text。
@@ -393,20 +405,20 @@ func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnN
 	return nil
 }
 
-// migrateTokenModelLimitsToText 把 PostgreSQL 旧库中的 tokens.model_limits 列
-// 从 varchar(1024) 迁移为 text。旧版定义为 varchar(1024)，当模型限制字符串
-// 超过 1024 字符时 PostgreSQL 会写入失败。
+// alterLegacyTokenModelLimitsToText 把 h 所连的 PostgreSQL 系数据库里旧库的 tokens.model_limits 列
+// 从 varchar(1024) 改为 text。旧版定义为 varchar(1024)，当模型限制字符串超过 1024 字符时
+// PostgreSQL 会写入失败。启动迁移 migrateDB 与存量库的对账迁移共用这一个函数。
 //
 // 仅 PostgreSQL 系（PostgreSQL / openGauss / 金仓）执行，其余数据库无操作。必须在
 // AutoMigrate(&Token{}) 之前执行，以免 AutoMigrate 检测到类型不一致时再触发列类型变更或报错。
 //
 // 幂等：列类型已经是 text 时跳过。表或列尚不存在（首次初始化）时由 AutoMigrate 建出；
 // 此外的查询失败与 ALTER 失败都返回错误，由调用方终止迁移。
-func migrateTokenModelLimitsToText() error {
-	if !isPostgreSQLFamily(dbstore.DB) {
+func alterLegacyTokenModelLimitsToText(h *dbstore.Handle) error {
+	if !isPostgreSQLFamily(h) {
 		return nil
 	}
-	dataType, err := columnDataType(dbstore.DB.DB, "tokens", "model_limits")
+	dataType, err := columnDataType(h.DB, "tokens", "model_limits")
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -418,11 +430,17 @@ func migrateTokenModelLimitsToText() error {
 	}
 	// 表名/列名来自常量，不拼接外部输入，避免 SQL 注入。
 	stmt := `ALTER TABLE tokens ALTER COLUMN model_limits TYPE text`
-	if err := dbstore.DB.Exec(stmt).Error; err != nil {
+	if err := h.Exec(stmt).Error; err != nil {
 		return fmt.Errorf("failed to migrate tokens.model_limits to text: %w", err)
 	}
 	common.SysLog("migrated tokens.model_limits to text")
 	return nil
+}
+
+// migrateTokenModelLimitsToText 是启动迁移里这一项处理的入口，作用于主库句柄；处理本身见
+// alterLegacyTokenModelLimitsToText。
+func migrateTokenModelLimitsToText() error {
+	return alterLegacyTokenModelLimitsToText(dbstore.DB)
 }
 
 // columnDataType 查出 tableName.columnName 在库里的数据类型，供 PostgreSQL 系在 AutoMigrate
