@@ -26,12 +26,8 @@ func TestCleanupRequiresMainDatabase(t *testing.T) {
 		call func() error
 	}{
 		{"CleanupRemovedOptions", CleanupRemovedOptions},
-		{"CleanupRemovedOAuth", CleanupRemovedOAuth},
 		{"CleanupRemovedTokenSetting", CleanupRemovedTokenSetting},
 		{"NormalizeLegacyOptionKeys", NormalizeLegacyOptionKeys},
-		{"CleanupRemovedQuotaDataCacheStats", func() error {
-			return CleanupRemovedQuotaDataCacheStats(nil)
-		}},
 	}
 	for _, tc := range cleanups {
 		err := tc.call()

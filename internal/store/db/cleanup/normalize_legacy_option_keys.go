@@ -30,7 +30,7 @@ var legacyLowercaseOptionKeys = []struct {
 // 同一个主键值，只会有其中一行：旧写法的那一行被改成规范键，规范键的那一行不动。
 //
 // 两种写法的行由 SQL 一次读出，至于是哪一行在 Go 侧按物理键名精确比较判定，不交给 SQL 的
-// 等值比较——不区分大小写的库里它分不出两种写法。由主节点在启动迁移里、CleanupRemovedOptions
+// 等值比较——不区分大小写的库里它分不出两种写法。由主节点在每次启动的处理里、CleanupRemovedOptions
 // 之前调用，每次启动都执行；没有旧写法的行时不发出任何写语句。读行、改名、删除失败都
 // 返回错误，由调用方终止迁移。主库连接尚未建立时不执行归一，返回错误。
 func NormalizeLegacyOptionKeys() error {

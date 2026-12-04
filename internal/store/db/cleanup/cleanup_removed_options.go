@@ -13,8 +13,9 @@ import (
 
 // removedOptionKeys 是已下线功能的配置键，按键精确匹配。读写这些键的代码随功能一起
 // 删除后，用户库里的行留了下来；其中 WeChatServerToken、OIDCClientSecret、CreemApiKey、
-// CreemWebhookSecret 以及 oidc. 前缀下的 oidc.client_secret 存的是管理员当年写入的
-// 明文密钥。一组对应一个功能，组前注释写明读写代码的删除提交。
+// CreemWebhookSecret、Telegram 登录的 TelegramBotToken、Discord OAuth 的 discord.client_secret 以及
+// oidc. 前缀下的 oidc.client_secret 存的是管理员当年写入的明文密钥。一组对应一个功能，组前注释写明读写
+// 代码的删除提交。
 //
 // 在用键 ModelPrice、ModelRatio 的小写旧写法 modelPrice、modelRatio 不是废弃键：它们是
 // 2024-03-23（379dbc5da）之前建库的实例上在用倍率与价格配置的那一行，由
@@ -22,6 +23,10 @@ import (
 var removedOptionKeys = []string{
 	// 微信登录（321ebb38d）
 	"WeChatAuthEnabled", "WeChatServerAddress", "WeChatServerToken", "WeChatAccountQRCodeImageURL",
+
+	// Telegram 登录、Discord OAuth 与自定义 OAuth 提供商（540d24d5c）
+	"TelegramOAuthEnabled", "TelegramBotToken", "TelegramBotName",
+	"discord.enabled", "discord.client_id", "discord.client_secret",
 
 	// OIDC 登录第一代的键：4b0f19069 把配置键改为 oidc.* 之后不再有读写
 	"OIDCEnabled", "OIDCClientId", "OIDCClientSecret", "OIDCWellKnown",
@@ -99,7 +104,7 @@ var removedOptionPrefixes = []string{
 }
 
 // CleanupRemovedOptions 删除已下线功能遗留在 options 表里的配置行，并记下删除的行。
-// 由主节点在启动迁移里调用，每次启动都执行：只读一遍键名、至多执行一次删除，廉价且
+// 由主节点在每次启动的处理里调用，每次启动都执行：只读一遍键名、至多执行一次删除，廉价且
 // 幂等，升级之后重新导入的旧配置行同样会在下一次启动时清掉，不设一次性迁移标记。
 //
 // 哪些行该删在 Go 侧按键比对，不交给 SQL 的等值或 LIKE：MySQL 的默认排序规则与达梦
@@ -155,4 +160,17 @@ func isRemovedOptionKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// removeOptionRow 按键删除一个配置行：包里按键删除配置行的位置统一走 optionstore.DeleteOptions。
+// 键已经不在时什么都不做；删除了才记日志。
+func removeOptionRow(key string) error {
+	removed, err := optionstore.DeleteOptions([]string{key})
+	if err != nil {
+		return fmt.Errorf("remove obsolete option %s failed: %w", key, err)
+	}
+	if removed > 0 {
+		common.SysLog("removed obsolete option: " + key)
+	}
+	return nil
 }

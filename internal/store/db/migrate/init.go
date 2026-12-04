@@ -199,10 +199,10 @@ func migrateDB() error {
 
 	// 已下线功能的旧列、旧表在 AutoMigrate 之前删除：SQLite 上删列会重建表，表上的
 	// 索引随旧表一起消失，由随后的 AutoMigrate 建齐。
-	if err := dbcleanup.CleanupRemovedOAuth(); err != nil {
+	if err := dbcleanup.DropRemovedOAuthStructure(dbstore.DB.DB, &userstore.User{}); err != nil {
 		return err
 	}
-	if err := dbcleanup.CleanupRemovedQuotaDataCacheStats(dbstore.DB.DB); err != nil {
+	if err := dbcleanup.DropRemovedQuotaDataCacheColumns(dbstore.DB.DB, &usedatastore.QuotaData{}); err != nil {
 		return err
 	}
 
@@ -232,28 +232,13 @@ func migrateDB() error {
 		return err
 	}
 
-	if err := userstore.CleanupEmptyAccessTokens(); err != nil {
-		return err
-	}
-	// 旧版 stored_images / stored_videos 分表合并为 stored_media 单表，须在
-	// AutoMigrate 创建 stored_media 之后执行。
-	if err := mergeLegacyStoredMediaTables(); err != nil {
+	if err := processEveryStart(); err != nil {
 		return err
 	}
 	if err := CleanupRemovedChatPlaygroundData(); err != nil {
 		return err
 	}
-	if err := dbcleanup.CleanupRemovedTokenSetting(); err != nil {
-		return err
-	}
 	if err := CleanupRemovedMultimodalTextMode(); err != nil {
-		return err
-	}
-	// 在用配置键以小写旧写法存着的行先归到规范键：加载配置时按规范键精确匹配。
-	if err := dbcleanup.NormalizeLegacyOptionKeys(); err != nil {
-		return err
-	}
-	if err := dbcleanup.CleanupRemovedOptions(); err != nil {
 		return err
 	}
 	return nil

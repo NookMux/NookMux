@@ -15,23 +15,24 @@ import (
 // 本文件固定包里按键删除配置行的写法：各处按键删除配置行都经 optionstore.DeleteOptions 发出，
 // 删除语句的条件是 key 列的 IN 列表，并且只含目标键。
 
-// optionDeleteCondition 描述一条 options 表删除语句的条件：写成 key 列的等值比较或只含一个键的
-// IN 列表时给出「写法:键」，其余形态记为 other。
-func optionDeleteCondition(tx *gorm.DB) string {
+// optionDeleteConditions 描述一条 options 表删除语句的条件：写成 key 列的等值比较时给出一个
+// 「eq:键」，写成 IN 列表时列表里的每个键各给出一个「in:键」，其余形态记为 other。
+func optionDeleteConditions(tx *gorm.DB) []string {
 	where, ok := tx.Statement.Clauses["WHERE"].Expression.(clause.Where)
 	if !ok || len(where.Exprs) != 1 {
-		return "other"
+		return []string{"other"}
 	}
 	switch condition := where.Exprs[0].(type) {
 	case clause.Eq:
-		return "eq:" + fmt.Sprint(condition.Value)
+		return []string{"eq:" + fmt.Sprint(condition.Value)}
 	case clause.IN:
-		if len(condition.Values) != 1 {
-			return "other"
+		conditions := make([]string, 0, len(condition.Values))
+		for _, value := range condition.Values {
+			conditions = append(conditions, "in:"+fmt.Sprint(value))
 		}
-		return "in:" + fmt.Sprint(condition.Values[0])
+		return conditions
 	}
-	return "other"
+	return []string{"other"}
 }
 
 // recordOptionKeyDeletes 记录 handle 上对 options 表发出的每一条删除语句及其条件写法。
@@ -42,7 +43,7 @@ func recordOptionKeyDeletes(t *testing.T, handle *gorm.DB) func() []string {
 	name := fmt.Sprintf("test:record_option_deletes_%d", faultSequence.Add(1))
 	if err := handle.Callback().Delete().Before("gorm:delete").Register(name, func(tx *gorm.DB) {
 		if tx.Statement.Table == "options" {
-			conditions = append(conditions, optionDeleteCondition(tx))
+			conditions = append(conditions, optionDeleteConditions(tx)...)
 		}
 	}); err != nil {
 		t.Fatalf("注册删除语句记录回调失败: %v", err)
@@ -75,17 +76,18 @@ func assertSortedConditions(t *testing.T, got, want []string) {
 	}
 }
 
-// TestOptionRowDeletionsGoThroughDeleteOptions 按键删除配置行的三个入口发出的删除语句都是
+// TestOptionRowDeletionsGoThroughDeleteOptions 按键删除配置行的入口发出的删除语句都是
 // optionstore.DeleteOptions 的写法：条件是 key 列的 IN 列表，只含目标键。
 func TestOptionRowDeletionsGoThroughDeleteOptions(t *testing.T) {
-	t.Run("Telegram 登录与 Discord OAuth 下线清理", func(t *testing.T) {
-		handle := openLegacyOAuthDB(t)
+	t.Run("已下线功能的配置行清理", func(t *testing.T) {
+		handle := openOptionsTestDB(t, true)
+		createOptionRows(t, handle, "TelegramOAuthEnabled", "discord.client_secret", "WeChatServerToken", "Notice")
 		conditions := recordOptionKeyDeletes(t, handle)
 
-		if err := CleanupRemovedOAuth(); err != nil {
-			t.Fatalf("CleanupRemovedOAuth 失败: %v", err)
+		if err := CleanupRemovedOptions(); err != nil {
+			t.Fatalf("CleanupRemovedOptions 失败: %v", err)
 		}
-		assertSortedConditions(t, conditions(), inListDeletes(removedOAuthOptionKeys))
+		assertSortedConditions(t, conditions(), inListDeletes([]string{"WeChatServerToken", "TelegramOAuthEnabled", "discord.client_secret"}))
 	})
 
 	t.Run("token_setting 清理", func(t *testing.T) {

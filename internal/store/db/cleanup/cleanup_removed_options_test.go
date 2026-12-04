@@ -93,6 +93,7 @@ func liveOptionKeys(t *testing.T) []string {
 func removedOptionKeysForTest() []string {
 	keys := []string{
 		"fetch_setting.whitelist_domains", "fetch_setting.whitelist_ips",
+		"TelegramOAuthEnabled", "TelegramBotToken", "discord.client_id", "discord.client_secret",
 		"oidc.client_secret", "oidc.scopes",
 		"qwen.model_ratio", "qwen.sync_image_models",
 		"subscription_setting.payment_mode",

@@ -616,7 +616,8 @@ func storedOptionKeys(t *testing.T, handle *gorm.DB) map[string]bool {
 }
 
 // failOptionRowDeletion 让按键删除 options 表里 key 这一行的语句带着 injected 失败，返回解除注入
-// 的函数。删除语句的条件是 key 列的等值比较或只含这一个键的 IN 列表，按条件判定删的是哪一行。
+// 的函数。删除语句的条件是 key 列的等值比较，或是含有这个键的 IN 列表（一次删除多个配置行的写法），
+// 按条件判定删的是哪一行。
 func failOptionRowDeletion(t *testing.T, handle *gorm.DB, key string, injected error) func() {
 	t.Helper()
 
@@ -635,11 +636,11 @@ func failOptionRowDeletion(t *testing.T, handle *gorm.DB, key string, injected e
 				_ = tx.AddError(injected)
 			}
 		case clause.IN:
-			if len(condition.Values) != 1 {
-				return
-			}
-			if value, ok := condition.Values[0].(string); ok && value == key {
-				_ = tx.AddError(injected)
+			for _, item := range condition.Values {
+				if value, ok := item.(string); ok && value == key {
+					_ = tx.AddError(injected)
+					return
+				}
 			}
 		}
 	})
@@ -767,15 +768,14 @@ var startupSteps = []startupStep{
 		},
 	},
 	{
-		name:         "清理 Telegram 登录与 Discord OAuth",
-		inject:       startupFailOptionRowDeletion(startupOAuthOptionKey),
-		errorContext: []string{"remove obsolete option " + startupOAuthOptionKey + " failed"},
+		name:         "删除已下线 OAuth 的列与表",
+		inject:       startupFailDropColumn("users"),
+		errorContext: []string{"drop column users.discord_id failed"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
 			migrator := handle.Migrator()
 			return !migrator.HasColumn(&userstore.User{}, "discord_id") &&
 				!migrator.HasTable("custom_oauth_providers") &&
-				!migrator.HasTable("user_oauth_bindings") &&
-				!optionRowExists(t, handle, startupOAuthOptionKey)
+				!migrator.HasTable("user_oauth_bindings")
 		},
 	},
 	{
@@ -796,8 +796,7 @@ var startupSteps = []startupStep{
 		inject:       startupFailUpdates("tokens"),
 		errorContext: []string{"migrateTokenKeyPrefixes: update id="},
 		done: func(t *testing.T, handle *gorm.DB) bool {
-			return startupTokenKey(t, handle) == "sk-"+startupLegacyTokenKey &&
-				optionRowExists(t, handle, tokenKeyPrefixMigrationMarker)
+			return startupTokenKey(t, handle) == "sk-"+startupLegacyTokenKey
 		},
 	},
 	{
@@ -816,31 +815,11 @@ var startupSteps = []startupStep{
 		},
 	},
 	{
-		name:         "清理聊天广场",
-		inject:       startupFailOptionRowDeletion(startupChatOptionKey),
-		errorContext: []string{"remove obsolete option " + startupChatOptionKey + " failed"},
-		done: func(t *testing.T, handle *gorm.DB) bool {
-			setting := userStringColumnOf(t, handle, startupSidebarUser, "setting")
-			return !optionRowExists(t, handle, startupChatOptionKey) &&
-				(setting == nil || !strings.Contains(*setting, "sidebar_modules")) &&
-				optionRowExists(t, handle, markerRemovedChatPlaygroundKey)
-		},
-	},
-	{
 		name:         "清理 token_setting.max_user_tokens",
 		inject:       startupFailOptionRowDeletion(startupTokenSettingOptionKey),
 		errorContext: []string{"remove obsolete option " + startupTokenSettingOptionKey + " failed"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
 			return !optionRowExists(t, handle, startupTokenSettingOptionKey)
-		},
-	},
-	{
-		name:         "清理第三方多模态转文本",
-		inject:       startupFailUpdates("channels"),
-		errorContext: []string{"channel multimodal cleanup failed", "update channel"},
-		done: func(t *testing.T, handle *gorm.DB) bool {
-			return !strings.Contains(channelSettingsOf(t, handle), `"image_auto_convert_to_url":`) &&
-				optionRowExists(t, handle, markerRemovedMultimodalTextModeKey)
 		},
 	},
 	{
@@ -857,7 +836,26 @@ var startupSteps = []startupStep{
 		inject:       startupFailOptionRowDeletion(startupRemovedOptionKey),
 		errorContext: []string{"remove obsolete options failed"},
 		done: func(t *testing.T, handle *gorm.DB) bool {
-			return !storedOptionKeys(t, handle)[startupRemovedOptionKey]
+			present := storedOptionKeys(t, handle)
+			return !present[startupRemovedOptionKey] && !present[startupOAuthOptionKey]
+		},
+	},
+	{
+		name:         "清理聊天广场",
+		inject:       startupFailOptionRowDeletion(startupChatOptionKey),
+		errorContext: []string{"remove obsolete option " + startupChatOptionKey + " failed"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			setting := userStringColumnOf(t, handle, startupSidebarUser, "setting")
+			return !optionRowExists(t, handle, startupChatOptionKey) &&
+				(setting == nil || !strings.Contains(*setting, "sidebar_modules"))
+		},
+	},
+	{
+		name:         "清理第三方多模态转文本",
+		inject:       startupFailUpdates("channels"),
+		errorContext: []string{"channel multimodal cleanup failed", "update channel"},
+		done: func(t *testing.T, handle *gorm.DB) bool {
+			return !strings.Contains(channelSettingsOf(t, handle), `"image_auto_convert_to_url":`)
 		},
 	},
 }

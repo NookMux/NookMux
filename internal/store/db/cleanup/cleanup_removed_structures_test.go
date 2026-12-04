@@ -15,9 +15,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// 本文件验证按结构做清理的三个函数（Telegram / Discord / 自定义 OAuth、token_setting、
-// quota_data 的缓存统计列）：旧结构删干净、其余数据原样保留、重复执行不报错、成功路径
-// 不输出 SysError；删列、删表、删配置行失败时返回错误，错误里带着出错的列、表或
+// 本文件验证按结构做清理的函数（Telegram / Discord / 自定义 OAuth 下线后的列与表、token_setting
+// 的配置行、quota_data 的缓存统计列）：旧结构删干净、其余数据原样保留、重复执行不报错、成功
+// 路径不输出 SysError；删列、删表、删配置行失败时返回错误，错误里带着出错的列、表或
 // 配置键，出错之后的步骤不再执行。
 
 // errFaultInjected 是故障注入让语句失败时返回的错误。
@@ -236,7 +236,7 @@ func assertColumns(t *testing.T, handle *gorm.DB, model any, removed, kept []str
 }
 
 // openLegacyOAuthDB 建一个内存 SQLite 库，按旧版本的结构建出 users、
-// custom_oauth_providers、user_oauth_bindings 与 options 表，各写入旧数据。
+// custom_oauth_providers 与 user_oauth_bindings 表，各写入旧数据。
 func openLegacyOAuthDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
@@ -250,9 +250,6 @@ func openLegacyOAuthDB(t *testing.T) *gorm.DB {
 	})
 	insertRow(t, handle, "custom_oauth_providers", map[string]any{"slug": "legacy-provider", "client_id": "client-legacy"})
 	insertRow(t, handle, "user_oauth_bindings", map[string]any{"user_id": 1, "provider_id": 1, "provider_user_id": "provider-user-legacy"})
-	for _, key := range removedOAuthOptionKeys {
-		createOptionRow(t, handle, key)
-	}
 	return handle
 }
 
@@ -299,45 +296,42 @@ func assertQuotaDataCacheColumnsGone(t *testing.T, handle *gorm.DB) {
 	}
 }
 
-// TestCleanupRemovedOAuthRemovesLegacySchema 库里留着 Telegram 登录、Discord OAuth 与
-// 自定义 OAuth 提供商的列、表与配置行时，清理把它们全部删除，users 表那一行的其余列
-// 原样保留；再次执行不报错。成功路径不输出 SysError。
-func TestCleanupRemovedOAuthRemovesLegacySchema(t *testing.T) {
+// TestDropRemovedOAuthStructureRemovesLegacyStructure 库里留着 Telegram 登录、Discord OAuth 与
+// 自定义 OAuth 提供商的列与表时，结构清理把它们全部删除，users 表那一行的其余列原样保留；
+// 再次执行不报错。成功路径不输出 SysError。
+func TestDropRemovedOAuthStructureRemovesLegacyStructure(t *testing.T) {
 	handle := openLegacyOAuthDB(t)
 	logs := captureSysError(t)
 
-	if err := CleanupRemovedOAuth(); err != nil {
-		t.Fatalf("CleanupRemovedOAuth 失败: %v", err)
+	if err := DropRemovedOAuthStructure(handle, &userstore.User{}); err != nil {
+		t.Fatalf("DropRemovedOAuthStructure 失败: %v", err)
 	}
 	assertOAuthLegacyGone(t, handle)
-	assertOptionRows(t, nil)
 
-	if err := CleanupRemovedOAuth(); err != nil {
-		t.Fatalf("再次 CleanupRemovedOAuth 失败: %v", err)
+	if err := DropRemovedOAuthStructure(handle, &userstore.User{}); err != nil {
+		t.Fatalf("再次 DropRemovedOAuthStructure 失败: %v", err)
 	}
 	assertOAuthLegacyGone(t, handle)
-	assertOptionRows(t, nil)
 	assertNoSysError(t, logs)
 }
 
-// TestCleanupRemovedOAuthReturnsErrors 删列、删表、删配置行失败时清理返回错误，错误里
-// 带着出错的列、表或配置键，出错之后的步骤不再执行。
-func TestCleanupRemovedOAuthReturnsErrors(t *testing.T) {
+// TestDropRemovedOAuthStructureReturnsErrors 删列、删表失败时结构清理返回错误，错误里带着出错的
+// 列或表，出错之后的步骤不再执行。
+func TestDropRemovedOAuthStructureReturnsErrors(t *testing.T) {
 	t.Run("删列失败", func(t *testing.T) {
 		handle := openLegacyOAuthDB(t)
 		logs := captureSysError(t)
 		// SQLite 删列时先把表重建为 users__temp，让重建的第一条语句失败。
 		failNthRawStatement(t, handle, "`users__temp`", 1)
 
-		requireFaultError(t, CleanupRemovedOAuth(), "users.discord_id")
-		// 出错即停：两列、两张表与配置行都没有动。
+		requireFaultError(t, DropRemovedOAuthStructure(handle, &userstore.User{}), "users.discord_id")
+		// 出错即停：两列、两张表都没有动。
 		assertColumns(t, handle, &userstore.User{}, nil, []string{"discord_id", "telegram_id"})
 		for _, table := range []string{"custom_oauth_providers", "user_oauth_bindings"} {
 			if !handle.Migrator().HasTable(table) {
 				t.Errorf("表 %s 不应被删除", table)
 			}
 		}
-		assertOptionRows(t, removedOAuthOptionKeys)
 		assertNoSysError(t, logs)
 	})
 
@@ -346,31 +340,16 @@ func TestCleanupRemovedOAuthReturnsErrors(t *testing.T) {
 		logs := captureSysError(t)
 		failNthRawStatement(t, handle, "DROP TABLE IF EXISTS `custom_oauth_providers`", 1)
 
-		requireFaultError(t, CleanupRemovedOAuth(), "custom_oauth_providers")
-		// 列在表之前删，已经删掉；出错之后的第二张表与配置行都没有动。
+		requireFaultError(t, DropRemovedOAuthStructure(handle, &userstore.User{}), "custom_oauth_providers")
+		// 列在表之前删，已经删掉；出错之后的第二张表没有动。
 		assertColumns(t, handle, &userstore.User{}, []string{"discord_id", "telegram_id"}, nil)
 		for _, table := range []string{"custom_oauth_providers", "user_oauth_bindings"} {
 			if !handle.Migrator().HasTable(table) {
 				t.Errorf("表 %s 不应被删除", table)
 			}
 		}
-		assertOptionRows(t, removedOAuthOptionKeys)
 		assertNoSysError(t, logs)
 	})
-
-	for i, key := range removedOAuthOptionKeys {
-		t.Run("删配置行失败 "+key, func(t *testing.T) {
-			handle := openLegacyOAuthDB(t)
-			logs := captureSysError(t)
-			failDeletes(t, handle, deleteOfOptionRow(key))
-
-			requireFaultError(t, CleanupRemovedOAuth(), key)
-			// 列与表在配置行之前删，已经删掉；出错之前的配置键已删，它自己与之后的没动。
-			assertOAuthLegacyGone(t, handle)
-			assertOptionRows(t, removedOAuthOptionKeys[i:])
-			assertNoSysError(t, logs)
-		})
-	}
 }
 
 // TestCleanupRemovedTokenSettingRemovesRow token_setting.max_user_tokens 那一行被删除，在用
@@ -393,8 +372,8 @@ func TestCleanupRemovedTokenSettingRemovesRow(t *testing.T) {
 	assertNoSysError(t, logs)
 }
 
-// TestCleanupRemovedTokenSettingReturnsError 删除失败、options 表不存在时都返回错误：调用
-// 点在 AutoMigrate 之后，这两种情况都不是可以容忍的。
+// TestCleanupRemovedTokenSettingReturnsError 删除失败、options 表不存在时都返回错误：它在迁移
+// 之后的每次启动的处理里调用，这两种情况都不是可以容忍的。
 func TestCleanupRemovedTokenSettingReturnsError(t *testing.T) {
 	const key = "token_setting.max_user_tokens"
 
@@ -420,27 +399,27 @@ func TestCleanupRemovedTokenSettingReturnsError(t *testing.T) {
 	})
 }
 
-// TestCleanupRemovedQuotaDataCacheStatsDropsLegacyColumns quota_data 带着经典数据看板的三列
-// 时，清理把三列删除，那一行的其余列原样保留；再次执行不报错。成功路径不输出 SysError。
-func TestCleanupRemovedQuotaDataCacheStatsDropsLegacyColumns(t *testing.T) {
+// TestDropRemovedQuotaDataCacheColumnsDropsLegacyColumns quota_data 带着经典数据看板的三列
+// 时，结构清理把三列删除，那一行的其余列原样保留；再次执行不报错。成功路径不输出 SysError。
+func TestDropRemovedQuotaDataCacheColumnsDropsLegacyColumns(t *testing.T) {
 	handle := openLegacyQuotaDataDB(t)
 	logs := captureSysError(t)
 
-	if err := CleanupRemovedQuotaDataCacheStats(handle); err != nil {
-		t.Fatalf("CleanupRemovedQuotaDataCacheStats 失败: %v", err)
+	if err := DropRemovedQuotaDataCacheColumns(handle, &usedatastore.QuotaData{}); err != nil {
+		t.Fatalf("DropRemovedQuotaDataCacheColumns 失败: %v", err)
 	}
 	assertQuotaDataCacheColumnsGone(t, handle)
 
-	if err := CleanupRemovedQuotaDataCacheStats(handle); err != nil {
-		t.Fatalf("再次 CleanupRemovedQuotaDataCacheStats 失败: %v", err)
+	if err := DropRemovedQuotaDataCacheColumns(handle, &usedatastore.QuotaData{}); err != nil {
+		t.Fatalf("再次 DropRemovedQuotaDataCacheColumns 失败: %v", err)
 	}
 	assertQuotaDataCacheColumnsGone(t, handle)
 	assertNoSysError(t, logs)
 }
 
-// TestCleanupRemovedQuotaDataCacheStatsReturnsError 三列里任何一列删除失败时清理返回错误
+// TestDropRemovedQuotaDataCacheColumnsReturnsError 三列里任何一列删除失败时结构清理返回错误
 // 并带着列名，它之后的列不再处理。
-func TestCleanupRemovedQuotaDataCacheStatsReturnsError(t *testing.T) {
+func TestDropRemovedQuotaDataCacheColumnsReturnsError(t *testing.T) {
 	// SQLite 每删一列重建一次表，重建时有三条语句带 quota_data__temp（建临时表、搬数据、
 	// 改名），第 nth 列的重建从第 3(n-1)+1 条这样的语句开始。
 	const rebuildFragment = "`quota_data__temp`"
@@ -450,7 +429,7 @@ func TestCleanupRemovedQuotaDataCacheStatsReturnsError(t *testing.T) {
 			logs := captureSysError(t)
 			failNthRawStatement(t, handle, rebuildFragment, int64(3*i+1))
 
-			requireFaultError(t, CleanupRemovedQuotaDataCacheStats(handle), "quota_data."+column)
+			requireFaultError(t, DropRemovedQuotaDataCacheColumns(handle, &usedatastore.QuotaData{}), "quota_data."+column)
 			assertColumns(t, handle, &usedatastore.QuotaData{}, removedQuotaDataCacheColumns[:i], removedQuotaDataCacheColumns[i:])
 			if got := loadValue(t, handle, "quota_data", "token_used", "model_name", "gpt-legacy"); got != int64(42) {
 				t.Errorf("删除失败之后 quota_data 的 token_used = %v (%T), want 42", got, got)
@@ -460,7 +439,7 @@ func TestCleanupRemovedQuotaDataCacheStatsReturnsError(t *testing.T) {
 	}
 }
 
-// TestCleanupRemovedStructuresAreNoOpOnCleanDatabase 库里没有任何旧结构时三个清理都不
+// TestCleanupRemovedStructuresAreNoOpOnCleanDatabase 库里没有任何旧结构时各个清理都不
 // 报错、不写任何行、不输出 SysError，重复执行结果相同。
 func TestCleanupRemovedStructuresAreNoOpOnCleanDatabase(t *testing.T) {
 	handle := openOptionsTestDB(t, true)
@@ -468,14 +447,11 @@ func TestCleanupRemovedStructuresAreNoOpOnCleanDatabase(t *testing.T) {
 	logs := captureSysError(t)
 
 	for range 2 {
-		if err := CleanupRemovedOAuth(); err != nil {
-			t.Fatalf("CleanupRemovedOAuth 失败: %v", err)
-		}
 		if err := CleanupRemovedTokenSetting(); err != nil {
 			t.Fatalf("CleanupRemovedTokenSetting 失败: %v", err)
 		}
-		if err := CleanupRemovedQuotaDataCacheStats(handle); err != nil {
-			t.Fatalf("CleanupRemovedQuotaDataCacheStats 失败: %v", err)
+		if err := DropRemovedQuotaDataCacheColumns(handle, &usedatastore.QuotaData{}); err != nil {
+			t.Fatalf("DropRemovedQuotaDataCacheColumns 失败: %v", err)
 		}
 		assertOptionRows(t, []string{"Notice"})
 	}
