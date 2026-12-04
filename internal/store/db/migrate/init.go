@@ -85,11 +85,15 @@ func InitDB() (err error) {
 }
 
 // InitLogDB 打开日志库连接并执行日志库的启动迁移。LOG_SQL_DSN 去掉首尾空白后为空时日志库与主库同库（判空口径与
-// ChooseDB 相同）：不打开独立的日志库，日志库句柄就是主库句柄，日志库轨道已经随主库在 InitDB 里迁移并核对过。
+// ChooseDB 相同）：不打开独立的日志库，日志库句柄就是主库句柄，日志库轨道已经随主库在 InitDB 里迁移并核对过；
+// 主库连接尚未建立（dbstore.DB 为 nil）时返回错误，日志库句柄保持原样。
 // 日志库独立部署时，主节点经执行器对日志库执行日志库轨道（migrateStartupLog），从节点核对日志库轨道的版本；
 // 出错即返回错误，由启动流程终止启动，与主库 InitDB 的做法一致。
 func InitLogDB() (err error) {
 	if logDatabaseShared() {
+		if dbstore.DB == nil {
+			return errors.New("初始化日志库失败: 主库连接尚未建立，日志库与主库同库时日志库句柄就是主库句柄")
+		}
 		dbstore.LOG_DB = dbstore.DB
 		return nil
 	}

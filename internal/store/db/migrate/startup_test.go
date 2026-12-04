@@ -25,6 +25,7 @@ import (
 //   - 存量库里的旧标记决定哪些数据版本记为已应用：有标记的不执行，没有标记的执行；没有对应数据版本的旧标记
 //     不参与映射，记一条日志；有版本行的数据版本在之后的启动里不再执行，删掉它的版本行之后重新执行；
 //   - 读旧标记失败时启动返回错误，迁移没有开始；
+//   - 主库连接尚未建立时，对主库的启动迁移与日志库同库部署时的 InitLogDB 都返回错误，不解引用空句柄；
 //   - 日志库与主库同库还是独立部署决定主库上执行的轨道；
 //   - 从节点的核对：版本齐全时通过；版本表不存在按缺少全部版本处理；有缺少的版本时重读等待，主节点迁移完成
 //     之后通过，超过等待上限仍然缺少时返回错误；名称对不上、库里多出不声明 rollback_safe 的版本、读版本行
@@ -374,6 +375,18 @@ func TestMigrateStartupLogRequiresMainDatabase(t *testing.T) {
 	err := migrateStartupLog(context.Background())
 
 	requireErrorContains(t, err, "迁移日志库失败", "主库连接尚未建立")
+}
+
+// TestMigrateStartupDatabaseRequiresMainDatabase 主库连接尚未建立时，对主库的启动迁移返回写明原因的错误：读旧标记与
+// 迁移都要经主库句柄执行，这时什么都不执行。
+func TestMigrateStartupDatabaseRequiresMainDatabase(t *testing.T) {
+	previous := dbstore.DB
+	dbstore.DB = nil
+	t.Cleanup(func() { dbstore.DB = previous })
+
+	err := migrateStartupDatabase(context.Background())
+
+	requireErrorContains(t, err, "迁移主库失败", "主库连接尚未建立")
 }
 
 // TestVerifyStartupVersionsPassesOnUpToDateDatabase 版本齐全的库上从节点的核对通过：同库部署时一次核对两条轨道，

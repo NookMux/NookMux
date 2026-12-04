@@ -219,6 +219,24 @@ func TestInitLogDBOnlyBindsHandleWhenLogDatabaseShared(t *testing.T) {
 	assertNoVersionTable(t, dbstore.DB, dbschema.TrackMain)
 }
 
+// TestInitLogDBRequiresMainDatabaseWhenLogDatabaseShared 日志库与主库同库、主库连接尚未建立时，InitLogDB 返回写明
+// 原因的错误：日志库句柄就是主库句柄，没有主库句柄时无从绑定。日志库句柄保持为空。
+func TestInitLogDBRequiresMainDatabaseWhenLogDatabaseShared(t *testing.T) {
+	openStartupFailureTestDB(t, false)
+	t.Setenv("LOG_SQL_DSN", "")
+	// 主节点进程 InitDB 之前的状态：主库句柄与日志库句柄都还没有打开。
+	previousDB, previousLogDB := dbstore.DB, dbstore.LOG_DB
+	dbstore.DB, dbstore.LOG_DB = nil, nil
+	t.Cleanup(func() { dbstore.DB, dbstore.LOG_DB = previousDB, previousLogDB })
+
+	err := InitLogDB()
+
+	requireErrorContains(t, err, "初始化日志库失败", "主库连接尚未建立")
+	if dbstore.LOG_DB != nil {
+		t.Errorf("主库连接尚未建立时 InitLogDB 把日志库句柄绑成了 %p, want 保持为空", dbstore.LOG_DB)
+	}
+}
+
 // TestStartupStopsWhenLogBackfillWriteFails 日志库与主库同库的存量库里有一条客户端请求头还在 Other JSON 里的历史
 // 日志。数据版本 log_client_headers 写回失败时启动返回带着出错的迁移与日志主键的错误，历史日志原样不动，也不
 // 输出 SysError；SQLite 上整个迁移回滚，库里没有版本表。排除故障后重新启动，迁移走完，三个日志回填全部完成。

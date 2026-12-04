@@ -88,10 +88,16 @@ func logMigrationProgress(format string, args ...any) {
 	common.SysLog(fmt.Sprintf(format, args...))
 }
 
-// migrateStartupDatabase 是主节点对主库的启动迁移：读出主库里的旧标记，经执行器执行 startupTracks 给出的轨道。全新库从
-// 版本 1 起执行；存量库按旧标记打基线之后执行其余版本，只对存量库执行的对账迁移也在其中。等迁移锁的时限取
-// startupLockWait，迁移语句等锁的时限取执行器的默认值。读标记、构造计划与执行迁移的失败都返回带上下文的错误。
+// migrateStartupDatabase 是主节点对主库的启动迁移：每次启动在迁移之前读出一次主库 options 表里的旧标记，经执行器
+// 执行 startupTracks 给出的轨道。全新库从版本 1 起执行；存量库按读出的旧标记打基线之后执行其余版本，只对存量库执行的
+// 对账迁移也在其中。读出的旧标记只在给存量库打基线时用来决定哪些数据版本记为已应用：此后状态只记在版本表里，
+// 标记行留在 options 表里，不写入。等迁移锁与迁移语句等锁的时限都取执行器的默认值（dbschema.DefaultLockWait 与
+// dbschema.DefaultStatementWait），等迁移锁的时限经 startupLockWait 给出。主库连接尚未建立、读标记、构造计划与执行
+// 迁移的失败都返回带上下文的错误。
 func migrateStartupDatabase(ctx context.Context) error {
+	if dbstore.DB == nil {
+		return errors.New("迁移主库失败: 主库连接尚未建立，没有可以执行启动迁移的主库句柄")
+	}
 	markers, err := readLegacyMarkerKeys()
 	if err != nil {
 		return fmt.Errorf("迁移主库失败: %w", err)
