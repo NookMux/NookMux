@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	osexec "os/exec"
@@ -337,6 +338,89 @@ func TestLiveRunSampleScriptsTwice(t *testing.T) {
 		t.Errorf("第三遍之后的版本行 = %v, want %v", got, want)
 	}
 	assertSampleStructure(t, conn, kind)
+}
+
+// officialScripts 给出正式脚本目录：ScriptFS 的 sql 子目录，数据库种类目录是它的直接子目录。
+func officialScripts(t *testing.T) fs.FS {
+	t.Helper()
+	fsys, err := fs.Sub(ScriptFS, "sql")
+	if err != nil {
+		t.Fatalf("取出正式脚本目录失败: %v", err)
+	}
+	return fsys
+}
+
+// officialStatements 给出 fsys 这个脚本目录里 kind 这个数据库、track 这条轨道上实际执行的脚本里的全部语句，按
+// 执行的先后，每条写成 "轨道:版本:序号:文本"：序号是语句块在脚本里的序号，文本是语句块去掉注释与首尾空白之后
+// 的内容，空白已压缩。
+func officialStatements(t *testing.T, fsys fs.FS, kind dialect.Kind, track Track) []string {
+	t.Helper()
+	scripts, err := LoadScripts(fsys)
+	if err != nil {
+		t.Fatalf("读取正式脚本目录失败: %v", err)
+	}
+	var out []string
+	for _, s := range scripts.scripts[kind][track] {
+		for i, block := range s.blocks {
+			text, err := stripSQLComments(block)
+			if err != nil {
+				t.Fatalf("正式脚本 %s 的第 %d 个语句块：%v", s.Path, i+1, err)
+			}
+			out = append(out, fmt.Sprintf("%s:%d:%d:%s", track, s.Version, i+1, squash(strings.TrimSpace(text))))
+		}
+	}
+	return out
+}
+
+// firstDifference 给出 got 与 want 从哪一项开始不同；两者相同时返回空串。
+func firstDifference(got, want []string) string {
+	for i := 0; i < len(got) && i < len(want); i++ {
+		if got[i] != want[i] {
+			return fmt.Sprintf("第 %d 条不同：交出 %q，脚本里是 %q", i+1, got[i], want[i])
+		}
+	}
+	if len(got) != len(want) {
+		return fmt.Sprintf("条数不同：交出 %d 条，脚本里是 %d 条", len(got), len(want))
+	}
+	return ""
+}
+
+// TestLiveOfficialScriptStatementsObserved 是语句观测入口在正式脚本目录上的结果：全新的库上执行一次正式脚本目录，
+// 交给 ObserveStatement 的语句与当前数据库、主库轨道的正式脚本逐条一致（轨道、版本、序号与文本），日志库轨道的
+// 版本 1 在同库上不执行、直接记为已应用；紧接着再执行一次时没有尚未应用的版本，没有语句交给它。
+func TestLiveOfficialScriptStatementsObserved(t *testing.T) {
+	handle, kind := openLive(t)
+	scripts := officialScripts(t)
+	plan, err := NewPlan(scripts, nil)
+	if err != nil {
+		t.Fatalf("用正式脚本目录构造计划失败: %v", err)
+	}
+	var first recorder
+	opts := first.options(handle)
+	// 判断全新库还是存量库用的应用表名取正式脚本建出的表。
+	opts.AppTables = []string{"options", "users", "channels", "tokens", "logs"}
+	if err := Run(context.Background(), plan, handle, opts); err != nil {
+		t.Fatalf("在全新的库上执行正式脚本失败: %v", err)
+	}
+	if got, want := describeStatements(first.seen), officialStatements(t, scripts, kind, TrackMain); !slices.Equal(got, want) {
+		t.Errorf("全新的库上交给 ObserveStatement 的语句与正式脚本不一致：%s", firstDifference(got, want))
+	}
+	wantRows := []string{"log:1:init:" + safeText(kind, true), "main:1:init:" + safeText(kind, true)}
+	if got := liveRows(t, liveConn(t, livePool(t, handle)), kind); !slices.Equal(got, wantRows) {
+		t.Errorf("版本行 = %v, want %v", got, wantRows)
+	}
+
+	var second recorder
+	opts.ObserveStatement = func(s Statement) {
+		second.seen = append(second.seen, s)
+		second.sent = append(second.sent, s.Text)
+	}
+	if err := Run(context.Background(), plan, handle, opts); err != nil {
+		t.Fatalf("第二次执行失败: %v", err)
+	}
+	if len(second.sent) != 0 {
+		t.Errorf("第二次执行没有尚未应用的版本，仍然下发了脚本语句：%q", second.sent)
+	}
 }
 
 // sampleTables 返回当前库（达梦是当前模式）里的表名，小写。
@@ -1264,7 +1348,7 @@ func TestLiveSQLiteLockHelperProcess(t *testing.T) {
 	}
 	defer handle.Close()
 	opts := liveOptions(handle)
-	opts.statementHook = func(string) { fmt.Println("HELD") }
+	opts.ObserveStatement = func(Statement) { fmt.Println("HELD") }
 	if err := Run(context.Background(), samplePlan(t, holdVersion(TrackMain, 3, time.Duration(hold)*time.Millisecond)), handle, opts); err != nil {
 		fmt.Println("HELPER-FAILED " + err.Error())
 		os.Exit(3)

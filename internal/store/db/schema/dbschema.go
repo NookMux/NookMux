@@ -19,7 +19,12 @@
 //
 // Run 对一个库执行一次迁移：取迁移锁，确认版本表存在，读出各轨道的版本行并与程序里的版本核对，判定
 // 全新库还是存量库，然后按版本号从小到大执行尚未应用的版本，每个版本执行完成之后才写它的版本行。
-// 执行器不做任何自动修复：校验和不一致、名称不一致、库里多出不向后兼容的版本都是错误。
+// 执行器不做任何自动修复：校验和不一致、名称不一致、库里多出不向后兼容的版本都是错误。尚未应用的版本由
+// MissingVersions 求出。不执行迁移、只核对版本的从节点用 ReadApplied 读出版本行，用 VerifyApplied 核对名称、
+// 校验和与库里多出的版本，用同一个 MissingVersions 求出程序里有而库里没有的版本。
+//
+// 执行器下发的每条脚本语句都交给 Options.ObserveStatement（带轨道、版本号、语句序号与语句文本），没有设置时
+// 不调用任何回调。
 //
 // # 脚本格式
 //
@@ -169,6 +174,18 @@ type Context interface {
 	MainDB() *dbstore.Handle
 	// Kind 返回执行迁移的这个数据库的种类。
 	Kind() dialect.Kind
+}
+
+// Statement 是执行器下发的一条脚本语句，经 Options.ObserveStatement 交给调用方。
+type Statement struct {
+	// Track 是语句所在的版本所在的轨道。
+	Track Track
+	// Version 是语句所在的版本的版本号。
+	Version int
+	// Index 是语句所在语句块在脚本里的序号，从 1 起。渲染之后为空、没有下发的语句块不交给调用方，但照常占用序号。
+	Index int
+	// Text 是下发的语句文本：语句块按守卫求值、去掉注释与首尾空白之后的文本。
+	Text string
 }
 
 // Version 是程序里的一个版本：合并之后的 SQL 版本或 Go 迁移。

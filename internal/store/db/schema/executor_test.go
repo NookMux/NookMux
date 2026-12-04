@@ -19,18 +19,23 @@ import (
 	"gorm.io/gorm"
 )
 
-// recorder 记录执行器下发的语句与进度日志。
+// recorder 记录执行器交给 ObserveStatement 的语句与进度日志：seen 是交出的每一条语句，sent 是它们的文本。
 type recorder struct {
+	seen []Statement
 	sent []string
 	logs []string
 }
 
-// options 给出对 handle 执行主库与日志库两条轨道的参数：应用表清单取示例表，主库句柄就是 handle。
+// options 给出对 handle 执行主库与日志库两条轨道的参数：应用表清单取示例表，主库句柄就是 handle，交给
+// ObserveStatement 的语句都记录下来。
 func (re *recorder) options(handle *dbstore.Handle) Options {
 	return Options{
 		Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle,
-		Logf:          func(format string, args ...any) { re.logs = append(re.logs, fmt.Sprintf(format, args...)) },
-		statementHook: func(statement string) { re.sent = append(re.sent, statement) },
+		Logf: func(format string, args ...any) { re.logs = append(re.logs, fmt.Sprintf(format, args...)) },
+		ObserveStatement: func(s Statement) {
+			re.seen = append(re.seen, s)
+			re.sent = append(re.sent, s.Text)
+		},
 	}
 }
 
@@ -251,6 +256,66 @@ func TestRunTwiceSendsOnlyRepeatableStatements(t *testing.T) {
 	if got := appliedRows(t, handle); !slices.Equal(got, wantFreshRows) {
 		t.Errorf("版本行 = %v, want %v", got, wantFreshRows)
 	}
+}
+
+// describeStatements 把一批语句写成 "轨道:版本:序号:文本" 的清单，语句文本里的空白已压缩。
+func describeStatements(statements []Statement) []string {
+	out := make([]string, len(statements))
+	for i, s := range statements {
+		out[i] = fmt.Sprintf("%s:%d:%d:%s", s.Track, s.Version, s.Index, squash(s.Text))
+	}
+	return out
+}
+
+// wantStatements 是示例脚本在一个全新的同库上执行时交给 ObserveStatement 的全部语句：主库轨道版本 1 的三条
+// 语句与版本 2 的四条语句。日志库轨道的版本 1 在同库上不执行，没有语句交给它。
+var wantStatements = []string{
+	"main:1:1:" + wantSent[0], "main:1:2:" + wantSent[1], "main:1:3:" + wantSent[2],
+	"main:2:1:" + wantSent[3], "main:2:2:" + wantSent[4], "main:2:3:" + wantSent[5], "main:2:4:" + wantSent[6],
+}
+
+// TestObserveStatements 是语句观测入口交给调用方的语句：每条脚本语句在下发之前交出一次，带着轨道、版本号、
+// 语句序号与文本；守卫查询、建系统表、写版本行与 Go 迁移自己发出的语句不交出。
+func TestObserveStatements(t *testing.T) {
+	t.Run("全新的同库", func(t *testing.T) {
+		handle := openSQLiteHandle(t)
+		backfill := GoVersion{Track: TrackMain, Number: 3, Name: "backfill", Kind: KindDataTx, RollbackSafe: RollbackSafeYes, Run: insertToken(1)}
+		var re recorder
+		if err := Run(context.Background(), samplePlan(t, backfill), handle, re.options(handle)); err != nil {
+			t.Fatalf("执行迁移失败: %v", err)
+		}
+		if got := describeStatements(re.seen); !slices.Equal(got, wantStatements) {
+			t.Errorf("交出的语句 = %q, want %q", got, wantStatements)
+		}
+	})
+	t.Run("独立的日志库", func(t *testing.T) {
+		logDB := openSQLiteHandle(t)
+		var re recorder
+		opts := re.options(logDB)
+		opts.Tracks, opts.AppTables = []Track{TrackLog}, []string{"sample_logs"}
+		if err := Run(context.Background(), samplePlan(t), logDB, opts); err != nil {
+			t.Fatalf("执行日志库迁移失败: %v", err)
+		}
+		want := []string{"log:1:1:" + wantSent[2]}
+		if got := describeStatements(re.seen); !slices.Equal(got, want) {
+			t.Errorf("交出的语句 = %q, want %q", got, want)
+		}
+	})
+	t.Run("执行失败的语句在下发之前已经交出", func(t *testing.T) {
+		handle := openSQLiteHandle(t)
+		if err := handle.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT)").Error; err != nil {
+			t.Fatalf("建出示例日志表失败: %v", err)
+		}
+		var re recorder
+		if err := Run(context.Background(), samplePlan(t), handle, re.options(handle)); err == nil {
+			t.Fatalf("只有一部分应用表的库上，版本 2 的第一条语句应当执行失败")
+		}
+		// 版本 2 的第一条语句执行失败，执行器随即停止：只有它交给了调用方。
+		want := []string{"main:2:1:" + wantSent[3]}
+		if got := describeStatements(re.seen); !slices.Equal(got, want) {
+			t.Errorf("交出的语句 = %q, want %q", got, want)
+		}
+	})
 }
 
 // readSample 读取测试数据目录里的一个示例脚本。

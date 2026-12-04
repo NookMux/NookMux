@@ -279,20 +279,59 @@ func TestBaselineRows(t *testing.T) {
 	}
 }
 
-// TestPendingVersions 核对尚未应用的版本是程序里有、版本表里没有行的那些。
-func TestPendingVersions(t *testing.T) {
-	versions := samplePlan(t).Versions(dialect.SQLite, TrackMain)
-	applied := []Applied{{Version: BaselineVersion}, {Version: 1}}
-	if got := describe(pendingVersions(versions, applied)); !slices.Equal(got, []string{"2:sample_guarded:schema_sql"}) {
-		t.Errorf("有基线行与版本 1 的行：%v", got)
+// TestMissingVersions 核对一条轨道上程序里有、版本表里没有行的版本：全新库、存量库（带基线行与旧标记对应的
+// 版本行）、库里多出版本、只有一部分版本行的情形，结果都按版本号从小到大给出，基线行与多出的版本不在结果里。
+func TestMissingVersions(t *testing.T) {
+	plan := samplePlan(t,
+		GoVersion{Track: TrackMain, Number: 3, Name: "reconcile", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes, LegacyOnly: true, Run: noopMigration},
+		GoVersion{Track: TrackMain, Number: 4, Name: "backfill", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes, LegacyMarker: "data_migration.backfill", Run: noopMigration},
+		GoVersion{Track: TrackMain, Number: 5, Name: "tidy", Kind: KindDataTx, RollbackSafe: RollbackSafeNo, LegacyMarker: "data_migration.tidy", Run: noopMigration},
+	)
+	versions := plan.Versions(dialect.SQLite, TrackMain)
+	baseline := Applied{Version: BaselineVersion, Name: BaselineName, Checksum: ChecksumPlaceholder, RollbackSafe: true}
+	applied := func(numbers ...int) []Applied {
+		rows := make([]Applied, 0, len(numbers))
+		for _, number := range numbers {
+			v := versions[number-1]
+			rows = append(rows, Applied{Version: v.Number, Name: v.Name, Checksum: v.Checksum, RollbackSafe: v.RollbackSafe})
+		}
+		return rows
 	}
-	if got := pendingVersions(versions, []Applied{{Version: 1}, {Version: 2}}); len(got) != 0 {
-		t.Errorf("全部应用之后：%v", got)
+	withBaseline := func(rows ...Applied) []Applied {
+		return append([]Applied{baseline}, rows...)
 	}
-	if got := describe(pendingVersions(versions, nil)); !slices.Equal(got, describe(versions)) {
-		t.Errorf("没有任何版本行：%v", got)
+	extra := Applied{Version: 7, Name: "later", Checksum: ChecksumPlaceholder, RollbackSafe: true}
+	cases := []struct {
+		name    string
+		applied []Applied
+		want    []string
+	}{
+		{"全新库没有任何版本行", nil, []string{"1:sample_init:schema_sql", "2:sample_guarded:schema_sql", "3:reconcile:schema_go", "4:backfill:data_batch", "5:tidy:data_tx"}},
+		{"存量库有基线行、版本 1 与全部旧标记对应的版本行", withBaseline(applied(1, 4, 5)...), []string{"2:sample_guarded:schema_sql", "3:reconcile:schema_go"}},
+		{"存量库有基线行、版本 1 与一部分旧标记对应的版本行", withBaseline(applied(1, 4)...), []string{"2:sample_guarded:schema_sql", "3:reconcile:schema_go", "5:tidy:data_tx"}},
+		{"存量库有基线行与版本 1、没有任何旧标记对应的版本行", withBaseline(applied(1)...), []string{"2:sample_guarded:schema_sql", "3:reconcile:schema_go", "4:backfill:data_batch", "5:tidy:data_tx"}},
+		{"库里多出版本", append(applied(1, 2), extra), []string{"3:reconcile:schema_go", "4:backfill:data_batch", "5:tidy:data_tx"}},
+		{"库里多出版本、程序里的版本全部已应用", append(withBaseline(applied(1, 2, 3, 4, 5)...), extra), nil},
+		{"只有一部分版本行", applied(2), []string{"1:sample_init:schema_sql", "3:reconcile:schema_go", "4:backfill:data_batch", "5:tidy:data_tx"}},
+		{"只有基线行", withBaseline(), describe(versions)},
+		{"版本行的先后是乱的", applied(4, 1), []string{"2:sample_guarded:schema_sql", "3:reconcile:schema_go", "5:tidy:data_tx"}},
 	}
-	if !hasBaseline([]Applied{{Version: 0}, {Version: 1}}) || hasBaseline([]Applied{{Version: 1}}) || hasBaseline(nil) {
-		t.Errorf("hasBaseline 的取值不对")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := MissingVersions(versions, c.applied)
+			if c.want == nil && got == nil {
+				return
+			}
+			if !slices.Equal(describe(got), c.want) {
+				t.Errorf("缺少的版本 = %v, want %v", describe(got), c.want)
+			}
+		})
+	}
+}
+
+// TestHasBaseline 核对基线行的识别：一条轨道的版本行里有版本 0 的行时，这个库是存量库。
+func TestHasBaseline(t *testing.T) {
+	if !hasBaseline([]Applied{{Version: BaselineVersion}, {Version: 1}}) || hasBaseline([]Applied{{Version: 1}}) || hasBaseline(nil) {
+		t.Errorf("hasBaseline 的取值不对：只有版本行里有版本 0 时为 true")
 	}
 }

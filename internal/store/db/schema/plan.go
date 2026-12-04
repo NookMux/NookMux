@@ -26,8 +26,12 @@ func hasBaseline(applied []Applied) bool {
 	return slices.ContainsFunc(applied, func(row Applied) bool { return row.Version == BaselineVersion })
 }
 
-// pendingVersions 求出一条轨道尚未应用的版本：程序里有、版本表里没有行的那些，按版本号从小到大。
-func pendingVersions(versions []Version, applied []Applied) []Version {
+// MissingVersions 求出一条轨道上程序里有、版本表里没有行的版本，按版本号从小到大。对执行器来说它们是这一次
+// 要执行的尚未应用的版本；从节点核对版本时用同一个函数求出「程序里有而库里没有的版本」，等待它们出现。判断
+// 依据是版本的集合而不是最大的版本号：存量库打基线之后，编号较大的数据版本可能已经记为已应用，而编号更小的
+// 版本还没有执行。版本 0 的基线行不是程序里的版本，不影响结果；库里有而程序里没有的版本不在返回值里，它们由
+// VerifyApplied 核对。没有缺少的版本时返回 nil。
+func MissingVersions(versions []Version, applied []Applied) []Version {
 	recorded := make(map[int]bool, len(applied))
 	for _, row := range applied {
 		recorded[row.Version] = true

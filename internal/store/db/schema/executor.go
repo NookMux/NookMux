@@ -39,13 +39,15 @@ type Options struct {
 	StatementWait time.Duration
 	// Logf 接收执行器的进度日志与提示日志；nil 时输出到标准库的日志器。
 	Logf func(format string, args ...any)
+	// ObserveStatement 在执行器下发每条脚本语句之前被调用一次，实参带轨道、版本号、语句序号与语句文本；没有设置
+	// 时执行器不调用任何回调。只有脚本里的语句经过它：守卫查询、建系统表的语句、写入版本行的语句与 Go 迁移
+	// 自己发出的语句都不经过它。渲染之后为空、没有下发的语句块也不调用它。
+	ObserveStatement func(Statement)
 
 	// keepAlive 是保活语句的间隔，零值取 30 秒。
 	keepAlive time.Duration
 	// idleTimeout 是持锁连接的空闲超时，零值取保活间隔的 3 倍。
 	idleTimeout time.Duration
-	// statementHook 在每条脚本语句下发之前被调用，实参是语句文本。
-	statementHook func(string)
 }
 
 // applicationNameLimit 是 PostgreSQL 的 application_name 的最大长度。
@@ -401,10 +403,10 @@ func (r *migrationRun) trackHandle() *dbstore.Handle {
 	return r.handle
 }
 
-// hook 调用测试用的语句记录钩子。
-func (r *migrationRun) hook(statement string) {
-	if r.opts.statementHook != nil {
-		r.opts.statementHook(statement)
+// observe 在下发一条脚本语句之前调用 Options.ObserveStatement。
+func (r *migrationRun) observe(track Track, v Version, index int, text string) {
+	if r.opts.ObserveStatement != nil {
+		r.opts.ObserveStatement(Statement{Track: track, Version: v.Number, Index: index, Text: text})
 	}
 }
 
@@ -461,7 +463,7 @@ func (r *migrationRun) processTrack(track Track) error {
 	if track == TrackMain {
 		r.mainLegacy = &legacy
 	}
-	for _, v := range pendingVersions(versions, applied) {
+	for _, v := range MissingVersions(versions, applied) {
 		switch {
 		case v.LegacyOnly && !legacy:
 			if err := r.recordApplied(track, v, "它只对存量库执行"); err != nil {
@@ -638,7 +640,7 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) er
 		if text == "" {
 			continue
 		}
-		r.hook(text)
+		r.observe(track, v, i+1, text)
 		if _, err := u.ex.ExecContext(r.runCtx, text); err != nil {
 			return r.statementFailure(track, v, i+1, text, err, stop())
 		}
