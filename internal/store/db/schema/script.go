@@ -299,8 +299,8 @@ func splitScript(text string, p string) (header []string, blocks []string, err e
 }
 
 // parseScriptHeader 核对脚本第一个标记行之前的文本：只允许空行、行注释与 -- @rollback_safe 声明，并且
-// rollback_safe 必须恰好声明一次。行注释的写法与语句块里的相同，由 dashCommentTouchesText 判断：-- 的后面是空白
-// （制表符、空格都算）或者行尾。
+// rollback_safe 必须恰好声明一次。行注释的写法与语句块里的相同，由 dashCommentTouchesText 在裁剪空白之前的行上
+// 判断（与语句块里的判断完全一致）：-- 的后面是空白（空格、制表符都算）或者行尾。
 func parseScriptHeader(p string, header []string) (bool, error) {
 	rollbackSafe := RollbackSafeUnset
 	for _, line := range header {
@@ -311,7 +311,7 @@ func parseScriptHeader(p string, header []string) (bool, error) {
 		if !strings.HasPrefix(trimmed, "--") {
 			return false, fmt.Errorf("脚本 %s 的第一个标记行之前只能有注释与声明，这里是 %q", p, trimmed)
 		}
-		if dashCommentTouchesText(trimmed, 0) {
+		if dashCommentTouchesText(line, strings.Index(line, "--")) {
 			return false, fmt.Errorf("脚本 %s 的第一个标记行之前的注释 %q：%w", p, trimmed, errDashComment)
 		}
 		body := strings.TrimSpace(strings.TrimPrefix(trimmed, "--"))

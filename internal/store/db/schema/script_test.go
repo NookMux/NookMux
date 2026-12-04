@@ -659,3 +659,68 @@ func TestSplitThenRenderPerBlock(t *testing.T) {
 		t.Fatalf("语句块 = %d 个, want 1", got)
 	}
 }
+
+// TestDashCommentsSameRuleInHeaderAndBlocks 是行注释写法的核对在文件头与语句块里完全一致，判断都落在裁剪空白之前的文本上：
+// -- 的后面是不换行空格（U+00A0）或者全角空格（U+3000）时，它不是空白，-- 的后面直接接着文字。两种写法的核对时机不同：
+//   - 文件头里的行注释在加载时核对，所有版本都拒绝；
+//   - 语句块里的行注释在版本 2 起的加载核对里拒绝；版本 1 的语句块加载时不核对，渲染时核对，这条语句不下发。
+//
+// 这两种空格出现在行首（注释前面）时不是 -- 后面的文字：文件头接受，版本 1 的语句块渲染之后不带着它们。
+func TestDashCommentsSameRuleInHeaderAndBlocks(t *testing.T) {
+	const (
+		statement = "CREATE TABLE IF NOT EXISTS t (a int)"
+		change    = "postgres/main/0002_change.sql"
+		init      = "postgres/main/0001_init.sql"
+	)
+	for _, space := range []struct{ name, text string }{{"不换行空格", "\u00a0"}, {"全角空格", "\u3000"}} {
+		t.Run(space.name, func(t *testing.T) {
+			load := func(path, body string) (*Scripts, error) {
+				return LoadScripts(fstest.MapFS{path: &fstest.MapFile{Data: []byte(body)}})
+			}
+			rejected := func(err error, want ...string) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("脚本被接受，期望拒绝")
+				}
+				for _, note := range want {
+					if !strings.Contains(err.Error(), note) {
+						t.Errorf("报错 %v 里没有 %q", err, note)
+					}
+				}
+			}
+			// 文件头：所有版本都在加载时拒绝。
+			header := "-- @rollback_safe true\n--" + space.text + "\n-- @statement\n" + statement + "\n"
+			_, err := load(change, header)
+			rejected(err, "第一个标记行之前的注释", errDashComment.Error())
+			_, err = load(init, header)
+			rejected(err, "第一个标记行之前的注释", errDashComment.Error())
+
+			// 语句块：版本 2 起在加载时拒绝，与文件头的报错是同一个错误。
+			_, err = load(change, script("true", "--"+space.text+"\n"+statement))
+			rejected(err, errDashComment.Error())
+
+			// 版本 1 的语句块加载时通过，渲染时核对：报同一个错误，语句不下发。
+			loaded, err := load(init, script("true", "--"+space.text+"\n"+statement))
+			if err != nil {
+				t.Fatalf("版本 1 的语句块在加载时被拒绝：%v", err)
+			}
+			_, conn := openSQLiteConn(t)
+			text, err := loaded.Script(dialect.PostgreSQL, TrackMain, 1).render(0, sqliteGuards(conn))
+			if err == nil || !strings.Contains(err.Error(), errDashComment.Error()) || text != "" {
+				t.Fatalf("版本 1 的语句块渲染：语句 = %q，报错 = %v, want 不下发语句并报「%v」", text, err, errDashComment)
+			}
+
+			// 两种空格在行首（注释前面）时不是 -- 后面的文字：文件头接受，版本 1 的语句块渲染之后不带着它们。
+			if _, err := load(change, "-- @rollback_safe true\n"+space.text+"-- 说明\n-- @statement\n"+statement+"\n"); err != nil {
+				t.Errorf("行首是这种空格的文件头注释被拒绝：%v", err)
+			}
+			loaded, err = load(init, script("true", space.text+"-- 说明\n"+statement))
+			if err != nil {
+				t.Fatalf("行首是这种空格的语句块注释让版本 1 的脚本在加载时被拒绝：%v", err)
+			}
+			if got, want := renderAll(t, loaded.Script(dialect.PostgreSQL, TrackMain, 1), sqliteGuards(conn)), []string{statement}; !slices.Equal(got, want) {
+				t.Errorf("渲染结果 = %q, want %q", got, want)
+			}
+		})
+	}
+}
