@@ -204,6 +204,7 @@
     `bun audit` 不再报告该通告；据此移除 CI 与本地门禁中的通告级豁免及
     `braces@3.0.3` 深度防护补丁，审计步骤恢复为无豁免的
     `bun audit --audit-level=high`。
+- **前端依赖的固定版本更新到修复安全公告的版本**：`overrides` 把 `dompurify` 从 3.4.17 提到 3.5.1，并新增 `cross-spawn` 固定到 7.1.2；`bun audit --audit-level=high` 报出的 1 个严重、3 个高危漏洞（DOMPurify 的 SAFE_FOR_TEMPLATES 绕过，cross-spawn 在 Windows 上的命令注入与参数注入）清零，本地门禁与 CI 的依赖审计恢复通过。
 
 ### Added
 
