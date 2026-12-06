@@ -48,12 +48,17 @@ func isPostgresFamily(kind dialect.Kind) bool {
 	return err == nil && d.Family() == dialect.FamilyPostgreSQL
 }
 
-// placeholders 给出 kind 这个数据库上 n 个绑定参数占位符，用 separator 连接。
+// placeholders 给出 kind 这个数据库上 n 个绑定参数占位符，用 separator 连接，序号从 1 起。
 func placeholders(kind dialect.Kind, n int, separator string) string {
+	return numberedPlaceholders(kind, 1, n, separator)
+}
+
+// numberedPlaceholders 给出 kind 这个数据库上 n 个绑定参数占位符，用 separator 连接，序号从 start 起。
+func numberedPlaceholders(kind dialect.Kind, start, n int, separator string) string {
 	parts := make([]string, n)
 	for i := range parts {
 		if isPostgresFamily(kind) {
-			parts[i] = "$" + fmt.Sprint(i+1)
+			parts[i] = "$" + fmt.Sprint(start+i)
 		} else {
 			parts[i] = "?"
 		}

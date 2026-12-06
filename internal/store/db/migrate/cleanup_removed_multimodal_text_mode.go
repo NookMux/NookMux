@@ -8,7 +8,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/domain/shared"
-	"github.com/NookMux/NookMux/internal/store/channel"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 )
@@ -51,14 +51,14 @@ func removeMultimodalTextMode(ctx dbschema.Context) error {
 	}
 
 	var scannedChannels, updatedCount int64
-	err := forEachIDRange(ctx, &channelstore.Channel{}, func(low, high int) error {
+	err := forEachIDRange(ctx, &frozenmodels.Channel{}, func(low, high int) error {
 		lastID := low
 		for {
 			var channels []channelSettingsRow
 			// Single Where with explicit parentheses so the OR stays grouped regardless
 			// of how GORM merges conditions, keeping precedence identical across
 			// SQLite/MySQL/PostgreSQL.
-			if err := ctx.DB().Model(&channelstore.Channel{}).
+			if err := ctx.DB().Model(&frozenmodels.Channel{}).
 				Select("id", "settings").
 				Where("(id > ? AND id <= ?) AND (settings IS NOT NULL AND settings <> ?) AND (settings LIKE ? OR settings LIKE ?)",
 					lastID, high, "", "%image_auto_convert_to_url%", "%image_auto_convert_to_url_mode%").
@@ -87,7 +87,7 @@ func removeMultimodalTextMode(ctx dbschema.Context) error {
 			if len(changed) > 0 {
 				if err := ctx.Batch(func(c dbschema.Context) error {
 					for _, ch := range changed {
-						if err := c.DB().Model(&channelstore.Channel{}).Where("id = ?", ch.Id).Update("settings", ch.OtherSettings).Error; err != nil {
+						if err := c.DB().Model(&frozenmodels.Channel{}).Where("id = ?", ch.Id).Update("settings", ch.OtherSettings).Error; err != nil {
 							return fmt.Errorf("update channel %d settings failed: %w", ch.Id, err)
 						}
 					}

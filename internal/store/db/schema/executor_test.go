@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -32,7 +34,7 @@ type recorder struct {
 // ObserveStatement 的语句都记录下来。
 func (re *recorder) options(handle *dbstore.Handle) Options {
 	return Options{
-		Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle,
+		Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), MainDB: handle,
 		Logf: func(format string, args ...any) { re.logs = append(re.logs, fmt.Sprintf(format, args...)) },
 		ObserveStatement: func(s Statement) {
 			re.seen = append(re.seen, s)
@@ -43,6 +45,15 @@ func (re *recorder) options(handle *dbstore.Handle) Options {
 
 // bothTracks 是日志库与主库同库时执行的两条轨道。
 func bothTracks() []Track { return []Track{TrackMain, TrackLog} }
+
+// sampleLegacyAppTables 给出示例脚本两条轨道判定全新库还是存量库所用的应用表名清单：主库轨道是主库轨道的版本 1 建出
+// 的示例表里除日志表之外的 sample_tokens，日志库轨道只有日志表 sample_logs。
+func sampleLegacyAppTables() map[Track][]string {
+	return map[Track][]string{
+		TrackMain: {"sample_tokens"},
+		TrackLog:  {"sample_logs"},
+	}
+}
 
 // squash 把语句里的连续空白压成一个空格，用于比较语句文本。
 func squash(text string) string {
@@ -294,7 +305,7 @@ func TestObserveStatements(t *testing.T) {
 		logDB := openSQLiteHandle(t)
 		var re recorder
 		opts := re.options(logDB)
-		opts.Tracks, opts.AppTables = []Track{TrackLog}, []string{"sample_logs"}
+		opts.Tracks = []Track{TrackLog}
 		if err := Run(context.Background(), samplePlan(t), logDB, opts); err != nil {
 			t.Fatalf("执行日志库迁移失败: %v", err)
 		}
@@ -387,7 +398,7 @@ func TestRunStandaloneLogDatabase(t *testing.T) {
 	logDB := openSQLiteHandle(t)
 	var re recorder
 	opts := re.options(logDB)
-	opts.Tracks, opts.AppTables = []Track{TrackLog}, []string{"sample_logs"}
+	opts.Tracks = []Track{TrackLog}
 	if err := Run(context.Background(), samplePlan(t), logDB, opts); err != nil {
 		t.Fatalf("执行日志库迁移失败: %v", err)
 	}
@@ -410,7 +421,7 @@ func TestRunStandaloneLogDatabase(t *testing.T) {
 	}
 	var legacy recorder
 	legacyOpts := legacy.options(legacyDB)
-	legacyOpts.Tracks, legacyOpts.AppTables = []Track{TrackLog}, []string{"sample_logs"}
+	legacyOpts.Tracks = []Track{TrackLog}
 	if err := Run(context.Background(), samplePlan(t), legacyDB, legacyOpts); err != nil {
 		t.Fatalf("执行存量的日志库迁移失败: %v", err)
 	}
@@ -472,7 +483,7 @@ func TestRunUsesLegacyMarkers(t *testing.T) {
 			}
 			var re recorder
 			opts := re.options(handle)
-			opts.LegacyMarkers = c.markers
+			opts.ReadLegacyMarkers = func(context.Context, *dbstore.Handle) ([]string, error) { return c.markers, nil }
 			if err := Run(context.Background(), samplePlan(t, versions...), handle, opts); err != nil {
 				t.Fatalf("执行迁移失败: %v", err)
 			}
@@ -501,6 +512,224 @@ func TestRunUsesLegacyMarkers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunJudgesEachTrackByItsOwnTables 是两条轨道各按自己的应用表名清单判定全新库还是存量库：主库轨道的清单里是
+// sample_tokens，日志库轨道的清单里只有 sample_logs，清单之外的表不参与判定。日志库与主库同库时主库轨道的版本 1
+// 也建出日志表，所以主库轨道按两条轨道的清单的并集判定，日志库轨道沿用主库轨道的结论：并集里任何一张表存在，两条
+// 轨道都是存量库（只有日志表的库见 TestRunLeavesIncompleteLegacyDatabaseToReconciliation）。独立的日志库只按日志库
+// 轨道的清单判定，主库里的表不参与判定。
+func TestRunJudgesEachTrackByItsOwnTables(t *testing.T) {
+	// judged 断言日志里轨道 track 的判定结果。
+	judged := func(t *testing.T, logs []string, track Track, legacy bool) {
+		t.Helper()
+		want := fmt.Sprintf("迁移：%s 轨道还没有版本行，判定为全新库：从版本 1 起执行", track)
+		if legacy {
+			want = fmt.Sprintf("迁移：%s 轨道还没有版本行，判定为存量库：不执行建表改表的初始脚本，只写版本表", track)
+		}
+		if !slices.Contains(logs, want) {
+			t.Errorf("%s 轨道的判定日志里没有 %q；日志：%q", track, want, logs)
+		}
+	}
+	t.Run("日志库与主库同库", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			create []string
+			legacy bool
+		}{
+			{"什么表都没有", nil, false},
+			{"只有清单之外的表", []string{"CREATE TABLE zz_other (id INTEGER PRIMARY KEY)"}, false},
+			{"只有主库轨道清单里的 sample_tokens", []string{"CREATE TABLE sample_tokens (id INTEGER PRIMARY KEY, key TEXT)"}, true},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				handle := openSQLiteHandle(t)
+				for _, statement := range c.create {
+					if err := handle.Exec(statement).Error; err != nil {
+						t.Fatalf("建表失败: %v", err)
+					}
+				}
+				var re recorder
+				if err := Run(context.Background(), samplePlan(t), handle, re.options(handle)); err != nil {
+					t.Fatalf("执行迁移失败: %v", err)
+				}
+				judged(t, re.logs, TrackMain, c.legacy)
+				judged(t, re.logs, TrackLog, c.legacy)
+				want := []string{"log:1:sample_init:1", "main:1:sample_init:1", "main:2:sample_guarded:0"}
+				if c.legacy {
+					want = wantLegacyRows
+				}
+				if got := appliedRows(t, handle); !slices.Equal(got, want) {
+					t.Errorf("版本行 = %v, want %v", got, want)
+				}
+			})
+		}
+	})
+	// 同库时主库轨道的版本 1 也建出日志表，库里只有日志表时主库轨道同样判为存量库，日志库轨道沿用它的结论。这里用
+	// 只有版本 1 的计划：存量库不执行建表的初始脚本，带着版本 2 的计划会因为应用表还没有建出而失败。
+	t.Run("同库时只有日志库轨道清单里的 sample_logs", func(t *testing.T) {
+		handle := openSQLiteHandle(t)
+		if err := handle.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT, extra TEXT)").Error; err != nil {
+			t.Fatalf("建表失败: %v", err)
+		}
+		scripts := scriptsWith(t, "sqlite/main/0002_sample_guarded.sql", "").(fstest.MapFS)
+		for name := range scripts {
+			if path.Base(name) == "0002_sample_guarded.sql" {
+				delete(scripts, name)
+			}
+		}
+		var re recorder
+		if err := Run(context.Background(), planFrom(t, scripts), handle, re.options(handle)); err != nil {
+			t.Fatalf("执行迁移失败: %v", err)
+		}
+		judged(t, re.logs, TrackMain, true)
+		judged(t, re.logs, TrackLog, true)
+		if len(re.sent) != 0 {
+			t.Errorf("存量库不执行建表改表的初始脚本，执行器却下发了语句 %q", re.sent)
+		}
+		want := []string{"log:0:baseline:1", "log:1:sample_init:1", "main:0:baseline:1", "main:1:sample_init:1"}
+		if got := appliedRows(t, handle); !slices.Equal(got, want) {
+			t.Errorf("版本行 = %v, want %v", got, want)
+		}
+	})
+	t.Run("独立的日志库", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			create []string
+			legacy bool
+		}{
+			{"什么表都没有", nil, false},
+			{"只有清单之外的表", []string{"CREATE TABLE zz_other (id INTEGER PRIMARY KEY)"}, false},
+			{"只有清单里的 sample_logs", []string{"CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT, extra TEXT)"}, true},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				// 主库里有主库轨道清单里的表：它不参与独立日志库的判定。
+				mainDB := openSQLiteHandle(t)
+				if err := mainDB.Exec("CREATE TABLE sample_tokens (id INTEGER PRIMARY KEY, key TEXT)").Error; err != nil {
+					t.Fatalf("在主库里建表失败: %v", err)
+				}
+				logDB := openSQLiteHandle(t)
+				for _, statement := range c.create {
+					if err := logDB.Exec(statement).Error; err != nil {
+						t.Fatalf("建表失败: %v", err)
+					}
+				}
+				var re recorder
+				opts := re.options(logDB)
+				opts.Tracks = []Track{TrackLog}
+				if err := Run(context.Background(), samplePlan(t), logDB, opts); err != nil {
+					t.Fatalf("执行日志库迁移失败: %v", err)
+				}
+				judged(t, re.logs, TrackLog, c.legacy)
+				want := []string{"log:1:sample_init:1"}
+				if c.legacy {
+					want = []string{"log:0:baseline:1", "log:1:sample_init:1"}
+				}
+				if got := appliedRows(t, logDB); !slices.Equal(got, want) {
+					t.Errorf("版本行 = %v, want %v", got, want)
+				}
+				if got := tableNames(t, mainDB); !slices.Equal(got, []string{"sample_tokens"}) {
+					t.Errorf("主库里被动用了：表 = %v", got)
+				}
+			})
+		}
+	})
+}
+
+// TestRunReadsLegacyMarkersOnlyForLegacyDatabases 是旧标记按需读取：只有给存量库写基线行时才读取主库 options 表里的
+// data_migration.* 旧标记。全新的库不读取；存量的同库里两条轨道各打一次基线，标记只读取一次；已经打过基线的库再
+// 启动不读取；迁移独立的存量日志库时经 Options 的 MainDB 读取。读取失败时报错，不写入任何版本行。
+func TestRunReadsLegacyMarkersOnlyForLegacyDatabases(t *testing.T) {
+	t.Run("全新的库不读取旧标记", func(t *testing.T) {
+		handle := openSQLiteHandle(t)
+		var re recorder
+		opts := re.options(handle)
+		opts.ReadLegacyMarkers = func(context.Context, *dbstore.Handle) ([]string, error) {
+			t.Errorf("全新的库不需要旧标记，却读取了它")
+			return nil, nil
+		}
+		if err := Run(context.Background(), samplePlan(t), handle, opts); err != nil {
+			t.Fatalf("执行迁移失败: %v", err)
+		}
+		if got := appliedRows(t, handle); !slices.Equal(got, wantFreshRows) {
+			t.Errorf("版本行 = %v, want %v", got, wantFreshRows)
+		}
+	})
+	t.Run("存量的同库只读取一次", func(t *testing.T) {
+		handle := openSQLiteHandle(t)
+		createLegacySampleTables(t, handle)
+		reads := 0
+		opts := plainOptions(handle)
+		opts.ReadLegacyMarkers = func(_ context.Context, db *dbstore.Handle) ([]string, error) {
+			reads++
+			// 读取用的句柄绑定在执行迁移语句的连接上，这时还没有写入版本行：经这个句柄读系统表，得到零行。
+			var rows int64
+			if err := db.Table("schema_migrations").Count(&rows).Error; err != nil {
+				t.Errorf("读取旧标记时经迁移专用的句柄读系统表失败: %v", err)
+			} else if rows != 0 {
+				t.Errorf("读取旧标记时系统表里已经有 %d 行版本行, want 读取排在写入基线行之前", rows)
+			}
+			return nil, nil
+		}
+		if err := Run(context.Background(), samplePlan(t), handle, opts); err != nil {
+			t.Fatalf("执行迁移失败: %v", err)
+		}
+		if reads != 1 {
+			t.Errorf("存量的同库上读取旧标记 %d 次, want 1 次", reads)
+		}
+		if err := Run(context.Background(), samplePlan(t), handle, opts); err != nil {
+			t.Fatalf("再次执行迁移失败: %v", err)
+		}
+		if reads != 1 {
+			t.Errorf("已经打过基线的库再启动时又读取了旧标记：%d 次", reads)
+		}
+	})
+	t.Run("迁移独立的存量日志库时经主库句柄读取", func(t *testing.T) {
+		mainDB := openSQLiteHandle(t)
+		if err := mainDB.Exec("CREATE TABLE marker_source (key TEXT)").Error; err != nil {
+			t.Fatalf("在主库里建出标记所在的表失败: %v", err)
+		}
+		logDB := openSQLiteHandle(t)
+		if err := logDB.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT)").Error; err != nil {
+			t.Fatalf("建出存量的日志表失败: %v", err)
+		}
+		reads := 0
+		opts := plainOptions(logDB)
+		opts.Tracks, opts.MainDB = []Track{TrackLog}, mainDB
+		opts.ReadLegacyMarkers = func(_ context.Context, db *dbstore.Handle) ([]string, error) {
+			reads++
+			// 标记在主库里：给出的句柄读得到只有主库里才有的表 marker_source。
+			return stringsOf(t, db, "SELECT key FROM marker_source"), nil
+		}
+		if err := Run(context.Background(), samplePlan(t), logDB, opts); err != nil {
+			t.Fatalf("执行日志库迁移失败: %v", err)
+		}
+		if reads != 1 {
+			t.Errorf("存量的独立日志库上读取旧标记 %d 次, want 1 次", reads)
+		}
+		if got := tableNames(t, logDB); !slices.Equal(got, []string{"sample_logs", "schema_migrations"}) {
+			t.Errorf("日志库的表 = %v, want 只有日志表与系统表", got)
+		}
+		if got := tableNames(t, mainDB); !slices.Equal(got, []string{"marker_source"}) {
+			t.Errorf("主库里被动用了：表 = %v", got)
+		}
+	})
+	t.Run("读取失败时不写入版本行", func(t *testing.T) {
+		handle := openSQLiteHandle(t)
+		createLegacySampleTables(t, handle)
+		boom := errors.New("模拟的读取失败")
+		opts := plainOptions(handle)
+		opts.ReadLegacyMarkers = func(context.Context, *dbstore.Handle) ([]string, error) { return nil, boom }
+		err := Run(context.Background(), samplePlan(t), handle, opts)
+		if !errors.Is(err, boom) || !strings.Contains(err.Error(), "读取存量库里 data_migration.* 旧标记") {
+			t.Fatalf("报错 = %v, want 写明读取旧标记并包装数据库的错误", err)
+		}
+		// SQLite 上整个迁移在一个写事务里：读取失败时连同系统表一起回滚。
+		if got := tableNames(t, handle); !slices.Equal(got, []string{"sample_logs", "sample_tokens"}) {
+			t.Errorf("读取旧标记失败之后库里留下了东西：表 = %v", got)
+		}
+	})
 }
 
 // TestBatchUnits 是分批提交的数据版本里 Batch 的语义：fn 在 Batch 返回时已经结束，出错的那个单元里的
@@ -704,7 +933,7 @@ func TestGoMigrationMainDB(t *testing.T) {
 				}
 				return nil
 			}}
-		opts := Options{Tracks: []Track{TrackLog}, AppTables: []string{"sample_logs"}, MainDB: mainDB}
+		opts := Options{Tracks: []Track{TrackLog}, LegacyAppTables: sampleLegacyAppTables(), MainDB: mainDB}
 		if err := Run(context.Background(), samplePlan(t, read), logDB, opts); err != nil {
 			t.Fatalf("执行日志库迁移失败: %v", err)
 		}
@@ -727,7 +956,7 @@ func TestGoMigrationMainDB(t *testing.T) {
 				got = c.MainDB()
 				return nil
 			}}
-		opts := Options{Tracks: []Track{TrackLog}, AppTables: []string{"sample_logs"}}
+		opts := Options{Tracks: []Track{TrackLog}, LegacyAppTables: sampleLegacyAppTables()}
 		if err := Run(context.Background(), samplePlan(t, read), logDB, opts); err != nil {
 			t.Fatalf("执行日志库迁移失败: %v", err)
 		}
@@ -741,13 +970,13 @@ func TestGoMigrationMainDB(t *testing.T) {
 func TestRunRejectsOptions(t *testing.T) {
 	handle := openSQLiteHandle(t)
 	plan := samplePlan(t)
-	if err := Run(context.Background(), plan, nil, Options{Tracks: bothTracks(), AppTables: []string{"options"}}); !errors.Is(err, ErrNoHandle) {
+	if err := Run(context.Background(), plan, nil, Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables()}); !errors.Is(err, ErrNoHandle) {
 		t.Errorf("没有数据库句柄：报错 = %v, want ErrNoHandle", err)
 	}
-	if err := Run(context.Background(), nil, handle, Options{Tracks: bothTracks(), AppTables: []string{"options"}}); err == nil {
+	if err := Run(context.Background(), nil, handle, Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables()}); err == nil {
 		t.Errorf("没有迁移计划时没有报错")
 	}
-	valid := Options{Tracks: bothTracks(), AppTables: []string{"options"}}
+	valid := Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables()}
 	cases := []struct {
 		name   string
 		change func(*Options)
@@ -757,13 +986,14 @@ func TestRunRejectsOptions(t *testing.T) {
 		{"轨道无效", func(o *Options) { o.Tracks = []Track{"other"} }, "不是 main 或 log"},
 		{"轨道重复", func(o *Options) { o.Tracks = []Track{TrackMain, TrackMain} }, "给出了两次"},
 		{"日志库轨道排在主库轨道前面", func(o *Options) { o.Tracks = []Track{TrackLog, TrackMain} }, "TrackMain 必须排在 TrackLog 前面"},
-		{"没有应用表清单", func(o *Options) { o.AppTables = nil }, "应用表名清单不能为空"},
+		{"没有应用表清单", func(o *Options) { o.LegacyAppTables = nil }, "应用表名清单不能为空：没有给出 main 轨道的清单"},
+		{"日志库轨道没有应用表清单", func(o *Options) { delete(o.LegacyAppTables, TrackLog) }, "应用表名清单不能为空：没有给出 log 轨道的清单"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			opts := valid
 			opts.Tracks = slices.Clone(valid.Tracks)
-			opts.AppTables = slices.Clone(valid.AppTables)
+			opts.LegacyAppTables = maps.Clone(valid.LegacyAppTables)
 			c.change(&opts)
 			if err := Run(context.Background(), plan, handle, opts); err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("报错 = %v, want 含 %q", err, c.want)
@@ -777,7 +1007,7 @@ func TestRunRejectsOptions(t *testing.T) {
 
 // plainOptions 给出对 handle 执行两条轨道、不记录日志与语句的参数。
 func plainOptions(handle *dbstore.Handle) Options {
-	return Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle}
+	return Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), MainDB: handle}
 }
 
 // planFrom 用 scripts 构造一个没有 Go 迁移的计划。
@@ -848,7 +1078,7 @@ func TestRunRejectsTamperedScript(t *testing.T) {
 
 // TestValidateFillsDefaults 核对零值的时限取默认值。
 func TestValidateFillsDefaults(t *testing.T) {
-	opts := Options{Tracks: []Track{TrackLog}, AppTables: []string{"logs"}}
+	opts := Options{Tracks: []Track{TrackLog}, LegacyAppTables: sampleLegacyAppTables()}
 	if err := opts.validate(); err != nil {
 		t.Fatalf("参数无效：%v", err)
 	}
@@ -1200,6 +1430,13 @@ func TestStatementFailureClassifiesErrors(t *testing.T) {
 			absent: []error{ErrLockLost, context.Canceled, context.DeadlineExceeded},
 		},
 		{
+			// 等行锁的上限是实例参数 update_lockwait_timeout，错误里不写连接上的语句时限。
+			name: "上下文没有结束，语句的错误码是等行锁到期", index: 1, text: statement,
+			err: &ogpq.Error{Code: "YY003", Message: "lock wait timeout"}, want: ErrStatementBlocked,
+			notes:  []string{"main 轨道的版本 3（add_column）的第 1 条语句，语句等行锁到达了实例参数 update_lockwait_timeout 的上限", "语句：" + statement},
+			absent: []error{ErrLockLost, context.Canceled, context.DeadlineExceeded},
+		},
+		{
 			name: "上下文没有结束的其它出错", index: 1, text: statement, err: syntax, want: syntax,
 			notes:  []string{"执行main 轨道的版本 3（add_column）的第 1 条语句失败（语句：" + statement + "）: "},
 			absent: []error{ErrStatementBlocked, ErrLockLost},
@@ -1319,15 +1556,31 @@ func TestCallerCancelledWrapsDatabaseError(t *testing.T) {
 	}
 }
 
+// versionsQueryPrefix 给出 kind 这个数据库上执行器读取版本行的语句里从 SELECT 到表名的那一段：语句里读出的列与表名
+// 按 kind 加引号。用例在脚本驱动上按它安排回答与被挡住的语句。
+func versionsQueryPrefix(kind dialect.Kind) string {
+	names := make([]string, 0, 5)
+	for _, name := range []string{"version", "name", "checksum", "rollback_safe", stateColumn} {
+		names = append(names, quoteIdent(kind, name))
+	}
+	return "SELECT " + strings.Join(names, ", ") + " FROM " + quoteIdent(kind, MigrationsTable)
+}
+
+// insertRowPrefix 给出 kind 这个数据库上执行器写入版本行的语句的开头：表名按 kind 加引号。
+func insertRowPrefix(kind dialect.Kind) string {
+	return "INSERT INTO " + quoteIdent(kind, MigrationsTable)
+}
+
 // TestStepsBeforeVersionsCancelledByCaller 是取到迁移锁之后、执行版本之前的步骤被调用方取消（取消上下文，或者调用方
-// 给定的期限已到）：取出执行迁移语句的连接，在它上面设置等锁上限与读取设置用的会话信息，确认系统表是否存在、建系统表，
-// 读取版本行，判定全新库还是存量库，写入基线行，写入直接记为已应用的版本行。被打断的语句的报错一律包装上下文的错误，写明被取消的步骤与
+// 给定的期限已到）：取出执行迁移语句的连接，在它上面设置等锁上限、会话级参数与读取设置用的会话信息，确认系统表是否存在、
+// 建系统表、确认系统表有没有 state 列，读取版本行，判定全新库还是存量库，写入基线行，写入直接记为已应用的版本行。被打断的
+// 语句的报错一律包装上下文的错误，写明被取消的步骤与
 // 数据库返回的错误，不是 ErrLockHeld、ErrLockLost，后面不附带收尾的报错；上下文结束之后不再执行语句。
 func TestStepsBeforeVersionsCancelledByCaller(t *testing.T) {
 	const (
 		tables   = "SELECT 1 FROM information_schema.tables"
-		versions = "SELECT version, name, checksum, rollback_safe FROM schema_migrations"
-		insert   = "INSERT INTO schema_migrations"
+		columns  = "SELECT 1 FROM information_schema.columns"
+		alterOpt = "SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT')"
 		// cancelled 是 PostgreSQL 系的驱动对被取消的语句返回的错误：它不带上下文的错误。
 		cancelled = "canceling statement due to user request"
 	)
@@ -1337,71 +1590,88 @@ func TestStepsBeforeVersionsCancelledByCaller(t *testing.T) {
 		kind dialect.Kind
 		// pin 为 true 时执行的是取出执行迁移语句的连接并设置等锁上限这一步，其余步骤在 migrate 里执行。
 		pin bool
-		// arrange 给脚本驱动安排回答与被挡住的语句。
-		arrange func(t *testing.T, d *lockScriptDriver, plan *Plan)
+		// arrange 给脚本驱动安排回答与被挡住的语句；kind 是这个用例的数据库种类，执行器的语句里的标识符按它加引号。
+		arrange func(t *testing.T, kind dialect.Kind, d *lockScriptDriver, plan *Plan)
 		// step 是被取消的步骤，detail 是错误里写出的数据库返回的错误，空串表示不写；<上下文错误> 换成上下文错误的文本。
 		step, detail string
 	}{
-		{"设置等锁上限", dialect.PostgreSQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"设置等锁上限", dialect.PostgreSQL, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.blockOn = "SET lock_timeout"
 		}, "在执行迁移语句的连接上设置等锁上限（SET lock_timeout = 30000）", ""},
-		{"设置等锁上限", dialect.MySQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"设置等锁上限", dialect.MySQL, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.blockOn = "SET SESSION lock_wait_timeout"
 		}, "在执行迁移语句的连接上设置等锁上限（SET SESSION lock_wait_timeout = 30）", ""},
-		{"设置等锁上限", dialect.Dameng, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"设置等锁上限", dialect.Dameng, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.setAnswer("SELECT SF_GET_SESSION_PARA_VALUE", "10")
 			d.blockOn = "CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', 30)"
 		}, "在执行迁移语句的连接上设置等锁上限（CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', 30)）", ""},
-		{"读取会话号", dialect.PostgreSQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"读取会话号", dialect.PostgreSQL, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.blockOn = "SELECT pg_backend_pid()"
 		}, "读取执行迁移语句的连接的会话号", ""},
-		{"读取连接号", dialect.MySQL, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"读取连接号", dialect.MySQL, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.blockOn = "SELECT CONNECTION_ID()"
 		}, "读取执行迁移语句的 MySQL 连接号", ""},
-		{"读取模式名", dialect.Dameng, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"读取模式名", dialect.Dameng, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.blockOn = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
 		}, "读取达梦当前模式名", ""},
-		{"读取等锁上限的取值", dialect.Dameng, true, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"读取等锁上限的取值", dialect.Dameng, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer("SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME')", "10")
 			d.blockOn = "SELECT SF_GET_SESSION_PARA_VALUE"
 		}, "读取达梦 DDL_WAIT_TIME 的取值", ""},
-		{"确认系统表是否存在", dialect.PostgreSQL, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"读取加列方式的取值", dialect.Dameng, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer("SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME')", "10")
+			d.blockOn = alterOpt
+		}, "读取达梦 ALTER_TABLE_OPT 的取值", ""},
+		{"设置加列方式", dialect.Dameng, true, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer("SELECT SF_GET_SESSION_PARA_VALUE", "0")
+			d.blockOn = "CALL SF_SET_SESSION_PARA_VALUE('ALTER_TABLE_OPT', 3)"
+		}, "在执行迁移语句的连接上设置会话级参数（CALL SF_SET_SESSION_PARA_VALUE('ALTER_TABLE_OPT', 3)）", ""},
+		{"确认系统表是否存在", dialect.PostgreSQL, false, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.blockOn, d.blockArg, d.blockErr = tables, MigrationsTable, errors.New(cancelled)
 		}, "确认系统表 schema_migrations 是否存在", "数据库返回的错误：查询表 schema_migrations 是否存在失败: " + cancelled},
-		{"建系统表", dialect.MySQL, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"建系统表", dialect.MySQL, false, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.setAnswer(tables)
-			d.blockOn = "CREATE TABLE schema_migrations"
+			d.blockOn = "CREATE TABLE " + quoteIdent(kind, MigrationsTable)
 		}, "建系统表 schema_migrations", ""},
-		{"读取版本行", dialect.Kingbase, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"确认系统表有没有 state 列", dialect.MySQL, false, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.setAnswer(tables, int64(1))
-			d.setAnswer(versions)
-			d.blockOn, d.blockArg = versions, string(TrackMain)
+			d.blockOn, d.blockArg, d.blockErr = columns, stateColumn, errors.New(cancelled)
+		}, "确认系统表 schema_migrations 有没有 state 列", "数据库返回的错误：查询表 schema_migrations 的列 state 是否存在失败: " + cancelled},
+		{"读取版本行", dialect.Kingbase, false, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
+			d.setAnswer(tables, int64(1))
+			d.setAnswer(columns, int64(1))
+			d.setAnswer(versionsQueryPrefix(kind))
+			d.blockOn, d.blockArg = versionsQueryPrefix(kind), string(TrackMain)
 		}, "读取轨道 main 的版本行", ""},
-		{"判定全新库还是存量库", dialect.Dameng, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"判定全新库还是存量库", dialect.Dameng, false, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.setAnswer("SELECT 1 FROM all_tables", int64(1))
-			d.setAnswer(versions)
+			d.setAnswer("SELECT 1 FROM all_tab_columns", int64(1))
+			d.setAnswer(versionsQueryPrefix(kind))
 			d.blockOn, d.blockArg = "SELECT 1 FROM all_tables", "sample_tokens"
 		}, "判定 main 轨道是全新库还是存量库", "数据库返回的错误：确认应用表 sample_tokens 是否存在失败: 查询表 sample_tokens 是否存在失败: <上下文错误>"},
-		{"写入基线行的事务", dialect.PostgreSQL, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"写入基线行的事务", dialect.PostgreSQL, false, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.setAnswer(tables, int64(1))
-			d.setAnswer(versions)
+			d.setAnswer(columns, int64(1))
+			d.setAnswer(versionsQueryPrefix(kind))
 			d.blockOn = "SET LOCAL lock_timeout"
 		}, "写入基线行", "数据库返回的错误：在事务里设置等锁上限失败: <上下文错误>"},
-		{"写入基线行", dialect.SQLite, false, func(_ *testing.T, d *lockScriptDriver, _ *Plan) {
+		{"写入基线行", dialect.SQLite, false, func(_ *testing.T, kind dialect.Kind, d *lockScriptDriver, _ *Plan) {
 			d.setAnswer("SELECT 1 FROM sqlite_master", int64(1))
-			d.setAnswer(versions)
-			d.blockOn, d.blockArg = insert, string(TrackMain)
+			d.setAnswer("SELECT 1 FROM pragma_table_info", int64(1))
+			d.setAnswer(versionsQueryPrefix(kind))
+			d.blockOn, d.blockArg = insertRowPrefix(kind), string(TrackMain)
 		}, "写入轨道 main 的版本 0（baseline）的版本行", ""},
-		{"写入直接记为已应用的版本行", dialect.MySQL, false, func(t *testing.T, d *lockScriptDriver, plan *Plan) {
+		{"写入直接记为已应用的版本行", dialect.MySQL, false, func(t *testing.T, kind dialect.Kind, d *lockScriptDriver, plan *Plan) {
 			d.setAnswer(tables)
 			// 库里已经有版本 1 与版本 2 的版本行；版本 3 只对存量库执行，在全新库上直接记为已应用。
 			var applied [][]driver.Value
 			for _, v := range plan.Versions(dialect.MySQL, TrackMain) {
 				if v.Number <= 2 {
-					applied = append(applied, []driver.Value{int64(v.Number), v.Name, v.Checksum, int64(1)})
+					applied = append(applied, []driver.Value{int64(v.Number), v.Name, v.Checksum, int64(1), StateDone})
 				}
 			}
-			d.setRows(versions, applied...)
-			d.blockOn, d.blockArg = insert, string(TrackMain)
+			d.setRows(versionsQueryPrefix(kind), applied...)
+			d.blockOn, d.blockArg = insertRowPrefix(kind), string(TrackMain)
 		}, "写入轨道 main 的版本 3（reconcile）的版本行", ""},
 	}
 	for _, end := range callerEnds {
@@ -1422,11 +1692,11 @@ func TestStepsBeforeVersionsCancelledByCaller(t *testing.T) {
 			t.Run(c.name+"，"+string(c.kind)+"，"+end.name, func(t *testing.T) {
 				plan := samplePlan(t, reconcile)
 				d := &lockScriptDriver{entered: make(chan struct{}, 1)}
-				c.arrange(t, d, plan)
+				c.arrange(t, c.kind, d, plan)
 				pool := scriptedLockPool(t, d)
 				r := &migrationRun{
 					kind: c.kind, pool: pool, logf: nopLogf, plan: plan, schema: "NMLX_TEST", sameDatabase: true,
-					opts: Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, StatementWait: 30 * time.Second},
+					opts: Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), StatementWait: 30 * time.Second},
 				}
 				if !c.pin {
 					conn, err := pool.Conn(context.Background())
@@ -1484,7 +1754,7 @@ func TestSQLiteDataTxStartCancelledByCaller(t *testing.T) {
 			go func() {
 				for _, v := range plan.Versions(dialect.SQLite, TrackMain) {
 					if v.Number == dataTx.Number {
-						done <- r.apply(TrackMain, v)
+						done <- r.apply(TrackMain, v, false)
 						return
 					}
 				}
@@ -1584,7 +1854,7 @@ func TestGuardEvaluationCancelledByCaller(t *testing.T) {
 				defer endCaller()
 				r.runCtx = ctx
 				done := make(chan error, 1)
-				go func() { done <- r.apply(TrackMain, version) }()
+				go func() { done <- r.apply(TrackMain, version, false) }()
 				awaitBlocked(t, d)
 				endCaller()
 				got := awaitError(t, done)
@@ -1616,7 +1886,7 @@ func TestGuardEvaluationCancelledByCaller(t *testing.T) {
 		r.runCtx = ctx
 		r.lock = &migrationLock{}
 		done := make(chan error, 1)
-		go func() { done <- r.apply(TrackMain, version) }()
+		go func() { done <- r.apply(TrackMain, version, false) }()
 		awaitBlocked(t, d)
 		// 保活语句出错：执行器取消自己的上下文，正在求值的守卫查询随之停止。
 		r.lock.mu.Lock()
@@ -1639,7 +1909,7 @@ func TestGuardEvaluationCancelledByCaller(t *testing.T) {
 		d.setFailure(guard, cause)
 		r, _ := work(t, dialect.PostgreSQL, d)
 		r.runCtx = context.Background()
-		got := r.apply(TrackMain, version)
+		got := r.apply(TrackMain, version, false)
 		want := fmt.Sprintf("%s 轨道的版本 %d（%s）的第 1 条语句求值守卫失败: %s", version.Track, version.Number, version.Name, guardFailure(t, dialect.PostgreSQL, cause))
 		if !errors.Is(got, cause) || got.Error() != want {
 			t.Fatalf("报错 = %q, want 写明求值守卫失败并包装守卫查询的错误 %q", got, want)

@@ -36,8 +36,8 @@ func (s pgOwnedSequence) owner() string {
 }
 
 // resetPostgresOwnedSequences 把 db 所连连接的当前模式里属于本应用的表所拥有的序列逐个重置到对应列的最大值，返回重置
-// 的序列数。属于本应用的表按应用表名清单 appTables 认定，与全新安装判定存量库、带 Force 时清空目标库用的是同一份
-// 清单；清单里的表只在当前模式里存在时才处理。当前模式里不属于本应用的表既不读取也不改动，迁移账号读不了它们时
+// 的序列数。属于本应用的表按应用表名清单 legacyAppTables 认定，与全新安装判定存量库、带 Force 时清空目标库用的是
+// 同一份清单；清单里的表只在当前模式里存在时才处理。当前模式里不属于本应用的表既不读取也不改动，迁移账号读不了它们时
 // 迁移作业也不受影响；其它模式里的序列不动。当前模式为空、列不出序列、某个序列重置出错都返回带上下文的错误，出错
 // 之前已经重置的序列保持重置后的值。
 func resetPostgresOwnedSequences(db *gorm.DB) (int, error) {
@@ -45,7 +45,7 @@ func resetPostgresOwnedSequences(db *gorm.DB) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	seqs, err := listPostgresOwnedSequences(db, schema, appTables)
+	seqs, err := listPostgresOwnedSequences(db, schema, legacyAppTables)
 	if err != nil {
 		return 0, i18n.NewError(i18n.MsgDBMigrateListPGSequencesFail, map[string]any{"Schema": schema}).WithCause(err)
 	}

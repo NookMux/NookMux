@@ -417,21 +417,27 @@ func TestCopyTableClearDstOnEmptySource(t *testing.T) {
 	assertCopyExactEqual(t, "copy_exact_test_rows", nil, readCopyExactRows(t, dst, "copy_exact_test_rows", "id"))
 }
 
-// TestCopyInsertChunk 一条 INSERT 的行数同时受批大小与绑定参数个数上限约束：金仓
-// 与 SQLite 单条语句的绑定参数分别不能超过约 3.2 万个。
+// TestCopyInsertChunk 一条 INSERT 的行数同时受批大小、目标库方言的单条插入行数上限与绑定参数个数上限约束：
+// 金仓与 SQLite 单条语句的绑定参数分别不能超过约 3.2 万个。
 func TestCopyInsertChunk(t *testing.T) {
 	cases := []struct {
-		batch, columns, want int
+		name                string
+		batch, max, columns int
+		want                int
 	}{
-		{batch: 500, columns: 10, want: 500},
-		{batch: 2000, columns: 25, want: 1280},
-		{batch: 2000, columns: 29, want: 1103},
-		{batch: 1280, columns: 25, want: 1280},
-		{batch: 7, columns: 40, want: 7},
+		{"按批大小", 500, 500, 10, 500},
+		{"按目标库的行数上限", 2000, 500, 10, 500},
+		{"按参数个数上限", 2000, 2000, 25, 1280},
+		{"按参数个数上限，除不尽", 2000, 2000, 29, 1103},
+		{"批大小与参数个数上限相同", 1280, 2000, 25, 1280},
+		{"批大小最小", 7, 500, 40, 7},
+		{"金仓的行数上限", 2000, 50, 25, 50},
+		{"金仓的行数上限与批大小相同", 50, 50, 25, 50},
+		{"没有列信息时只看行数上限", 2000, 50, 0, 50},
 	}
 	for _, tc := range cases {
-		if got := copyInsertChunk(tc.batch, tc.columns); got != tc.want {
-			t.Errorf("copyInsertChunk(batch=%d, columns=%d) = %d, want %d", tc.batch, tc.columns, got, tc.want)
+		if got := copyInsertChunk(tc.batch, tc.max, tc.columns); got != tc.want {
+			t.Errorf("%s: copyInsertChunk(batch=%d, max=%d, columns=%d) = %d, want %d", tc.name, tc.batch, tc.max, tc.columns, got, tc.want)
 		}
 	}
 }

@@ -15,7 +15,10 @@ func (kingbaseDialect) Family() Family { return FamilyPostgreSQL }
 func (kingbaseDialect) Quote(ident string) string {
 	return doubleQuote + strings.ReplaceAll(ident, doubleQuote, doubleQuote+doubleQuote) + doubleQuote
 }
-func (kingbaseDialect) MaxInsertRows() int { return 500 }
+
+// MaxInsertRows 在金仓上是 50 行：驱动重写占位符时逐段拼接语句文本，用时随语句的长度超线性增长（17 列的表
+// 插入 20000 行，每条语句 500 行时 27.6 秒，50 行时 7.8 秒）。
+func (kingbaseDialect) MaxInsertRows() int { return 50 }
 func (kingbaseDialect) MaxBindParams() int { return 3000 }
 
 // Upsert 发一条 INSERT … ON CONFLICT (key) DO UPDATE SET …，写法与 SQLite 相同。

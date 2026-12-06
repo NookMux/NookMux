@@ -71,15 +71,19 @@ func withoutInitTable(lines []string, table string) []string {
 	})
 }
 
-// reconcileAppTables 是用例判定全新库还是存量库所用的应用表名清单。
-var reconcileAppTables = []string{"options", "users", "channels", "tokens", "logs"}
+// reconcileLegacyAppTables 是用例判定全新库还是存量库所用的应用表名清单，按轨道给出：主库轨道是主库轨道的版本 1
+// 建出的表，日志库轨道只有 logs。
+var reconcileLegacyAppTables = map[dbschema.Track][]string{
+	dbschema.TrackMain: {"options", "users", "channels", "tokens", "logs"},
+	dbschema.TrackLog:  {"logs"},
+}
 
 // nopReconcileLog 丢弃执行器的日志。
 func nopReconcileLog(string, ...any) {}
 
 // reconcileOptions 给出对句柄执行 tracks 这几条轨道的参数，日志交给 logf。
 func reconcileOptions(logf func(string, ...any), tracks ...dbschema.Track) dbschema.Options {
-	return dbschema.Options{Tracks: tracks, AppTables: reconcileAppTables, Logf: logf}
+	return dbschema.Options{Tracks: tracks, LegacyAppTables: reconcileLegacyAppTables, Logf: logf}
 }
 
 // reconcilePlan 用内嵌的脚本目录与 goVersions 构造计划：脚本目录的根是 sql/。
@@ -119,6 +123,10 @@ type wantApplied struct {
 	name    string
 	// checksum 是脚本版本的版本行里的校验和（脚本的 SHA-256）；没有给出时取占位值。
 	checksum string
+	// state 是这一行期望的状态；没有给出时是 done。
+	state string
+	// unsafe 表示这一行的版本声明为不向后兼容（rollback_safe 为 false）；没有给出时按向后兼容比较。
+	unsafe bool
 }
 
 // baselineVersionRow 与 initVersionRow 是存量库打基线之后一定有的两行：版本 0 的基线行与版本 1 的行。
@@ -144,7 +152,10 @@ func assertVersionRows(t *testing.T, handle *dbstore.Handle, track dbschema.Trac
 	}
 	wantRows := make([]dbschema.Applied, 0, len(want))
 	for _, w := range want {
-		row := dbschema.Applied{Version: w.version, Name: w.name, Checksum: dbschema.ChecksumPlaceholder, RollbackSafe: true}
+		row := dbschema.Applied{Version: w.version, Name: w.name, Checksum: dbschema.ChecksumPlaceholder, RollbackSafe: !w.unsafe, State: dbschema.StateDone}
+		if w.state != "" {
+			row.State = w.state
+		}
 		switch {
 		case w.version == 1:
 			row.Checksum = initScriptChecksum(t, kind, track)
@@ -874,7 +885,7 @@ func TestLiveReconcileLegacyDatabase(t *testing.T) {
 			plan := reconcilePlan(t, append(observedReconcileVersions(&observer, reconcileRuns), runs.versions()...))
 			var logs recordedLog
 			opts := reconcileOptions(logs.logf, dbschema.TrackMain, dbschema.TrackLog)
-			opts.MainDB, opts.LegacyMarkers = handle, markers
+			opts.MainDB, opts.ReadLegacyMarkers = handle, func(context.Context, *dbstore.Handle) ([]string, error) { return markers, nil }
 			if err := runReconcile(t, plan, handle, opts); err != nil {
 				t.Fatalf("存量库升级失败: %v", err)
 			}
@@ -929,7 +940,10 @@ func TestLiveReconcileLegacyIndependentLog(t *testing.T) {
 	plan := reconcilePlan(t, append(observedReconcileVersions(&reconcileObserver{}, reconcileRuns), runs.versions()...))
 	var logs recordedLog
 	opts := reconcileOptions(logs.logf, dbschema.TrackLog)
-	opts.MainDB, opts.LegacyMarkers = mainHandle, readLegacyMarkers(t, mainHandle.DB)
+	opts.MainDB = mainHandle
+	opts.ReadLegacyMarkers = func(context.Context, *dbstore.Handle) ([]string, error) {
+		return readLegacyMarkers(t, mainHandle.DB), nil
+	}
 	if err := runReconcile(t, plan, logHandle, opts); err != nil {
 		t.Fatalf("存量日志库升级失败: %v", err)
 	}

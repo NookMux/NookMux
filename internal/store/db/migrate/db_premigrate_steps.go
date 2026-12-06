@@ -29,13 +29,13 @@ const (
 	copyNullMaskBits = 31
 )
 
-// copyInsertChunk 给出一条 INSERT 最多写入的行数：不超过批大小，绑定参数个数
-// 不超过 copyMaxBindVariables。
-func copyInsertChunk(batchSize int, columns int) int {
+// copyInsertChunk 给出一条 INSERT 最多写入的行数：不超过批大小与目标库方言的单条插入行数上限 maxRows，
+// 绑定参数个数不超过 copyMaxBindVariables。
+func copyInsertChunk(batchSize int, maxRows int, columns int) int {
 	if columns <= 0 {
-		return batchSize
+		return min(batchSize, maxRows)
 	}
-	return max(1, min(batchSize, copyMaxBindVariables/columns))
+	return max(1, min(batchSize, maxRows, copyMaxBindVariables/columns))
 }
 
 type dbPreMigrateStep interface {
@@ -370,7 +370,7 @@ func copyBatch[T any](ctx context.Context, dst *dbstore.Handle, sch *schema.Sche
 			nulls[i] = columns
 		}
 	}
-	chunk := copyInsertChunk(batchSize, len(sch.DBNames))
+	chunk := copyInsertChunk(batchSize, dst.Dialect.MaxInsertRows(), len(sch.DBNames))
 	// 每批写入包在独立事务中：将整批语句钉定在同一连接上执行（达梦 IDENTITY_INSERT
 	// 的 SET/INSERT/SET OFF 依赖会话粘性），并保证批级原子性、减少 commit 次数。
 	return dst.WithContext(ctx).Transaction(func(dtx *dbstore.Handle) error {

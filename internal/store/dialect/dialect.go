@@ -60,7 +60,7 @@ type Dialect interface {
 	// Truncate 清空一张表。在把 TRUNCATE 当作 DDL 的数据库上它不可回滚，调用方不得放进事务。
 	Truncate(tx *gorm.DB, table string) error
 	// MaxInsertRows 是单条插入语句允许的最大行数。达梦的 MERGE 在机器满载时 500 行一批要 1.3–32 秒、
-	// 100 行 0.1–0.4 秒，所以它比其余五个库小。
+	// 100 行 0.1–0.4 秒，所以它比其余五个库小；金仓的驱动重写占位符的用时随语句的长度超线性增长，上限是 50 行。
 	MaxInsertRows() int
 	// MaxBindParams 是单条语句允许的最大绑定参数个数。金仓的驱动重写占位符的耗时随语句文本长度的平方增长，
 	// 所以它比其余五个库小。

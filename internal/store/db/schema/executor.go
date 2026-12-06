@@ -24,12 +24,17 @@ type Options struct {
 	// []Track{TrackMain, TrackLog}，两条轨道在这一次调用里依次执行；日志库独立部署时对日志库的句柄只给出
 	// []Track{TrackLog}。两条轨道都给出时 TrackMain 必须排在 TrackLog 前面。
 	Tracks []Track
-	// AppTables 是判断全新库还是存量库用的应用表名清单（如 options、users、channels、tokens、logs）。一个
-	// 轨道还没有版本行时，这个库里清单中的表一张都没有就是全新库，否则是存量库。
-	AppTables []string
-	// LegacyMarkers 是调用方从主库 options 表里读出的 data_migration.* 标记键名。存量库打基线时，数据版本
-	// 对应的标记在这个集合里，它就被记为已应用。
-	LegacyMarkers []string
+	// LegacyAppTables 按轨道给出判断全新库还是存量库所用的应用表名清单（主库轨道如 options、users、channels、tokens，
+	// 日志库轨道只有 logs）。一个轨道还没有版本行时，这个库里该轨道清单中的表一张都没有就是全新库，否则是存量库。
+	// 清单取阶段 2 建出的表，之后版本新增的表不进清单：带那些表的库一定带着版本行。日志库与主库在同一个库上时
+	// 日志库轨道沿用主库轨道的结论。Tracks 里的每条轨道都要给出清单。
+	LegacyAppTables map[Track][]string
+	// ReadLegacyMarkers 读出主库 options 表里 data_migration.* 旧标记的键名。执行器只在要给一条轨道写入基线行之前调用
+	// 它：这时这个库没有版本行并且被判为存量库，数据版本对应的标记在读出的键名里，它就被记为已应用；全新库与已有
+	// 版本行的库不调用它。同一次迁移里两条轨道共用第一次读出的标记。读取失败时迁移以这个错误结束。
+	// db 是读主库用的句柄，调用方只读不写：迁移的就是主库时它是执行迁移语句的连接上的句柄（SQLite 上在迁移的
+	// 写事务里，读不到等待其它连接的锁），迁移独立的日志库时它是 MainDB。
+	ReadLegacyMarkers func(ctx context.Context, db *dbstore.Handle) ([]string, error)
 	// MainDB 是主库的句柄，供独立部署的日志库上日志库轨道的 Go 迁移经 Context 的 MainDB 只读主库。日志库与
 	// 主库在同一个库上时（Tracks 含 TrackMain），Context 的 MainDB 给出的是执行迁移语句的专用句柄，不使用它。
 	MainDB *dbstore.Handle
@@ -91,8 +96,10 @@ func (o *Options) validate() error {
 	if seen[TrackMain] && seen[TrackLog] && o.Tracks[0] != TrackMain {
 		return errors.New("dbschema: 两条轨道都执行时 TrackMain 必须排在 TrackLog 前面")
 	}
-	if len(o.AppTables) == 0 {
-		return errors.New("dbschema: 判断全新库还是存量库用的应用表名清单不能为空")
+	for _, track := range o.Tracks {
+		if len(o.LegacyAppTables[track]) == 0 {
+			return fmt.Errorf("dbschema: 判断全新库还是存量库用的应用表名清单不能为空：没有给出 %s 轨道的清单", track)
+		}
 	}
 	if o.LockWait <= 0 {
 		o.LockWait = DefaultLockWait
@@ -112,10 +119,12 @@ func (o *Options) validate() error {
 // Run 对目标库 target 执行一次迁移：plan 是程序里的全部版本，opts 见 Options。它按下面的步骤执行：
 //
 //  1. 取迁移锁：五个网络数据库上取会话级咨询锁，SQLite 上取写锁（显式的 BEGIN IMMEDIATE）。
-//  2. 确认系统表 schema_migrations 不存在时建出它。
+//  2. 确认系统表 schema_migrations 处于当前的结构：不存在时建出它，存在而缺 state 列时升级它。
 //  3. 对每条轨道读出版本行并与程序里的版本核对：校验和或名称不一致、库里多出不向后兼容的版本时拒绝
 //     执行。轨道还没有版本行时判定它是全新库还是存量库，存量库只写版本表。
-//  4. 求出尚未应用的版本，按版本号从小到大执行。每个版本执行成功之后才写它的版本行。
+//     状态为 running 的版本行按尚未应用处理，这样的版本重新执行。
+//  4. 求出尚未应用的版本，按版本号从小到大执行。每个版本执行成功之后才把它的版本行记为 done；不向后兼容而又不能
+//     随一个事务回滚的版本在开始写入之前先写入状态为 running 的版本行。
 //  5. 收尾：释放迁移锁，复原连接上的设置。
 //
 // 执行器不做任何自动修复。返回的错误里，等迁移锁到期的包装 ErrLockHeld，迁移锁在迁移期间丢失的包装
@@ -171,6 +180,10 @@ type migrationRun struct {
 	handle *dbstore.Handle
 	// noted 是同一次迁移里已经记过日志的、没有对应数据版本的旧标记。
 	noted []string
+	// markers 是这次迁移里读出的主库 options 表的旧标记键名，markersRead 为 true 表示已经读过（调用方没有给出读取
+	// 函数时读出的标记为空）。
+	markers     []string
+	markersRead bool
 	// inBatch 表示有一个 Batch 还没有返回。
 	inBatch    atomic.Bool
 	blockerPID int64
@@ -234,8 +247,10 @@ func (r *migrationRun) discardWork() {
 	_ = r.work.Raw(func(any) error { return driver.ErrBadConn })
 }
 
-// pinWorkConn 取出执行迁移语句的连接，在它上面设置迁移语句的等锁上限。这是取到迁移锁之后的第一个步骤：各条
-// 语句的出错经 stepFailure 归类，调用方取消了这次迁移时按调用方取消报告。
+// pinWorkConn 取出执行迁移语句的连接，在它上面设置迁移语句的等锁上限；达梦上另把会话级参数 ALTER_TABLE_OPT 设成 3，
+// 让脚本里的加列只改数据字典、不重建表：先读出并记住这条连接上它的取值，收尾时恢复（见 releaseWorkConn）。这是取到
+// 迁移锁之后的第一个步骤，早于任何版本的语句：各条语句的出错经 stepFailure 归类，调用方取消了这次迁移时按调用方
+// 取消报告。
 func (r *migrationRun) pinWorkConn() error {
 	conn, err := r.pool.Conn(r.runCtx)
 	if err != nil {
@@ -245,6 +260,12 @@ func (r *migrationRun) pinWorkConn() error {
 	set := func(statement string) error {
 		if _, err := conn.ExecContext(r.runCtx, statement); err != nil {
 			return r.stepFailure(fmt.Sprintf("在执行迁移语句的连接上设置等锁上限（%s）", statement), err)
+		}
+		return nil
+	}
+	setSession := func(statement string) error {
+		if _, err := conn.ExecContext(r.runCtx, statement); err != nil {
+			return r.stepFailure(fmt.Sprintf("在执行迁移语句的连接上设置会话级参数（%s）", statement), err)
 		}
 		return nil
 	}
@@ -295,6 +316,18 @@ func (r *migrationRun) pinWorkConn() error {
 		}
 		r.workResets = []string{fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', %s)", strings.TrimSpace(original))}
 		if err := set(fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', %d)", waitSeconds)); err != nil {
+			r.discardWork()
+			return err
+		}
+		// 加列只改数据字典：会话级参数 ALTER_TABLE_OPT 取 3 时，带默认值的新列也可以快速加列，行不搬家、读写不等待。
+		// 它只对设置它的这条连接生效，所以读出、设置与迁移语句在同一条连接上执行。
+		var alterTableOpt string
+		if err := conn.QueryRowContext(r.runCtx, "SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT') FROM DUAL").Scan(&alterTableOpt); err != nil {
+			r.discardWork()
+			return r.stepFailure("读取达梦 ALTER_TABLE_OPT 的取值", err)
+		}
+		r.workResets = append(r.workResets, fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('ALTER_TABLE_OPT', %s)", strings.TrimSpace(alterTableOpt)))
+		if err := setSession("CALL SF_SET_SESSION_PARA_VALUE('ALTER_TABLE_OPT', 3)"); err != nil {
 			r.discardWork()
 			return err
 		}
@@ -432,11 +465,11 @@ func (r *migrationRun) observe(track Track, v Version, index int, text string) {
 	}
 }
 
-// migrate 是取到锁之后的步骤：确认版本表存在，依次处理各条轨道。
+// migrate 是取到锁之后的步骤：确认系统表处于当前的结构，依次处理各条轨道。
 func (r *migrationRun) migrate() error {
 	auto := r.autocommitUnit()
 	guards := &guardQueries{kind: r.kind, q: auto.q, ctx: r.runCtx, schema: r.schema}
-	if err := ensureMigrationsTable(r.runCtx, auto.ex, guards, r.stepFailure); err != nil {
+	if err := ensureMigrationsTable(r.runCtx, auto.ex, guards, r.logf, r.stepFailure); err != nil {
 		return err
 	}
 	for _, track := range r.opts.Tracks {
@@ -447,7 +480,9 @@ func (r *migrationRun) migrate() error {
 	return nil
 }
 
-// processTrack 处理一条轨道：读出并核对版本行，判定全新库还是存量库，然后执行尚未应用的版本。
+// processTrack 处理一条轨道：读出并核对版本行，判定全新库还是存量库，然后执行尚未应用的版本。状态为 running 的版本行
+// 按尚未应用处理：这样的版本开始执行过而没有执行完，重新执行时从它的第一条语句或者第一批处理开始，执行完之后把这一行
+// 改成 done。
 func (r *migrationRun) processTrack(track Track) error {
 	versions := r.plan.Versions(r.kind, track)
 	applied, err := r.readApplied(track)
@@ -471,8 +506,12 @@ func (r *migrationRun) processTrack(track Track) error {
 		}
 		if legacy {
 			r.logf("迁移：%s 轨道还没有版本行，判定为存量库：不执行建表改表的初始脚本，只写版本表", track)
-			r.noteUnmatchedMarkers()
-			if err := r.writeBaseline(track, versions); err != nil {
+			markers, err := r.legacyMarkers()
+			if err != nil {
+				return r.stepFailure("读取存量库里 data_migration.* 旧标记", err)
+			}
+			r.noteUnmatchedMarkers(markers)
+			if err := r.writeBaseline(track, versions, markers); err != nil {
 				return err
 			}
 			// 基线行与版本 1 的行已经写入，它们属于已应用的版本。
@@ -486,24 +525,25 @@ func (r *migrationRun) processTrack(track Track) error {
 	if track == TrackMain {
 		r.mainLegacy = &legacy
 	}
+	running := runningVersions(applied)
 	for _, v := range MissingVersions(versions, applied) {
 		switch {
 		case v.LegacyOnly && !legacy:
-			if err := r.recordApplied(track, v, "它只对存量库执行"); err != nil {
+			if err := r.recordApplied(track, v, running[v.Number], "它只对存量库执行"); err != nil {
 				return err
 			}
 		case v.Kind == KindSchemaSQL && !v.Script.appliesTo(r.kind):
 			// 脚本声明了 -- @only 而这个数据库不在其中：不执行脚本，照常写入版本行。
-			if err := r.recordApplied(track, v, "脚本声明了 -- @only，不对 "+string(r.kind)+" 数据库执行"); err != nil {
+			if err := r.recordApplied(track, v, running[v.Number], "脚本声明了 -- @only，不对 "+string(r.kind)+" 数据库执行"); err != nil {
 				return err
 			}
 		case track == TrackLog && r.sameDatabase && !legacy && v.Number == 1:
 			// 主库轨道的版本 1 已经建了 logs 表，日志库轨道的版本 1 不执行。
-			if err := r.recordApplied(track, v, "日志库与主库同库，表已经由主库轨道的版本 1 建出"); err != nil {
+			if err := r.recordApplied(track, v, running[v.Number], "日志库与主库同库，表已经由主库轨道的版本 1 建出"); err != nil {
 				return err
 			}
 		default:
-			if err := r.apply(track, v); err != nil {
+			if err := r.apply(track, v, running[v.Number]); err != nil {
 				return err
 			}
 		}
@@ -511,46 +551,63 @@ func (r *migrationRun) processTrack(track Track) error {
 	return nil
 }
 
-// readApplied 在执行迁移语句的连接上读出一条轨道的全部版本行，按版本号从小到大。这是取到迁移锁之后、执行版本
-// 之前的步骤：出错经 stepFailure 归类。
+// readApplied 在执行迁移语句的连接上读出一条轨道的全部版本行，按版本号从小到大，带上每一行的状态。这是取到迁移锁
+// 之后、执行版本之前的步骤：出错经 stepFailure 归类。
 func (r *migrationRun) readApplied(track Track) ([]Applied, error) {
 	step := fmt.Sprintf("读取轨道 %s 的版本行", track)
-	rows, err := r.work.QueryContext(r.runCtx,
-		"SELECT version, name, checksum, rollback_safe FROM "+MigrationsTable+" WHERE track = "+placeholders(r.kind, 1, "")+" ORDER BY version",
-		string(track))
+	applied, err := queryApplied(r.runCtx, r.work, r.kind, track, true)
 	if err != nil {
-		return nil, r.stepFailure(step, err)
-	}
-	defer rows.Close()
-	var applied []Applied
-	for rows.Next() {
-		var (
-			row  Applied
-			safe boolValue
-		)
-		if err := rows.Scan(&row.Version, &row.Name, &row.Checksum, &safe); err != nil {
-			return nil, r.stepFailure(step, err)
-		}
-		row.RollbackSafe = bool(safe)
-		applied = append(applied, row)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, r.stepFailure(step, err)
 	}
 	return applied, nil
 }
 
-// judgeLegacy 按应用表判断目标库是全新库还是存量库：出错时返回守卫查询的错误，由调用方归类。
+// judgeLegacy 按这条轨道的应用表判断目标库是全新库还是存量库：出错时返回守卫查询的错误，由调用方归类。
 func (r *migrationRun) judgeLegacy(track Track) (bool, error) {
 	guards := &guardQueries{kind: r.kind, q: r.work, ctx: r.runCtx, schema: r.schema}
-	return judgeLegacy(r.opts.AppTables, guards.HasTable)
+	return judgeLegacy(r.appTables(track), guards.HasTable)
 }
 
-// noteUnmatchedMarkers 对没有对应数据版本的旧标记各记一条日志。调用方给出的标记是主库 options 表里的全部
-// 标记，对应的数据版本可能在任意一条轨道上，所以按这个库上两条轨道的全部版本核对；同一次迁移里两条轨道
-// 共用同一份标记，每个键只记一次。
-func (r *migrationRun) noteUnmatchedMarkers() {
-	for _, marker := range unmatchedMarkers(r.plan.allVersions(r.kind), r.opts.LegacyMarkers) {
+// appTables 给出判定一条轨道是全新库还是存量库所用的应用表名清单（Options.LegacyAppTables 里这条轨道的清单）。日志库
+// 与主库同库时主库轨道的版本 1 也建出日志表，主库轨道按两条轨道的清单的并集判定，日志库轨道沿用它的结论（见
+// processTrack）；独立的日志库只按日志库轨道的清单判定。
+func (r *migrationRun) appTables(track Track) []string {
+	if track != TrackMain || !r.sameDatabase {
+		return r.opts.LegacyAppTables[track]
+	}
+	return slices.Concat(r.opts.LegacyAppTables[TrackMain], r.opts.LegacyAppTables[TrackLog])
+}
+
+// legacyMarkers 给出主库 options 表里的旧标记键名，只有给存量库打基线时用到。这次迁移里第一次用到它时调用 Options 的
+// ReadLegacyMarkers 读出并记住，之后（同库的日志库轨道打基线时）沿用读出的标记；调用方没有给出读取函数时标记为空。
+// 读取失败时返回错误，这时不写入任何版本行。
+func (r *migrationRun) legacyMarkers() ([]string, error) {
+	if !r.markersRead {
+		var markers []string
+		if r.opts.ReadLegacyMarkers != nil {
+			var err error
+			if markers, err = r.opts.ReadLegacyMarkers(r.runCtx, r.markerSource()); err != nil {
+				return nil, err
+			}
+		}
+		r.markers, r.markersRead = markers, true
+	}
+	return r.markers, nil
+}
+
+// markerSource 给出读旧标记用的主库句柄：迁移的就是主库时（没有给出另一个主库句柄）它绑定在执行迁移语句的连接上，
+// 与迁移语句在同一个连接、SQLite 上在同一个事务里；迁移独立的日志库时它是 Options 的 MainDB。
+func (r *migrationRun) markerSource() *dbstore.Handle {
+	if r.opts.MainDB == nil || r.opts.MainDB == r.target {
+		return r.trackHandle()
+	}
+	return r.opts.MainDB.WithContext(r.runCtx)
+}
+
+// noteUnmatchedMarkers 对 markers 里没有对应数据版本的旧标记各记一条日志。标记是主库 options 表里的全部标记，对应
+// 的数据版本可能在任意一条轨道上，所以按这个库上两条轨道的全部版本核对；每个键只记一次。
+func (r *migrationRun) noteUnmatchedMarkers(markers []string) {
+	for _, marker := range unmatchedMarkers(r.plan.allVersions(r.kind), markers) {
 		if slices.Contains(r.noted, marker) {
 			continue
 		}
@@ -559,10 +616,10 @@ func (r *migrationRun) noteUnmatchedMarkers() {
 	}
 }
 
-// writeBaseline 给存量库写版本表：版本 0 的基线行、版本 1 的行，以及旧标记对应的每个数据版本各一行。
-// SQLite 上它们是外层写事务的一部分；网络数据库上这些行在一个事务里提交。
-func (r *migrationRun) writeBaseline(track Track, versions []Version) error {
-	rows, err := baselineRows(track, versions, r.opts.LegacyMarkers, time.Now())
+// writeBaseline 给存量库写版本表：版本 0 的基线行、版本 1 的行，以及旧标记对应的每个数据版本各一行。SQLite 上它们是
+// 外层写事务的一部分；网络数据库上这些行在一个事务里提交。
+func (r *migrationRun) writeBaseline(track Track, versions []Version, markers []string) error {
+	rows, err := baselineRows(track, versions, markers, time.Now())
 	if err != nil {
 		return err
 	}
@@ -597,32 +654,83 @@ func (r *migrationRun) inRecordUnit(fn func(execer) error, what string) error {
 	return nil
 }
 
-// recordApplied 把一个没有执行、直接记为已应用的版本写入版本表，execution_ms 记 0；reason 写进进度日志。
-func (r *migrationRun) recordApplied(track Track, v Version, reason string) error {
-	row := rowValue{version: v.Number, name: v.Name, checksum: v.Checksum, rollbackSafe: v.RollbackSafe, appliedAt: time.Now().Unix()}
-	if err := insertVersionRow(r.runCtx, r.work, r.kind, track, row); err != nil {
+// recordApplied 把一个没有执行、直接记为已应用的版本写成状态为 done 的版本行，execution_ms 记 0；库里已经有这个
+// 版本的 running 行时把这一行改成 done。reason 写进进度日志。
+func (r *migrationRun) recordApplied(track Track, v Version, resumed bool, reason string) error {
+	row := versionRow(v, time.Now())
+	rec := &versionRecord{resumed: resumed}
+	if err := rec.done(r.runCtx, r.work, r.kind, track, row); err != nil {
 		return r.stepFailure(versionRowStep(track, row), err)
 	}
 	r.logf("迁移：%s 轨道的版本 %d（%s）不执行，直接记为已应用（%s）", track, v.Number, v.Name, reason)
 	return nil
 }
 
-// apply 执行一个版本，成功之后写它的版本行，并写进度日志。
-func (r *migrationRun) apply(track Track, v Version) error {
+// versionRecord 记录执行一个版本时它的版本行的状况。resumed 为 true 表示开始执行之前库里已经有这个版本状态为 running
+// 的版本行（上一次执行没有完成）；wroteRunning 为 true 表示这次执行写入了 running 行。两者任一为真时，版本执行完之后
+// 把这一行改成 done，不再插入一行。
+type versionRecord struct {
+	resumed      bool
+	wroteRunning bool
+}
+
+// hasRunning 报告库里有没有这个版本的 running 行。
+func (rec *versionRecord) hasRunning() bool {
+	return rec.resumed || rec.wroteRunning
+}
+
+// done 写入执行成功的版本的版本行 row：库里已有这个版本的 running 行时把这一行改成 done，否则插入这一行。
+// 出错时返回数据库的错误，由调用方归类。
+func (rec *versionRecord) done(ctx context.Context, x execer, kind dialect.Kind, track Track, row rowValue) error {
+	if rec.hasRunning() {
+		return updateVersionRow(ctx, x, kind, track, row)
+	}
+	return insertVersionRow(ctx, x, kind, track, row)
+}
+
+// writeRunning 为开始执行的版本 v 写入状态为 running 的版本行。声明为 rollback_safe false、又不能随一个事务回滚的版本
+// 在它的第一条语句或者第一批处理之前写入这一行（哪些版本写入见 applyScript 与 applyGo）：上一版程序读到它，就知道
+// 库里有一个不向后兼容的版本开始执行，拒绝启动。行里记下版本的名称、校验和与 rollback_safe，应用时间取这次执行的
+// 开始时间，耗时为 0。库里已经有上一次执行留下的 running 行时改写这一行，不重复插入。网络数据库上这条语句自动提交。
+// SQLite 上的版本随整次迁移的写事务回滚，不写 running 行。
+func (r *migrationRun) writeRunning(track Track, v Version, rec *versionRecord, started time.Time) error {
+	row := rowValue{version: v.Number, name: v.Name, checksum: v.Checksum, rollbackSafe: v.RollbackSafe, running: true, appliedAt: started.Unix()}
+	var err error
+	if rec.resumed {
+		err = updateVersionRow(r.runCtx, r.work, r.kind, track, row)
+	} else {
+		err = insertVersionRow(r.runCtx, r.work, r.kind, track, row)
+	}
+	if err != nil {
+		err = fmt.Errorf("为%s 轨道的版本 %d（%s）写入状态为 running 的版本行失败: %w", track, v.Number, v.Name, err)
+		return r.statementFailure(track, v, 0, "", err, "")
+	}
+	rec.wroteRunning = true
+	r.logf("迁移：%s 轨道的版本 %d（%s）不向后兼容，开始写入之前写入状态为 running 的版本行", track, v.Number, v.Name)
+	return nil
+}
+
+// apply 执行一个版本，成功之后把它的版本行写成 done，并写进度日志。resumed 为 true 表示库里已经有这个版本状态为
+// running 的版本行。执行失败时 running 行留在库里，随错误一起返回。
+func (r *migrationRun) apply(track Track, v Version, resumed bool) error {
 	started := time.Now()
+	rec := &versionRecord{resumed: resumed}
 	r.logf("迁移：%s 轨道的版本 %d（%s）开始", track, v.Number, v.Name)
 	var err error
 	switch v.Kind {
 	case KindSchemaSQL:
-		err = r.applyScript(track, v, started)
+		err = r.applyScript(track, v, started, rec)
 	case KindSchemaGo, KindDataBatch:
-		err = r.applyGo(track, v, started)
+		err = r.applyGo(track, v, started, rec)
 	case KindDataTx:
-		err = r.applyDataTx(track, v, started)
+		err = r.applyDataTx(track, v, started, rec)
 	default:
 		err = fmt.Errorf("轨道 %s 的版本 %d（%s）的种类 %q 无效", track, v.Number, v.Name, v.Kind)
 	}
 	if err != nil {
+		if rec.hasRunning() {
+			r.logf("迁移：%s 轨道的版本 %d（%s）没有执行完，它的版本行保持为 running：重新启动时从头重新执行", track, v.Number, v.Name)
+		}
 		return err
 	}
 	r.logf("迁移：%s 轨道的版本 %d（%s）结束，耗时 %d 毫秒", track, v.Number, v.Name, time.Since(started).Milliseconds())
@@ -641,12 +749,12 @@ func versionRow(v Version, started time.Time) rowValue {
 //
 // PostgreSQL、openGauss、金仓、SQLite 上，一个版本的全部语句与记录它的版本行在同一个事务里执行（SQLite
 // 上是外层写事务），出错即回滚。MySQL 与达梦的 DDL 不随事务回滚，所以逐条执行，版本行在这个版本全部
-// 执行完之后写入。守卫在每条语句执行之前求值，渲染之后只剩空白或注释的语句不下发。求值守卫的查询与语句本身
+// 执行完之后写入；声明为 rollback_safe false 的脚本在第一条语句之前先写入状态为 running 的版本行。守卫在每条语句执行之前求值，渲染之后只剩空白或注释的语句不下发。求值守卫的查询与语句本身
 // 出错时按同一个规则归类：迁移锁丢失、调用方结束了这次迁移时先按这两种情形归类，其余出错写明求值守卫失败。
 //
 // 脚本的 -- @statement_timeout 与 -- @foreign_key_checks 声明在开始执行之前落到执行迁移语句的连接上，这个版本
 // 结束之后恢复（见 declareStatementTimeout 与 declareForeignKeyChecks）。
-func (r *migrationRun) applyScript(track Track, v Version, started time.Time) (err error) {
+func (r *migrationRun) applyScript(track Track, v Version, started time.Time, rec *versionRecord) (err error) {
 	transactional := isPostgresFamily(r.kind)
 	// openGauss 上带 -- @statement_timeout 的版本：语句的时限是会话级设置，在开始这个版本的事务之前设到执行
 	// 迁移语句的连接上（见 declareStatementTimeout）。
@@ -677,6 +785,14 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) (e
 	}
 	defer func() { err = errors.Join(err, restoreChecks()) }()
 
+	// MySQL 与达梦上脚本的语句逐条自动提交：声明为 rollback_safe false 的脚本在第一条语句之前写入 running 行（见
+	// writeRunning）。PostgreSQL 系上脚本与版本行在同一个事务里提交，失败时一起回滚，不写。
+	if !transactional && !v.RollbackSafe {
+		if err := r.writeRunning(track, v, rec, started); err != nil {
+			return err
+		}
+	}
+
 	guards := &guardQueries{kind: r.kind, q: u.q, ctx: r.runCtx, schema: r.schema}
 	stop := r.watchBlockers()
 	defer stop()
@@ -697,7 +813,7 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) (e
 			return r.statementFailure(track, v, i+1, text, err, stop())
 		}
 	}
-	if err := insertRow(r.runCtx, u.ex, r.kind, track, versionRow(v, started)); err != nil {
+	if err := rec.done(r.runCtx, u.ex, r.kind, track, versionRow(v, started)); err != nil {
 		return r.statementFailure(track, v, 0, "", err, stop())
 	}
 	if transactional {
@@ -764,25 +880,38 @@ func (r *migrationRun) restoreSetting(what, statement string) error {
 	return fmt.Errorf("按脚本的声明改变的%s在版本结束之后没有恢复成执行之前的取值（%s）失败: %w", what, statement, err)
 }
 
-// applyGo 执行一个结构 Go 版本或者分批提交的数据版本：函数在提交单元之外拿到的句柄逐条自动提交，它经
-// Context 的 Batch 提交的每个单元在 Batch 返回时都已经提交。版本行在函数返回之后单独写入。
-func (r *migrationRun) applyGo(track Track, v Version, started time.Time) error {
+// applyGo 执行一个结构 Go 版本或者分批提交的数据版本：函数在提交单元之外拿到的句柄逐条自动提交，它经 Context 的
+// Batch 提交的每个单元在 Batch 返回时都已经提交。版本行在函数返回之后写入。
+//
+// 网络数据库上声明为 rollback_safe false 的版本写入 running 行（见 writeRunning），SQLite 上不写。结构 Go 版本的语句
+// 不随事务回滚，开始执行之前写入。分批的数据版本在第一批处理之前写入：版本开头的只读检查在第一批之前完成，检查
+// 发现阻断项而失败时库里没有这个版本的行，库与版本开始之前相同，上一版程序仍能启动。
+func (r *migrationRun) applyGo(track Track, v Version, started time.Time, rec *versionRecord) error {
 	stop := r.watchBlockers()
 	c := &migrationContext{run: r, track: track, handle: r.trackHandle()}
+	if r.kind != dialect.SQLite && !v.RollbackSafe {
+		if v.Kind == KindSchemaGo {
+			if err := r.writeRunning(track, v, rec, started); err != nil {
+				return err
+			}
+		} else {
+			c.beforeBatch = func() error { return r.writeRunning(track, v, rec, started) }
+		}
+	}
 	err := v.Run(c)
 	blocker := stop()
 	if err != nil {
 		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
-	if err := insertRow(r.runCtx, r.work, r.kind, track, versionRow(v, started)); err != nil {
+	if err := rec.done(r.runCtx, r.work, r.kind, track, versionRow(v, started)); err != nil {
 		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
 	return nil
 }
 
 // applyDataTx 执行单事务的数据版本：函数发出的全部数据语句与版本行在同一个事务里提交，出错回滚，下次
-// 从头执行。SQLite 上整个迁移在一个写事务里执行，这个版本是它里面的一个保存点。
-func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) error {
+// 从头执行，所以不写 running 行。SQLite 上整个迁移在一个写事务里执行，这个版本是它里面的一个保存点。
+func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time, rec *versionRecord) error {
 	u := r.autocommitUnit()
 	if r.kind == dialect.SQLite {
 		var err error
@@ -812,7 +941,7 @@ func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) er
 	if err != nil {
 		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
-	if err := insertRow(r.runCtx, u.ex, r.kind, track, versionRow(v, started)); err != nil {
+	if err := rec.done(r.runCtx, u.ex, r.kind, track, versionRow(v, started)); err != nil {
 		return r.statementFailure(track, v, 0, "", err, blocker)
 	}
 	if err := u.finish(true); err != nil {
@@ -846,12 +975,18 @@ func (r *migrationRun) statementFailure(track Track, v Version, index int, text 
 		what := fmt.Sprintf("语句在 %s 的等锁上限之内没有拿到锁", r.opts.StatementWait)
 		switch r.kind {
 		case dialect.OpenGauss:
-			// 带语句时限声明的版本里，语句的时限是声明的值。
-			limit := r.opts.StatementWait
-			if v.Script != nil && v.Script.StatementTimeout > 0 {
-				limit = v.Script.StatementTimeout
+			switch {
+			case dbstore.IsRowLockWaitTimeout(r.kind, err):
+				// 等行锁的上限是实例参数 update_lockwait_timeout，与连接上的语句时限无关。
+				what = "语句等行锁到达了实例参数 update_lockwait_timeout 的上限"
+			default:
+				// 带语句时限声明的版本里，语句的时限是声明的值。
+				limit := r.opts.StatementWait
+				if v.Script != nil && v.Script.StatementTimeout > 0 {
+					limit = v.Script.StatementTimeout
+				}
+				what = fmt.Sprintf("语句超过 %s 没有完成（可能被其它会话的锁挡住）", limit)
 			}
-			what = fmt.Sprintf("语句超过 %s 没有完成（可能被其它会话的锁挡住）", limit)
 		case dialect.MySQL:
 			// 等元数据锁与等行锁到期的错误码相同，两个上限都写出来。
 			what = fmt.Sprintf("语句在等锁上限之内没有拿到锁（等元数据锁 %s，等行锁 %s）", r.opts.StatementWait, mysqlRowLockWait)

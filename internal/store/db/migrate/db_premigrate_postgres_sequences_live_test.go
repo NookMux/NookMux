@@ -283,7 +283,7 @@ func liveOwnedSequencesOfCurrentSchema(t *testing.T, handle *dbstore.Handle) []p
 
 // requireJobResetSequences 断言迁移作业结束时目标库的序列已经修复，修复的范围是当前模式里属于本应用的表：
 //   - 核对对象是应用表清单里带自增主键的表。目标库当前模式里主库模型的表（本应用的表）所拥有的序列，每一条都属于
-//     一张这样的表的自增主键，这张表在应用表名清单 appTables 里；主库模型的表带自增主键而 appTables 没有列出它时这里
+//     一张这样的表的自增主键，这张表在应用表名清单 legacyAppTables 里；主库模型的表带自增主键而 legacyAppTables 没有列出它时这里
 //     失败，迁移作业不会重置它的序列。逐个核对序列已经重置（requireSequenceReset）：表里的行数与源库相同（wantRows），
 //     不带主键再写入一行时写入成功、新行的主键是原有最大值加一；
 //   - 作业日志里写着修复的序列数，等于这些序列的条数；
@@ -304,8 +304,8 @@ func requireJobResetSequences(t *testing.T, target *dbstore.Handle, jobLogs []st
 			t.Errorf("目标库当前模式里的序列 %s 属于表 %s，这张表不是本应用的表", seq.name(), seq.owner())
 			continue
 		}
-		if !slices.Contains(appTables, seq.TableName) {
-			t.Errorf("表 %s 带自增主键，应用表名清单 appTables 里没有列出它，迁移作业不会重置序列 %s", seq.TableName, seq.name())
+		if !slices.Contains(legacyAppTables, seq.TableName) {
+			t.Errorf("表 %s 带自增主键，应用表名清单 legacyAppTables 里没有列出它，迁移作业不会重置序列 %s", seq.TableName, seq.name())
 		}
 		want, ok := wantRows[seq.TableName]
 		if !ok {

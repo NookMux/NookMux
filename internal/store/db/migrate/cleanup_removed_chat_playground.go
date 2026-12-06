@@ -7,10 +7,10 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
-	"github.com/NookMux/NookMux/internal/store/option"
-	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 )
 
 // removedChatPlaygroundOptionKeys 是聊天广场留在 options 表里的配置键。
@@ -40,10 +40,10 @@ func removeChatPlaygroundData(ctx dbschema.Context) error {
 	}
 
 	var updatedUsers, scannedUsers int64
-	err := forEachIDRange(ctx, &userstore.User{}, func(low, high int) error {
+	err := forEachIDRange(ctx, &frozenmodels.User{}, func(low, high int) error {
 		lastID := low
 		for {
-			var users []userstore.User
+			var users []frozenmodels.User
 			if err := ctx.DB().Select("id", "setting").
 				Where("id > ? AND id <= ? AND setting <> '' AND setting LIKE ?", lastID, high, "%sidebar_modules%").
 				Order("id").
@@ -56,7 +56,7 @@ func removeChatPlaygroundData(ctx dbschema.Context) error {
 			}
 			scannedUsers += int64(len(users))
 
-			var changed []userstore.User
+			var changed []frozenmodels.User
 			for _, u := range users {
 				if !strings.Contains(u.Setting, "sidebar_modules") {
 					continue
@@ -74,7 +74,7 @@ func removeChatPlaygroundData(ctx dbschema.Context) error {
 			if len(changed) > 0 {
 				if err := ctx.Batch(func(c dbschema.Context) error {
 					for _, u := range changed {
-						if err := c.DB().Model(&userstore.User{}).Where("id = ?", u.Id).Update("setting", u.Setting).Error; err != nil {
+						if err := c.DB().Model(&frozenmodels.User{}).Where("id = ?", u.Id).Update("setting", u.Setting).Error; err != nil {
 							return fmt.Errorf("chat playground cleanup: update user %d setting failed: %w", u.Id, err)
 						}
 					}
@@ -100,13 +100,14 @@ func removeChatPlaygroundData(ctx dbschema.Context) error {
 	return nil
 }
 
-// removeOptionRow 按键删除 handle 所连主库上的一个配置行，删除语句经 optionstore.DeleteOptionsTx 发出。
-// 键已经不在时什么都不做；删除了才记日志。
+// removeOptionRow 按键删除 handle 所连主库上的一个配置行：删除语句经冻结的 Option 模型发出，键列经 clause.Column
+// 交由方言引用。键已经不在时什么都不做；删除了才记日志。
 func removeOptionRow(handle *dbstore.Handle, key string) error {
-	removed, err := optionstore.DeleteOptionsTx(handle, []string{key})
-	if err != nil {
-		return fmt.Errorf("remove obsolete option %s failed: %w", key, err)
+	result := handle.Where(clause.IN{Column: clause.Column{Name: "key"}, Values: []any{key}}).Delete(&frozenmodels.Option{})
+	if result.Error != nil {
+		return fmt.Errorf("remove obsolete option %s failed: %w", key, result.Error)
 	}
+	removed := result.RowsAffected
 	if removed > 0 {
 		common.SysLog("removed obsolete option: " + key)
 	}

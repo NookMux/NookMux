@@ -88,16 +88,30 @@ func IsUniqueViolation(err error) bool {
 const (
 	// SQLSTATE 55P03（lock_not_available）：PostgreSQL、金仓的 lock_timeout 到期。
 	sqlStateLockTimeout = "55P03"
-	// SQLSTATE 57014（query_canceled）：openGauss 没有 lock_timeout，等锁的上限由 statement_timeout 承担。
+	// SQLSTATE 57014（query_canceled）：openGauss 没有 lock_timeout，等表锁与语句的时限由 statement_timeout 承担。
 	sqlStateStatementTimeout = "57014"
+	// SQLSTATE YY003：openGauss 上等行锁到达实例参数 update_lockwait_timeout 的上限。
+	sqlStateOpenGaussRowLockTimeout = "YY003"
 	// MySQL 的 ER_LOCK_WAIT_TIMEOUT：等元数据锁与等行锁到期是同一个错误码。
 	mysqlErrLockWaitTimeout = 1205
 	// 达梦的「锁超时」：DDL 等锁的 DDL_WAIT_TIME 与显式带等待秒数的锁请求到期都是它。
 	dmErrLockTimeout = -6407
 )
 
+// IsRowLockWaitTimeout 判断 err 是否为 openGauss 上等行锁到达实例参数 update_lockwait_timeout 上限的错误
+// （SQLSTATE YY003）。它属于 IsLockWaitTimeout 判定的等锁到期，上限的来源不同：等行锁的上限是实例参数，
+// 不是连接上的 statement_timeout。kind 不是 openGauss、err 为 nil 或其它任何错误都返回 false。
+func IsRowLockWaitTimeout(kind dialect.Kind, err error) bool {
+	if kind != dialect.OpenGauss {
+		return false
+	}
+	var ogErr *ogpq.Error
+	return errors.As(err, &ogErr) && ogErr.Code == sqlStateOpenGaussRowLockTimeout
+}
+
 // IsLockWaitTimeout 判断 err 是否为数据库取消了一条「等锁达到上限」的语句，上限的来源按 kind 区分：
-// PostgreSQL、金仓是 lock_timeout；openGauss 没有 lock_timeout，是同时充当等锁上限的 statement_timeout；
+// PostgreSQL、金仓是 lock_timeout；openGauss 没有 lock_timeout，等表锁的上限是 statement_timeout，等行锁的上限是
+// 实例参数 update_lockwait_timeout；
 // MySQL 是 lock_wait_timeout 与 innodb_lock_wait_timeout；达梦是只管 DDL 的 DDL_WAIT_TIME；SQLite 是
 // busy_timeout 到期时的 SQLITE_BUSY 与 SQLITE_LOCKED。
 //
@@ -127,7 +141,7 @@ func IsLockWaitTimeout(kind dialect.Kind, err error) bool {
 	case dialect.OpenGauss:
 		var ogErr *ogpq.Error
 		if errors.As(err, &ogErr) {
-			return ogErr.Code == sqlStateStatementTimeout
+			return ogErr.Code == sqlStateStatementTimeout || ogErr.Code == sqlStateOpenGaussRowLockTimeout
 		}
 	case dialect.PostgreSQL, dialect.Kingbase:
 		var pgErr *pgconn.PgError

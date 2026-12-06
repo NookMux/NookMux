@@ -44,9 +44,9 @@ func targetMainInstallTracks(targetMainDB *dbstore.Handle, targetType string, ta
 	return targetMainOnlyTracks, nil
 }
 
-// targetTables 是目标库里属于本应用的表：系统表 schema_migrations 与应用表清单 appTables。目标主库与独立的
+// targetTables 是目标库里属于本应用的表：系统表 schema_migrations 与应用表清单 legacyAppTables。目标主库与独立的
 // 目标日志库按同一份清单清空。
-var targetTables = slices.Concat([]string{dbschema.MigrationsTable}, appTables)
+var targetTables = slices.Concat([]string{dbschema.MigrationsTable}, legacyAppTables)
 
 // legacyTablesDroppedOrRenamed 是对账迁移会删除或改名的旧表：旧表 minimax_voices（整表改名为 voices，见
 // renameLegacyVoiceTable）与已下线 OAuth 的两张表（见 dbcleanup.DropRemovedOAuthStructure）。不带 Force 的空库检查把它们

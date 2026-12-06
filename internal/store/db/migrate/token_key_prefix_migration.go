@@ -5,8 +5,8 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/config/operation"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
-	"github.com/NookMux/NookMux/internal/store/token"
 	"gorm.io/gorm/clause"
 )
 
@@ -38,11 +38,11 @@ func prefixTokenKeys(ctx dbschema.Context) error {
 	// key 是保留字列，经 clause.Column 交由主库句柄的方言引用。
 	keyColumn := clause.Column{Name: "key"}
 	updated := 0
-	err := forEachIDRange(ctx, &tokenstore.Token{}, func(low, high int) error {
+	err := forEachIDRange(ctx, &frozenmodels.Token{}, func(low, high int) error {
 		maxId := low
 		for {
 			var rows []tokenKeyRow
-			err := ctx.DB().Model(&tokenstore.Token{}).
+			err := ctx.DB().Model(&frozenmodels.Token{}).
 				Select("id, ?", keyColumn).
 				Where("id > ? AND id <= ? AND ? NOT LIKE ?", maxId, high, keyColumn, "%-%").
 				Order("id asc").
@@ -58,7 +58,7 @@ func prefixTokenKeys(ctx dbschema.Context) error {
 			prefixed := 0
 			if err := ctx.Batch(func(c dbschema.Context) error {
 				for _, row := range rows {
-					if err := c.DB().Model(&tokenstore.Token{}).
+					if err := c.DB().Model(&frozenmodels.Token{}).
 						Where("id = ?", row.Id).
 						Update("key", operation.DefaultTokenKeyPrefix+row.Key).Error; err != nil {
 						return fmt.Errorf("migrateTokenKeyPrefixes: update id=%d failed: %w", row.Id, err)

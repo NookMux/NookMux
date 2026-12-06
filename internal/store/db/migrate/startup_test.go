@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/NookMux/NookMux/internal/store/option"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
 	"slices"
 	"strings"
@@ -24,7 +24,7 @@ import (
 //   - 全新库上启动执行两条轨道的全部版本，版本行是全新安装的版本行；
 //   - 存量库里的旧标记决定哪些数据版本记为已应用：有标记的不执行，没有标记的执行；没有对应数据版本的旧标记
 //     不参与映射，记一条日志；有版本行的数据版本在之后的启动里不再执行，删掉它的版本行之后重新执行；
-//   - 读旧标记失败时启动返回错误，迁移没有开始；
+//   - 读旧标记失败时启动返回错误，没有写入任何版本行；旧标记只在给存量库打基线之前读取；
 //   - 主库连接尚未建立时，对主库的启动迁移返回错误，不解引用空句柄；
 //   - 日志库与主库同库还是独立部署决定主库上执行的轨道；
 //   - 从节点的核对：版本齐全时通过；版本表不存在按缺少全部版本处理；有缺少的版本时重读等待，主节点迁移完成
@@ -201,13 +201,14 @@ func TestStartupTracksFollowLogDatabaseDeployment(t *testing.T) {
 	})
 }
 
-// TestReadLegacyMarkerKeys 读旧标记的三种情形：options 表还不存在时是空集合；表里有各种各样的键时只取出
-// data_migration.* 的键；读取失败时返回带着原因的错误。
-func TestReadLegacyMarkerKeys(t *testing.T) {
+// TestReadStartupLegacyMarkers 读旧标记的三种情形：options 表还不存在时是空集合；表里有各种各样的键时只取出
+// data_migration.* 的键（前缀按读回的键名逐字比较，只差大小写的键不算）；读取失败时返回带着原因的错误。
+func TestReadStartupLegacyMarkers(t *testing.T) {
+	ctx := context.Background()
 	t.Run("options 表还不存在", func(t *testing.T) {
 		openStartupFailureTestDB(t, false)
 
-		markers, err := readLegacyMarkerKeys()
+		markers, err := readStartupLegacyMarkers(ctx, dbstore.DB)
 		if err != nil {
 			t.Fatalf("options 表还不存在时读取旧标记返回错误: %v", err)
 		}
@@ -218,14 +219,17 @@ func TestReadLegacyMarkerKeys(t *testing.T) {
 
 	t.Run("只取出旧标记", func(t *testing.T) {
 		handle := openStartupFailureTestDB(t, false)
-		if err := handle.AutoMigrate(&optionstore.Option{}); err != nil {
+		if err := handle.AutoMigrate(&frozenmodels.Option{}); err != nil {
 			t.Fatalf("建 options 表失败: %v", err)
 		}
-		for _, key := range []string{emailNormalizeBackfillMarker, "ModelPrice", "Chats", legacyEmailNormalizeMarker, "DataMigrationNotes"} {
+		for _, key := range []string{
+			emailNormalizeBackfillMarker, "ModelPrice", "Chats", legacyEmailNormalizeMarker, "DataMigrationNotes",
+			"Data_Migration.looks_like_a_marker", "data_migrationer.similar_prefix",
+		} {
 			createStartupOptionRow(t, handle, key, "true")
 		}
 
-		markers, err := readLegacyMarkerKeys()
+		markers, err := readStartupLegacyMarkers(ctx, dbstore.DB)
 
 		if err != nil {
 			t.Fatalf("读取旧标记失败: %v", err)
@@ -245,10 +249,10 @@ func TestReadLegacyMarkerKeys(t *testing.T) {
 		stop := failQueriesOfTable(t, handle, "options", injected)
 		defer stop()
 
-		markers, err := readLegacyMarkerKeys()
+		markers, err := readStartupLegacyMarkers(ctx, dbstore.DB)
 
 		if !errors.Is(err, injected) {
-			t.Fatalf("读取失败时 readLegacyMarkerKeys 返回 %v, want 包装 %v 的错误", err, injected)
+			t.Fatalf("读取失败时 readStartupLegacyMarkers 返回 %v, want 包装 %v 的错误", err, injected)
 		}
 		requireErrorContains(t, err, "读取主库 options 表的配置键失败")
 		if markers != nil {
@@ -258,7 +262,9 @@ func TestReadLegacyMarkerKeys(t *testing.T) {
 }
 
 // TestStartupStopsWhenLegacyMarkerReadFails 存量库的 options 表读不出来时启动返回错误：旧标记决定存量库里哪些数据
-// 版本记为已应用，读不到标记不能按没有标记处理，迁移没有开始，库里没有版本表，也不输出 SysError。
+// 版本记为已应用，读不到标记不能按没有标记处理。读取旧标记发生在写入任何版本行与执行任何版本之前；SQLite 上整个
+// 迁移在一个写事务里，这时连同建出的系统表一起回滚，库里没有版本表。错误里写明读取旧标记这个步骤，也不输出
+// SysError。排除故障之后启动成功，得到存量库的版本行。
 func TestStartupStopsWhenLegacyMarkerReadFails(t *testing.T) {
 	handle := openStartupFailureTestDB(t, true)
 	t.Setenv("LOG_SQL_DSN", "")
@@ -271,7 +277,7 @@ func TestStartupStopsWhenLegacyMarkerReadFails(t *testing.T) {
 	if !errors.Is(err, injected) {
 		t.Fatalf("读旧标记失败时启动返回 %v, want 包装 %v 的错误", err, injected)
 	}
-	requireErrorContains(t, err, "迁移主库失败", "读取主库 options 表的配置键失败")
+	requireErrorContains(t, err, "迁移主库失败", "读取存量库里 data_migration.* 旧标记", "读取主库 options 表的配置键失败")
 	assertNoVersionTable(t, dbstore.DB, dbschema.TrackMain)
 	assertNoSysError(t, errorLog)
 
@@ -279,6 +285,7 @@ func TestStartupStopsWhenLegacyMarkerReadFails(t *testing.T) {
 	if err := runStartupMigration(); err != nil {
 		t.Fatalf("排除故障后启动失败: %v", err)
 	}
+	assertVersionRows(t, copyTestHandle(handle), dbschema.TrackMain, dialect.SQLite, legacyRows(dbschema.TrackMain))
 }
 
 // TestStartupMapsLegacyMarkersToVersionRows 存量库的 options 表里留着旧版本程序写的一次性迁移标记。启动时给存量库

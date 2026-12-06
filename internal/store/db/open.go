@@ -155,13 +155,25 @@ func openPostgreSQL(dsn string) (*gorm.DB, error) {
 	}), newGormConfig())
 }
 
-// openMySQL 按 mysql:// 形态的 DSN 打开 MySQL 连接，DSN 经 mysqlDriverDSN 换成驱动的形态。
+// openMySQL 按 mysql:// 形态的 DSN 打开 MySQL 连接，DSN 经 mysqlDriverDSN 换成驱动的形态。连接建立之后核对服务器
+// 满足 NookMux 的要求（见 checkMySQLServer），这一步早于任何迁移；不满足时关闭连接池并返回写明要求与实际取值的错误。
 func openMySQL(dsn string) (*gorm.DB, error) {
 	driverDSN, err := mysqlDriverDSN(dsn)
 	if err != nil {
 		return nil, err
 	}
-	return gorm.Open(mysql.Open(driverDSN), newGormConfig())
+	db, err := gorm.Open(mysql.Open(driverDSN), newGormConfig())
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMySQLServer(db); err != nil {
+		pool, poolErr := db.DB()
+		if poolErr == nil {
+			_ = pool.Close()
+		}
+		return nil, err
+	}
+	return db, nil
 }
 
 // mysqlDriverDSN 把 mysql:// 形态的 DSN 换成驱动的 DSN，连接参数（parseTime、clientFoundRows）由

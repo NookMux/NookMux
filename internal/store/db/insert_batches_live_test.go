@@ -247,14 +247,14 @@ func TestLiveInsertBatches(t *testing.T) {
 			t.Errorf("库里的行数 = %d, %v, want 1000", count, err)
 		}
 
-		// 会话的 CreateBatchSize 更小时取它。
+		// 会话的 CreateBatchSize 更小时取它；方言的单条语句行数上限比它还小时仍然取方言的上限（金仓是 50 行）。
 		clear(t, &hookRow{})
 		recorded = storetest.RecordCreatedRows(t, handle, "dbstore_hook_rows")
 		batched := hookRows(250)
 		if err := handle.Session(&gorm.Session{CreateBatchSize: 100}).InsertBatches(&batched); err != nil {
 			t.Fatalf("InsertBatches 失败: %v", err)
 		}
-		if got, want := recorded.Take(), []int64{100, 100, 50}; !slices.Equal(got, want) {
+		if got, want := recorded.Take(), insertBatchSizes(250, min(100, rowLimit)); !slices.Equal(got, want) {
 			t.Errorf("每条 INSERT 写入的行数 = %v, want %v", got, want)
 		}
 	})

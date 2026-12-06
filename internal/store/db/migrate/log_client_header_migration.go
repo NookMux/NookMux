@@ -4,8 +4,8 @@ import (
 	"fmt"
 
 	"github.com/NookMux/NookMux/internal/common"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
-	"github.com/NookMux/NookMux/internal/store/log"
 )
 
 // logClientHeaderBackfillMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 log_client_headers 对应：
@@ -33,11 +33,11 @@ func migrateLogClientHeaders(ctx dbschema.Context) error {
 		Other string `gorm:"column:other"`
 	}
 	updated := 0
-	err := forEachIDRange(ctx, &logstore.Log{}, func(low, high int) error {
+	err := forEachIDRange(ctx, &frozenmodels.Log{}, func(low, high int) error {
 		maxId := low
 		for {
 			var rows []logOtherRow
-			err := ctx.DB().Model(&logstore.Log{}).
+			err := ctx.DB().Model(&frozenmodels.Log{}).
 				Select("id, other").
 				Where("id > ? AND id <= ? AND other <> ''", maxId, high).
 				Order("id asc").
@@ -64,7 +64,7 @@ func migrateLogClientHeaders(ctx dbschema.Context) error {
 			if len(pending) > 0 {
 				if err := ctx.Batch(func(c dbschema.Context) error {
 					for _, update := range pending {
-						if err := c.DB().Model(&logstore.Log{}).Where("id = ?", update.id).Updates(update.updates).Error; err != nil {
+						if err := c.DB().Model(&frozenmodels.Log{}).Where("id = ?", update.id).Updates(update.updates).Error; err != nil {
 							return fmt.Errorf("backfillLogClientHeaderColumns: update id=%d failed: %w", update.id, err)
 						}
 					}

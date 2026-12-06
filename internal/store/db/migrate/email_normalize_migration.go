@@ -6,6 +6,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/user"
 )
@@ -50,7 +51,7 @@ type userEmailChange struct {
 // 变化的行，返回写回的行数。
 func normalizeUserEmails(ctx dbschema.Context) (int64, error) {
 	var updated int64
-	err := forEachIDRange(ctx, &userstore.User{}, func(low, high int) error {
+	err := forEachIDRange(ctx, &frozenmodels.User{}, func(low, high int) error {
 		lastID := low
 		for {
 			changes, maxID, err := pendingUserEmailChanges(ctx.DB(), lastID, high)
@@ -79,7 +80,7 @@ func normalizeUserEmails(ctx dbschema.Context) (int64, error) {
 // 确有变化的行，返回这些行与本批读到的最大主键；本批没有读到行时最大主键仍是
 // lastID。
 func pendingUserEmailChanges(handle *dbstore.Handle, lastID, high int) (changes []userEmailChange, maxID int, err error) {
-	rows, err := handle.Unscoped().Model(&userstore.User{}).
+	rows, err := handle.Unscoped().Model(&frozenmodels.User{}).
 		Select("id", "email").
 		Where("id > ? AND id <= ?", lastID, high).
 		Order("id").
@@ -114,7 +115,7 @@ func pendingUserEmailChanges(handle *dbstore.Handle, lastID, high int) (changes 
 // writeUserEmailChanges 按主键写回一批邮箱的规范形式。软删的行同样写回，不带上软删条件。
 func writeUserEmailChanges(handle *dbstore.Handle, changes []userEmailChange) error {
 	for _, change := range changes {
-		if err := handle.Unscoped().Model(&userstore.User{}).
+		if err := handle.Unscoped().Model(&frozenmodels.User{}).
 			Where("id = ?", change.userID).
 			Update("email", change.email).Error; err != nil {
 			return err

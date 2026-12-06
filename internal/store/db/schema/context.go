@@ -187,6 +187,9 @@ type migrationContext struct {
 	handle *dbstore.Handle
 	// tx 非 nil 表示这个上下文处在版本的事务里（单事务的数据版本）：这时的 Batch 在同一个事务里用保存点。
 	tx *sql.Tx
+	// beforeBatch 非 nil 时，这个版本第一次调用 Batch 之前先调用它：执行器用它在不向后兼容的分批数据版本的第一批
+	// 处理之前写入状态为 running 的版本行。调用一次之后不再调用。
+	beforeBatch func() error
 }
 
 // DB 返回执行语句用的句柄。
@@ -210,7 +213,8 @@ func (c *migrationContext) Kind() dialect.Kind {
 }
 
 // Batch 让 fn 在一个提交单元里执行。PostgreSQL 系、MySQL、达梦上不在版本事务里时，这个单元是执行迁移语句
-// 的连接上的一个事务；在版本事务里（单事务的数据版本）或者在 SQLite 上时，它是所在事务里的一个保存点。
+// 的连接上的一个事务；在版本事务里（单事务的数据版本）或者在 SQLite 上时，它是所在事务里的一个保存点。不向后
+// 兼容的分批数据版本在第一次调用 Batch 时、执行 fn 之前写入状态为 running 的版本行（见 migrationRun 的 writeRunning）。
 //
 // 同一个执行器上同一时间只能有一个 Batch 在执行：Batch 的函数里再调用 Batch，或者在多个 goroutine 里并发
 // 调用，都返回包装 ErrBatchReentered 的错误，不执行 fn。
@@ -219,6 +223,13 @@ func (c *migrationContext) Batch(fn func(Context) error) error {
 		return fmt.Errorf("%w：%s 轨道的迁移里已经有一个 Batch 还没有返回", ErrBatchReentered, c.track)
 	}
 	defer c.run.inBatch.Store(false)
+	if c.beforeBatch != nil {
+		before := c.beforeBatch
+		c.beforeBatch = nil
+		if err := before(); err != nil {
+			return err
+		}
+	}
 	if c.tx == nil && c.run.kind != dialect.SQLite {
 		u, err := c.run.beginTx(false)
 		if err != nil {

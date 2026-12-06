@@ -490,10 +490,10 @@ func applyOnScriptedConnection(t *testing.T, kind dialect.Kind, v Version, d *lo
 	t.Cleanup(func() { _ = conn.Close() })
 	r := &migrationRun{
 		kind: kind, pool: pool, logf: func(format string, args ...any) { *logs = append(*logs, fmt.Sprintf(format, args...)) },
-		opts:   Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, StatementWait: 30 * time.Second},
+		opts:   Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), StatementWait: 30 * time.Second},
 		schema: "NMLX_TEST", sameDatabase: true, work: conn, runCtx: context.Background(),
 	}
-	return r.applyScript(TrackMain, v, time.Now())
+	return r.applyScript(TrackMain, v, time.Now(), &versionRecord{})
 }
 
 // TestRunAppliesStatementTimeoutOnOpenGauss 是 openGauss 上带 -- @statement_timeout 的版本的执行步骤：开始事务之前在
@@ -521,7 +521,7 @@ func TestRunAppliesStatementTimeoutOnOpenGauss(t *testing.T) {
 			{"第一条语句是 SET statement_timeout", len(got) > 0 && got[0] == "SET statement_timeout = 420000"},
 			{"事务里没有设置事务级的时限", !slices.ContainsFunc(got, func(s string) bool { return strings.HasPrefix(s, "SET LOCAL statement_timeout") })},
 			{"删表的语句在放宽时限之后下发", slices.Index(got, "DROP TABLE t") == 2},
-			{"版本行写在同一个事务里", slices.Contains(got, "INSERT INTO schema_migrations (track, version, name, checksum, rollback_safe, applied_at, execution_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)")},
+			{"版本行写在同一个事务里", slices.Contains(got, "INSERT INTO \"schema_migrations\" (\"track\", \"version\", \"name\", \"checksum\", \"rollback_safe\", \"applied_at\", \"execution_ms\", \"state\") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")},
 			{"恢复时限的语句在提交之后执行", len(got) == 6 && got[4] == "COMMIT" && got[5] == "SET statement_timeout = 30000"},
 		} {
 			if !c.ok {
@@ -589,7 +589,8 @@ func TestRunAppliesStatementTimeoutOnOpenGauss(t *testing.T) {
 
 // TestRunAppliesForeignKeyChecksOnMySQL 是 MySQL 上带 -- @foreign_key_checks off 的版本的执行步骤：执行之前读出并
 // 记住连接上 foreign_key_checks 的当前值，再把它关闭；版本结束之后恢复成记住的值，版本执行失败时同样恢复，恢复
-// 失败时报错并丢弃这条连接。没有这个声明的版本不改动外键检查。
+// 失败时报错并丢弃这条连接。没有这个声明的版本不改动外键检查。这里的脚本都声明为 rollback_safe false：MySQL 上
+// 这样的脚本在第一条语句之前写入状态为 running 的版本行，执行完之后把这一行改成 done。
 func TestRunAppliesForeignKeyChecksOnMySQL(t *testing.T) {
 	const (
 		reads    = "SELECT @@session.foreign_key_checks"
@@ -599,7 +600,9 @@ func TestRunAppliesForeignKeyChecksOnMySQL(t *testing.T) {
 			"{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{- end }}\n"
 		plain = "-- @rollback_safe false\n-- @statement\n" + dropGuarded + "\n"
 	)
-	const insert = "INSERT INTO schema_migrations (track, version, name, checksum, rollback_safe, applied_at, execution_ms) VALUES (?, ?, ?, ?, ?, ?, ?)"
+	// runningRow 是写入 running 行的语句，doneRow 是把这一行改成 done 的语句：标识符按 MySQL 的写法加反引号。
+	runningRow := "INSERT INTO `schema_migrations` (`track`, `version`, `name`, `checksum`, `rollback_safe`, `applied_at`, `execution_ms`, `state`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+	doneRow := "UPDATE `schema_migrations` SET `state` = ?, `applied_at` = ?, `execution_ms` = ? WHERE `track` = ? AND `version` = ?"
 	t.Run("带声明的版本", func(t *testing.T) {
 		d := &lockScriptDriver{}
 		d.setAnswer(reads, int64(1))
@@ -609,7 +612,7 @@ func TestRunAppliesForeignKeyChecksOnMySQL(t *testing.T) {
 		if err := applyOnScriptedConnection(t, dialect.MySQL, scriptVersion(t, dialect.MySQL, declared), d, &logs); err != nil {
 			t.Fatalf("执行版本失败: %v", err)
 		}
-		want := []string{reads, "SET SESSION foreign_key_checks = 0", "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", "ALTER TABLE t DROP COLUMN c", insert, "SET SESSION foreign_key_checks = 1"}
+		want := []string{reads, "SET SESSION foreign_key_checks = 0", runningRow, "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", "ALTER TABLE t DROP COLUMN c", doneRow, "SET SESSION foreign_key_checks = 1"}
 		if got := d.statements(); !slices.Equal(got, want) {
 			t.Errorf("连接上执行的语句 = %q\nwant %q", got, want)
 		}

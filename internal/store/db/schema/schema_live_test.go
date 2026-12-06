@@ -245,7 +245,7 @@ func nopLogf(string, ...any) {}
 
 // liveOptions 给出对 handle 执行示例脚本两条轨道的参数。
 func liveOptions(handle *dbstore.Handle) Options {
-	return Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle, Logf: nopLogf}
+	return Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), MainDB: handle, Logf: nopLogf}
 }
 
 // holdVersion 给出一个在迁移锁里停留 hold 这么久的 Go 迁移。
@@ -398,8 +398,11 @@ func TestLiveOfficialScriptStatementsObserved(t *testing.T) {
 	}
 	var first recorder
 	opts := first.options(handle)
-	// 判断全新库还是存量库用的应用表名取正式脚本建出的表。
-	opts.AppTables = []string{"options", "users", "channels", "tokens", "logs"}
+	// 判断全新库还是存量库用的应用表名取正式脚本建出的表：主库轨道是主库轨道的版本 1 建出的表，日志库轨道只有 logs。
+	opts.LegacyAppTables = map[Track][]string{
+		TrackMain: {"options", "users", "channels", "tokens", "logs"},
+		TrackLog:  {"logs"},
+	}
 	if err := Run(context.Background(), plan, handle, opts); err != nil {
 		t.Fatalf("在全新的库上执行正式脚本失败: %v", err)
 	}
@@ -1001,7 +1004,7 @@ func awaitVersionsReader(t *testing.T, observer *sql.Conn, kind dialect.Kind) {
 		awaitTableLockWaiter(t, observer, MigrationsTable)
 		return
 	case kind == dialect.MySQL:
-		query = "SELECT count(*) FROM information_schema.processlist WHERE db = DATABASE() AND state = 'Waiting for table metadata lock' AND info LIKE 'SELECT version, name, checksum%'"
+		query = "SELECT count(*) FROM information_schema.processlist WHERE db = DATABASE() AND state = 'Waiting for table metadata lock' AND info LIKE 'SELECT%version%name%checksum%state%FROM%schema_migrations%'"
 	case kind == dialect.Dameng:
 		query = "SELECT count(*) FROM V$TRXWAIT"
 	}
@@ -1415,7 +1418,8 @@ func sessionSettings(t *testing.T, conn *sql.Conn, kind dialect.Kind) string {
 	case kind == dialect.MySQL:
 		return liveString(t, conn, "SELECT concat(@@session.lock_wait_timeout, ',', @@session.innodb_lock_wait_timeout, ',', @@session.wait_timeout)")
 	case kind == dialect.Dameng:
-		return liveString(t, conn, "SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME') FROM DUAL")
+		return liveString(t, conn, "SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME') FROM DUAL") + "," +
+			liveString(t, conn, "SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT') FROM DUAL")
 	case kind == dialect.SQLite:
 		return liveString(t, conn, "PRAGMA busy_timeout")
 	}
@@ -2560,7 +2564,7 @@ func TestLiveOpenGaussStatementTimeout(t *testing.T) {
 	const relaxed = "-- @rollback_safe false\n-- @statement_timeout 20s\n\n-- 加检查约束时对表里的每一行求一次条件。\n-- @statement\n" +
 		"{{- if not (hasConstraint \"sample_slow\" \"ck_sample_slow\")}}\nALTER TABLE sample_slow ADD CONSTRAINT ck_sample_slow CHECK (pg_sleep(0.5 + id * 0) IS NULL OR id > 0)\n{{- end }}\n"
 	opts := Options{
-		Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle, StatementWait: time.Second,
+		Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), MainDB: handle, StatementWait: time.Second,
 		Logf: func(string, ...any) {},
 	}
 	// 没有声明：语句超过等锁上限，版本回滚。
@@ -2591,6 +2595,96 @@ func TestLiveOpenGaussStatementTimeout(t *testing.T) {
 	if after := pooledSettings(t, pool, kind); !slices.Equal(before, after) {
 		t.Errorf("迁移之后连接上的设置没有复原：迁移前 %q，迁移后 %q", before, after)
 	}
+}
+
+// TestLiveOpenGaussRowLockTimeout 是 openGauss 上等行锁的上限由实例参数 update_lockwait_timeout 决定：数据语句被别的会话
+// 的行锁挡住、等到这个上限时报 YY003，执行器按语句被挡住归类，错误里写明等行锁到达了实例参数的上限，不写连接上的语句
+// 时限。用例把迁移语句的时限调到比实例参数长，语句时限才不会先到；实例参数超过四分钟时跳过（用例要等到它到期）。
+func TestLiveOpenGaussRowLockTimeout(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind != dialect.OpenGauss {
+		t.Skip("等行锁的上限是 openGauss 的实例参数 update_lockwait_timeout，这个用例只在 openGauss 上执行")
+	}
+	conn := liveConn(t, livePool(t, handle))
+	limit := openGaussRowLockLimit(t, conn)
+	if limit > 4*time.Minute {
+		t.Skipf("实例参数 update_lockwait_timeout 是 %s，用例不等到它到期", limit)
+	}
+	if err := Run(context.Background(), samplePlan(t), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("准备一个已经迁移过的库失败: %v", err)
+	}
+	liveExec(t, conn, "INSERT INTO sample_tokens (id, key) VALUES (1, 'k')")
+
+	// 挡住迁移语句的会话：一个改了这一行、还没有提交的事务，它持有这一行的行锁。
+	rival := openRival(t, kind)
+	blocker, err := rival.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("开启事务失败: %v", err)
+	}
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.ExecContext(context.Background(), "UPDATE sample_tokens SET name = 'blocker' WHERE id = 1"); err != nil {
+		t.Fatalf("改这一行失败: %v", err)
+	}
+
+	rename := GoVersion{Track: TrackMain, Number: 3, Name: "rename", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
+		Run: func(c Context) error {
+			return c.DB().Exec("UPDATE sample_tokens SET name = 'migrated' WHERE id = 1").Error
+		}}
+	opts := liveOptions(handle)
+	opts.Tracks, opts.StatementWait = []Track{TrackMain}, limit+time.Minute
+	started := time.Now()
+	err = Run(context.Background(), samplePlan(t, rename), handle, opts)
+	if waited := time.Since(started); waited < limit/2 {
+		t.Errorf("迁移语句等了 %s 就结束，没有等到实例参数 update_lockwait_timeout（%s）到期", waited.Round(time.Millisecond), limit)
+	}
+	if !errors.Is(err, ErrStatementBlocked) || !strings.Contains(err.Error(), "语句等行锁到达了实例参数 update_lockwait_timeout 的上限") {
+		t.Fatalf("等行锁到达实例参数的上限：报错 = %v, want 包装 ErrStatementBlocked 并写明等行锁到达了实例参数的上限", err)
+	}
+	if strings.Contains(err.Error(), "语句超过") {
+		t.Errorf("报错把等行锁到期写成了语句超过时限：%v", err)
+	}
+	if got := liveString(t, conn, "SELECT count(*) FROM schema_migrations WHERE track = 'main' AND version = 3"); got != "0" {
+		t.Errorf("失败的版本留下了版本行：%s", got)
+	}
+	if err := blocker.Rollback(); err != nil {
+		t.Fatalf("回滚挡住迁移语句的事务失败: %v", err)
+	}
+
+	// 挡住它的会话结束之后，同一个版本执行成功。
+	if err := Run(context.Background(), samplePlan(t, rename), handle, liveOptions(handle)); err != nil {
+		t.Fatalf("行锁释放之后执行迁移失败: %v", err)
+	}
+	if got := liveString(t, conn, "SELECT name FROM sample_tokens WHERE id = 1"); got != "migrated" {
+		t.Errorf("sample_tokens 里这一行的 name = %q, want migrated", got)
+	}
+}
+
+// openGaussRowLockLimit 读出实例参数 update_lockwait_timeout 的时长（SHOW 给出的写法是数字加单位 ms、s、min 或 h）。
+func openGaussRowLockLimit(t *testing.T, conn *sql.Conn) time.Duration {
+	t.Helper()
+	// SHOW 的结果以数字加单位写成；按第一个不是数字的字符切开。
+	shown := strings.TrimSpace(liveString(t, conn, "SHOW update_lockwait_timeout"))
+	i := strings.IndexFunc(shown, func(r rune) bool { return r < '0' || r > '9' })
+	if i <= 0 {
+		t.Fatalf("读出的实例参数 update_lockwait_timeout = %q，不是数字加单位", shown)
+	}
+	number, unit := shown[:i], strings.TrimSpace(shown[i:])
+	value, err := strconv.ParseFloat(number, 64)
+	if err != nil {
+		t.Fatalf("读出的实例参数 update_lockwait_timeout = %q，不是数字加单位", shown)
+	}
+	switch unit {
+	case "ms":
+		return time.Duration(value * float64(time.Millisecond))
+	case "s":
+		return time.Duration(value * float64(time.Second))
+	case "min":
+		return time.Duration(value * float64(time.Minute))
+	case "h":
+		return time.Duration(value * float64(time.Hour))
+	}
+	t.Fatalf("读出的实例参数 update_lockwait_timeout = %q，不认识它的单位 %q", shown, unit)
+	return 0
 }
 
 // TestLiveMySQLForeignKeyChecks 是 MySQL 上 -- @foreign_key_checks off 的执行效果：子表里有一行指向不存在的父行时，
@@ -2633,7 +2727,7 @@ func TestLiveMySQLForeignKeyChecks(t *testing.T) {
 		"{{- if not (hasConstraint \"sample_child\" \"fk_sample_child_parent\")}}\nALTER TABLE sample_child ADD CONSTRAINT fk_sample_child_parent FOREIGN KEY (parent_id) REFERENCES sample_parent (id)\n{{- end }}\n"
 	const broken = "-- @rollback_safe false\n-- @foreign_key_checks off\n-- @statement\n" +
 		"{{- if not (hasConstraint \"sample_child\" \"fk_sample_broken\")}}\nALTER TABLE sample_child ADD CONSTRAINT fk_sample_broken FOREIGN KEY (nope) REFERENCES sample_parent (id)\n{{- end }}\n"
-	opts := Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle, Logf: nopLogf}
+	opts := Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), MainDB: handle, Logf: nopLogf}
 	const constraint = "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name = 'sample_child' AND constraint_name = 'fk_sample_child_parent'"
 	fk := func() []string { return liveStrings(t, verify, constraint) }
 
@@ -2645,12 +2739,15 @@ func TestLiveMySQLForeignKeyChecks(t *testing.T) {
 	if got := fk(); len(got) != 0 {
 		t.Errorf("失败的版本留下了外键约束：%q", got)
 	}
-	if got := liveStrings(t, verify, "SELECT name FROM schema_migrations WHERE track = 'main' AND version = 3"); len(got) != 0 {
-		t.Errorf("失败的版本留下了版本行：%q", got)
+	// 不向后兼容的版本在 MySQL 上逐条执行，失败的那次执行留下它状态为 running 的版本行。
+	if got := liveStrings(t, verify, "SELECT state FROM schema_migrations WHERE track = 'main' AND version = 3"); !slices.Equal(got, []string{StateRunning}) {
+		t.Errorf("失败的版本留下的版本行 = %q, want 这个版本的一行，状态为 running", got)
 	}
 	if got := foreignKeyChecks(); !slices.Equal(got, before) {
 		t.Errorf("没有声明的版本执行之后连接上的 foreign_key_checks = %q, want %q", got, before)
 	}
+	// 带声明的是另一份脚本，校验和与失败的那次执行记在 running 行里的不同：换一份脚本重新执行之前删掉这一行。
+	liveExec(t, verify, "DELETE FROM schema_migrations WHERE track = 'main' AND version = 3")
 	// 带声明：外键检查关闭期间约束建立成功，孤儿行原样保留。
 	if err := Run(context.Background(), planFrom(t, sampleScriptsWith(t, map[string]string{"mysql/main/0003_add_fk.sql": relaxed})), handle, opts); err != nil {
 		t.Fatalf("带声明的版本执行失败: %v", err)

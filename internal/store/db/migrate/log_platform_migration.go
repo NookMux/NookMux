@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/NookMux/NookMux/internal/common"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/log"
 )
@@ -35,11 +36,11 @@ func migrateLogPlatforms(ctx dbschema.Context) error {
 		HttpReferer string `gorm:"column:http_referer"`
 	}
 	updated := 0
-	err := forEachIDRange(ctx, &logstore.Log{}, func(low, high int) error {
+	err := forEachIDRange(ctx, &frozenmodels.Log{}, func(low, high int) error {
 		maxId := low
 		for {
 			var rows []logHeaderRow
-			err := ctx.DB().Model(&logstore.Log{}).
+			err := ctx.DB().Model(&frozenmodels.Log{}).
 				Select("id, ua, x_title, http_referer").
 				Where("id > ? AND id <= ? AND platform = '' AND (ua <> '-' OR x_title <> '-' OR http_referer <> '-')", maxId, high).
 				Order("id asc").
@@ -67,7 +68,7 @@ func migrateLogPlatforms(ctx dbschema.Context) error {
 					for platform, ids := range idsByPlatform {
 						for start := 0; start < len(ids); start += logPlatformUpdateChunkSize {
 							end := min(start+logPlatformUpdateChunkSize, len(ids))
-							result := c.DB().Model(&logstore.Log{}).
+							result := c.DB().Model(&frozenmodels.Log{}).
 								Where("id IN ?", ids[start:end]).
 								Updates(map[string]interface{}{"platform": platform})
 							if result.Error != nil {

@@ -749,7 +749,7 @@ func TestUpsertSortsAndBatches(t *testing.T) {
 			handle := openKeyedDryRun(t, kind, log)
 			limit := min(dbstore.MaxBindParams, handle.Dialect.MaxBindParams())
 
-			// keyedRow 7 列：金仓上由参数上限 ÷ 列数决定批大小，其余四库由行数上限决定。
+			// keyedRow 7 列：金仓上由方言的行数上限（50 行）决定批大小，其余四库由包级的行数上限决定。
 			rows := keyedReversedRows(0, 1100)
 			if err := handle.Upsert(&rows, keyedSpec); err != nil {
 				t.Fatalf("DryRun 会话上的 Upsert 失败: %v", err)
@@ -758,8 +758,8 @@ func TestUpsertSortsAndBatches(t *testing.T) {
 			assertKeyedBatches(t, batches, keyedColumns, keyedBatchSize(handle, keyedColumns), limit, keyedKeysOf(keyedRows(0, 1100)))
 			switch size := len(batches[0].keys); kind {
 			case dialect.Kingbase:
-				if size != 428 {
-					t.Errorf("金仓上 keyedRow 的批大小 = %d, want 428（3000 ÷ 7）", size)
+				if size != 50 {
+					t.Errorf("金仓上 keyedRow 的批大小 = %d, want 50（方言的行数上限）", size)
 				}
 			default:
 				if size != dbstore.MaxInsertRows {

@@ -367,11 +367,15 @@ type Applied struct {
 	Checksum string
 	// RollbackSafe 是版本应用时登记的声明。
 	RollbackSafe bool
+	// State 是这一行的状态：StateDone 表示这个版本已经执行完或者是基线行，StateRunning 表示它开始执行、还没有执行完
+	// （见 migrationRun 的 writeRunning）。系统表还没有 state 列时读出的行都是 StateDone。
+	State string
 }
 
 // VerifyApplied 核对一个库的版本行与程序里同一条轨道的版本：版本号相同的版本，名称必须相同，SQL 版本
 // 的校验和必须与程序里的脚本一致；库里有而程序里没有的版本必须全部声明为 rollback_safe，否则只认识
-// 更早版本的程序不得再对这个库启动。版本 0 的基线行不参与比较。
+// 更早版本的程序不得再对这个库启动。版本 0 的基线行不参与比较。状态为 StateRunning 的版本行与其它版本行同样核对：
+// 只认识更早版本的程序读到不向后兼容的版本时就拒绝启动，不论这个版本有没有执行完。
 func VerifyApplied(versions []Version, applied []Applied) error {
 	byNumber := make(map[int]Version, len(versions))
 	for _, v := range versions {

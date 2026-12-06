@@ -7,8 +7,8 @@ import (
 
 	"github.com/NookMux/NookMux/internal/common"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
-	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/samber/lo"
 	"gorm.io/gorm/clause"
 )
@@ -51,10 +51,10 @@ func migrateLogChannelNames(ctx dbschema.Context) error {
 
 	updated := int64(0)
 	if len(named) > 0 {
-		err := forEachIDRange(ctx, &logstore.Log{}, func(low, high int) error {
+		err := forEachIDRange(ctx, &frozenmodels.Log{}, func(low, high int) error {
 			return ctx.Batch(func(c dbschema.Context) error {
 				for _, chunk := range lo.Chunk(named, logChannelNameStatementChannels) {
-					result := c.DB().Model(&logstore.Log{}).
+					result := c.DB().Model(&frozenmodels.Log{}).
 						Where("id > ? AND id <= ? AND (channel_name = '' OR channel_name IS NULL) AND channel_id IN ?", low, high, channelIDs(chunk)).
 						Update("channel_name", channelNameCase(chunk))
 					if result.Error != nil {

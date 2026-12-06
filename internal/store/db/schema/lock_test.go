@@ -1337,7 +1337,7 @@ func TestLockCancelledBeforeTakingConnection(t *testing.T) {
 
 // sqliteLockOptions 是 SQLite 上取写锁的用例用的选项：两条轨道都执行，等写锁的上限 1 秒。
 func sqliteLockOptions() Options {
-	return Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, LockWait: time.Second}
+	return Options{Tracks: bothTracks(), LegacyAppTables: sampleLegacyAppTables(), LockWait: time.Second}
 }
 
 // TestSQLiteLockStepsCancelledByCaller 是 SQLite 上取写锁之前的步骤被调用方取消：取出持有写锁的连接、读取或者设置

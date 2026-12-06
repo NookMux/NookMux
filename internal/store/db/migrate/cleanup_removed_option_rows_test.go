@@ -81,7 +81,7 @@ func deleteOfOptionRow(key string) func(*gorm.DB) bool {
 }
 
 // whereEqualsOptionKey 判定一条语句的条件是 options 表里 key 等于 key 的那一行：写成 key 列的
-// 等值比较，或者写成只含这一个键的 IN 列表（optionstore.DeleteOptionsTx 按键删除的写法）。
+// 等值比较，或者写成只含这一个键的 IN 列表（数据版本按键删除配置行的写法）。
 func whereEqualsOptionKey(tx *gorm.DB, key string) bool {
 	if tx.Statement.Table != "options" {
 		return false
@@ -417,7 +417,7 @@ func recordOptionKeyDeletes(t *testing.T, handle *gorm.DB) func() []string {
 	return func() []string { return slices.Clone(conditions) }
 }
 
-// inListDeletes 给出 keys 各自经 optionstore.DeleteOptionsTx 删除时删除语句的条件写法，按键名排序。
+// inListDeletes 给出 keys 各自经数据版本按键删除时删除语句的条件写法，按键名排序。
 func inListDeletes(keys []string) []string {
 	conditions := make([]string, 0, len(keys))
 	for _, key := range keys {
@@ -438,7 +438,7 @@ func assertSortedConditions(t *testing.T, got, want []string) {
 }
 
 // TestCleanupDataVersionsDeleteOptionRowsByKey 聊天广场与第三方多模态转文本两个数据版本按键删除配置行时，
-// 发出的删除语句都是 optionstore.DeleteOptionsTx 的写法：条件是 key 列的 IN 列表，只含目标键。
+// 发出的删除语句写法相同：条件是 key 列的 IN 列表，只含目标键。
 func TestCleanupDataVersionsDeleteOptionRowsByKey(t *testing.T) {
 	t.Run("聊天广场数据版本", func(t *testing.T) {
 		handle := openChatPlaygroundCleanupDB(t)

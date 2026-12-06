@@ -16,7 +16,7 @@ import (
 )
 
 // 本文件不连数据库，固定迁移作业末尾修复 PostgreSQL 系目标库自增序列的行为（resetPostgresOwnedSequences）：
-//   - 列出并重置的只有应用表名清单 appTables 里在连接的当前模式中存在的表所拥有的序列，当前模式里不属于本应用的表
+//   - 列出并重置的只有应用表名清单 legacyAppTables 里在连接的当前模式中存在的表所拥有的序列，当前模式里不属于本应用的表
 //     既不读取也不改动，别的模式里的序列不动（TestListPostgresOwnedSequencesListsGivenTablesOfSchema、
 //     TestResetPostgresOwnedSequencesSetsSequencesToColumnMax）；
 //   - 取最大值的查询与设置序列的语句里，限定名由模式名、表名与序列名各自加双引号拼成
@@ -298,7 +298,7 @@ func TestListPostgresOwnedSequencesListsGivenTablesOfSchema(t *testing.T) {
 	}
 }
 
-// TestResetPostgresOwnedSequencesSetsSequencesToColumnMax 迁移作业的序列重置只处理应用表名清单 appTables 里在当前模式中
+// TestResetPostgresOwnedSequencesSetsSequencesToColumnMax 迁移作业的序列重置只处理应用表名清单 legacyAppTables 里在当前模式中
 // 存在的表，清单就是列出序列的查询绑定的表：清单上的表 users（主键 3、7、5）的序列重置到列的最大值，清单上的空表
 // tokens 的序列回到尚未取值的初始状态。当前模式里不属于本应用的表（stranger_table）与别的模式里的表（other_rows）
 // 既不读取也不改动，它们在库里没有可读的表，读取会出错。
@@ -326,7 +326,7 @@ func TestResetPostgresOwnedSequencesSetsSequencesToColumnMax(t *testing.T) {
 		t.Errorf("重置的序列数 = %d，want 2", updated)
 	}
 	got := issued.takeIssued()
-	requireListTables(t, got, "main", appTables...)
+	requireListTables(t, got, "main", legacyAppTables...)
 	requireMaxStatements(t, got,
 		`SELECT MAX("id") AS max_val FROM "main"."tokens"`,
 		`SELECT MAX("id") AS max_val FROM "main"."users"`,

@@ -73,7 +73,8 @@ func TestQuote(t *testing.T) {
 
 func TestMaxInsertRows(t *testing.T) {
 	// 达梦的 MERGE 在机器满载时 500 行一批要 1.3–32 秒、100 行 0.1–0.4 秒，上限比其余五个库小
-	limits := map[Kind]int{SQLite: 500, MySQL: 500, PostgreSQL: 500, OpenGauss: 500, Kingbase: 500, Dameng: 100}
+	// 金仓的驱动重写占位符的用时随语句的长度超线性增长，上限是 50 行。
+	limits := map[Kind]int{SQLite: 500, MySQL: 500, PostgreSQL: 500, OpenGauss: 500, Kingbase: 50, Dameng: 100}
 	for _, kind := range allKinds {
 		d, err := For(kind)
 		if err != nil {

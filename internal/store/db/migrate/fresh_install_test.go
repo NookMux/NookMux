@@ -195,12 +195,13 @@ func TestInstallFreshReturnsErrors(t *testing.T) {
 }
 
 // TestAppTablesCoverFrozenTables 核对判定全新库还是存量库所用的应用表名清单：冻结的主库模型对应的表、六个数据库
-// 的版本 1 脚本（主库轨道与日志库轨道）建出的表都在清单里，清单里也没有这两处之外的表名。
+// 的版本 1 脚本（主库轨道与日志库轨道）建出的表都在清单里，清单里也没有这两处之外的表名；按轨道分出的两份清单
+// 里，主库轨道是这份清单里除日志表之外的表，日志库轨道只有日志表。
 func TestAppTablesCoverFrozenTables(t *testing.T) {
-	listed := make(map[string]bool, len(appTables))
-	for _, table := range appTables {
+	listed := make(map[string]bool, len(legacyAppTables))
+	for _, table := range legacyAppTables {
 		if listed[table] {
-			t.Errorf("应用表名清单 appTables 里 %s 出现了两次", table)
+			t.Errorf("应用表名清单 legacyAppTables 里 %s 出现了两次", table)
 		}
 		listed[table] = true
 	}
@@ -226,13 +227,19 @@ func TestAppTablesCoverFrozenTables(t *testing.T) {
 	slices.Sort(built)
 	for _, table := range slices.Compact(built) {
 		if !listed[table] {
-			t.Errorf("冻结的主库模型与版本 1 脚本建出的表 %s 不在应用表名清单 appTables 里", table)
+			t.Errorf("冻结的主库模型与版本 1 脚本建出的表 %s 不在应用表名清单 legacyAppTables 里", table)
 		}
 	}
-	for _, table := range appTables {
+	for _, table := range legacyAppTables {
 		if !slices.Contains(built, table) {
-			t.Errorf("应用表名清单 appTables 里的 %s 既不是冻结的主库模型对应的表，也不是版本 1 脚本建出的表", table)
+			t.Errorf("应用表名清单 legacyAppTables 里的 %s 既不是冻结的主库模型对应的表，也不是版本 1 脚本建出的表", table)
 		}
+	}
+	if got := legacyAppTablesByTrack[dbschema.TrackMain]; len(got) != len(legacyAppTables)-1 || slices.Contains(got, legacyLogTable) {
+		t.Errorf("主库轨道的应用表名清单 = %q, want legacyAppTables 里除 %s 之外的表", got, legacyLogTable)
+	}
+	if got := legacyAppTablesByTrack[dbschema.TrackLog]; !slices.Equal(got, []string{legacyLogTable}) {
+		t.Errorf("日志库轨道的应用表名清单 = %q, want 只有 %s", got, legacyLogTable)
 	}
 }
 
