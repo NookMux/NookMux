@@ -278,8 +278,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       opengauss:
-        # 镜像按摘要固定版本（标签 7.0.0-RC3.B025）：同名标签可以被覆盖。
-        image: opengauss/opengauss@sha256:f4687b8fe4a49ce66fc1cce65d04938984c1e2878d11f9df57b4b618faf051f9
+        # 官方文档《容器镜像安装》所用的镜像，按摘要固定版本（标签 7.0.0-RC3.B025-openEuler22.03）：同名标签可以被覆盖。
+        image: opengauss/opengauss-server@sha256:d554be1b8b08165a8b19348f0ca236b5d61a4832ffadac0340ded973c34f38e4
         env:
           GS_PASSWORD: Nmlx-ci-db-passw0rd
         ports:
@@ -334,17 +334,16 @@ jobs:
           SQL
 
       # 镜像初始化数据目录时先起一个临时服务，初始化结束后换成正式服务：临时服务只监听套接字或回环地址，
-      # 正式服务监听全部地址。经 TCP 带口令查询成功并且 listen_addresses 含通配地址，才说明正式服务已经启动。
-      # 初始用户只能经回环地址登录。gsql 运行时从 openGauss 的 lib 目录加载共享库，经 docker exec 运行时要带上
-      # LD_LIBRARY_PATH。
+      # 正式服务监听全部地址。查询成功并且 listen_addresses 含通配地址，才说明正式服务已经启动。
+      # 按官方文档《容器镜像安装》的做法，进入容器后切换到 omm 执行 gsql：环境变量由 omm 的登录配置提供，
+      # 容器内连接数据库不需要口令。
       - name: Wait for openGauss
         run: |
           og_container="${{ job.services.opengauss.id }}"
           probe_error="$(mktemp)"
           for i in $(seq 1 120); do
-            listen_addresses="$(docker exec -e LD_LIBRARY_PATH=/usr/local/opengauss/lib "$og_container" \
-              /usr/local/opengauss/bin/gsql -h 127.0.0.1 -p 5432 -U omm -W "$OG_ADMIN_PASSWORD" \
-              -d postgres -tAc "show listen_addresses" 2>"$probe_error")" || listen_addresses=""
+            listen_addresses="$(docker exec "$og_container" su - omm -c \
+              'gsql -d postgres -p 5432 -tAc "show listen_addresses"' 2>"$probe_error")" || listen_addresses=""
             case "$listen_addresses" in
               *'*'*|*0.0.0.0*)
                 echo "openGauss 就绪（listen_addresses: $listen_addresses）"
@@ -380,8 +379,7 @@ jobs:
         run: |
           og_container="${{ job.services.opengauss.id }}"
           gsql() {
-            docker exec -i -e LD_LIBRARY_PATH=/usr/local/opengauss/lib "$og_container" /usr/local/opengauss/bin/gsql \
-              -h 127.0.0.1 -p 5432 -U omm -W "$OG_ADMIN_PASSWORD" -v ON_ERROR_STOP=1 "$@"
+            docker exec -i "$og_container" su - omm -c "gsql -p 5432 -v ON_ERROR_STOP=1 $*"
           }
           gsql -d postgres <<SQL
           CREATE ROLE nmlx LOGIN PASSWORD '${TEST_DB_PASSWORD}';
