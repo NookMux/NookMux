@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# openGauss 冒烟测试入口（手动可选步骤，不进 CI 门禁）。
+# openGauss 冒烟测试入口（手动冒烟）：CI 的 `go-live-db-opengauss` 作业在 openGauss 上运行真实库用例，本脚本供手动冒烟使用。
 #
 # 用法:
 #   export OG_SMOKE_DSN='opengauss://nookmux:<口令>@127.0.0.1:5433/nookmux_pg?sslmode=disable'
