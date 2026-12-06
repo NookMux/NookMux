@@ -783,13 +783,13 @@ func failRawStatements(t *testing.T, handle *gorm.DB, injected error, match func
 }
 
 // rejectColumnAlter 让改 table 列类型的 ALTER TABLE ... ALTER COLUMN 语句都带着 injected 失败，返回
-// 解除注入的函数。
+// 解除注入的函数。语句里的表名与列名由方言引用，按去掉引用符的写法匹配。
 func rejectColumnAlter(t *testing.T, handle *gorm.DB, table string, injected error) func() {
 	t.Helper()
 
 	fragment := "ALTER TABLE " + table + " ALTER COLUMN"
 	return failRawStatements(t, handle, injected, func(sql string) bool {
-		return strings.Contains(sql, fragment)
+		return strings.Contains(strings.ReplaceAll(sql, `"`, ""), fragment)
 	})
 }
 
