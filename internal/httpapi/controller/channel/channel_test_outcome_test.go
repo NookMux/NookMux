@@ -224,7 +224,7 @@ func channelTestFaults() testsupport.StatementMatcher {
 		if selectsOnly(tx, "group") {
 			return groupLookups.Add(1) == 1
 		}
-		if !hasCondition(tx, "role = ?") {
+		if !hasCondition(tx, "role") {
 			return false
 		}
 		return rootLookups.Add(1) > 1
@@ -250,18 +250,36 @@ func selectsOnly(tx *gorm.DB, column string) bool {
 	return ok && columns.Expression == nil && len(columns.Columns) == 1 && columns.Columns[0].Name == column
 }
 
-// hasCondition 报告即将执行的语句是否带有文本为 condition 的条件。
-func hasCondition(tx *gorm.DB, condition string) bool {
+// hasCondition 报告即将执行的语句是否带有「column = ?」这样的等值条件。语句里的条件可以写成带占位符的
+// 文本（clause.Expr），也可以写成子句（clause.Eq）；每个条件都按语句所用方言渲染成 SQL 文本，与同一个
+// 条件的等值写法渲染出的文本比较。
+func hasCondition(tx *gorm.DB, column string) bool {
 	where, ok := tx.Statement.Clauses["WHERE"].Expression.(clause.Where)
 	if !ok {
 		return false
 	}
+	expected := conditionText(tx, clause.Eq{Column: clause.Column{Name: column}, Value: 0})
 	for _, expr := range where.Exprs {
-		if comparison, ok := expr.(clause.Expr); ok && comparison.SQL == condition {
+		if conditionText(tx, expr) == expected {
 			return true
 		}
 	}
 	return false
+}
+
+// conditionText 把条件 condition 按语句 tx 的方言渲染成 SQL 文本：绑定值的位置是方言的占位符，标识符
+// 两边的引用符与语句表名的前缀去掉，同一个条件里的列名带不带引用符或表名，都得到同一段文本。
+func conditionText(tx *gorm.DB, condition clause.Expression) string {
+	probe := &gorm.DB{Config: &gorm.Config{Dialector: tx.Dialector}}
+	statement := &gorm.Statement{DB: probe, Table: tx.Statement.Table}
+	condition.Build(statement)
+	text := strings.Map(func(r rune) rune {
+		if r == '"' || r == '`' {
+			return -1
+		}
+		return r
+	}, statement.SQL.String())
+	return strings.TrimPrefix(text, tx.Statement.Table+".")
 }
 
 // assertTestAllChannelsLeavesUntestedChannels 全量渠道测试遇到没能发出测试请求的渠道时，
