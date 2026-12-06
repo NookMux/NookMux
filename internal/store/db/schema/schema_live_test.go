@@ -2340,3 +2340,338 @@ func TestLiveDamengLockHeldByOwnSession(t *testing.T) {
 		t.Errorf("带着迁移锁的连接被丢弃之后，另一个会话取锁或者释放它失败：%v", err)
 	}
 }
+
+// sampleScriptsWith 把测试数据目录复制成一个内存文件系统，再加上 files 里的脚本（路径是相对脚本目录的路径）。
+func sampleScriptsWith(t *testing.T, files map[string]string) fs.FS {
+	t.Helper()
+	var first string
+	for p := range files {
+		first = p
+		break
+	}
+	fsys := scriptsWith(t, first, files[first])
+	if more, ok := fsys.(fstest.MapFS); ok {
+		for p, body := range files {
+			more[p] = &fstest.MapFile{Data: []byte(body)}
+		}
+	}
+	return fsys
+}
+
+// TestLiveColumnAndConstraintGuards 是 hasConstraint、columnNullable、columnDefault、columnCollation、primaryKeyName 与
+// hasSequence 在真实库上的取值：约束按名字判断，主键、唯一约束、检查约束、外键都算；可空性、默认值与排序规则按列
+// 读出，默认值返回统一形式（没有默认值时为空串，写成 DEFAULT NULL 的列与去掉默认值之后同样读成空串，默认值是空串时
+// 是两个单引号）；结构改动之后取值随之变化。只能在
+// 部分数据库上取数的函数在其余数据库上返回错误。
+func TestLiveColumnAndConstraintGuards(t *testing.T) {
+	handle, kind := openLive(t)
+	conn := liveConn(t, livePool(t, handle))
+	liveExec(t, conn, strings.Join([]string{
+		"CREATE TABLE sample_guard_cols (",
+		"\tid INTEGER PRIMARY KEY,",
+		"\tname VARCHAR(32) NOT NULL,",
+		"\tnote VARCHAR(32),",
+		"\tstatus INTEGER DEFAULT 2,",
+		"\tenabled INTEGER DEFAULT 1,",
+		"\tlabel VARCHAR(8) DEFAULT '',",
+		"\tblank INTEGER DEFAULT NULL,",
+		"\tCONSTRAINT uk_sample_guard_cols_name UNIQUE (name),",
+		"\tCONSTRAINT ck_sample_guard_cols_status CHECK (status > 0)",
+		")",
+	}, "\n"))
+	liveExec(t, conn, "CREATE TABLE sample_guard_parent (id INTEGER PRIMARY KEY)")
+	guards, err := newGuards(context.Background(), kind, conn)
+	if err != nil {
+		t.Fatalf("构造守卫失败: %v", err)
+	}
+	check := func(name, got string, want string, err error) {
+		t.Helper()
+		if err != nil || got != want {
+			t.Errorf("%s = %q, %v, want %q", name, got, err, want)
+		}
+	}
+	checkBool := func(name string, got, want bool, err error) {
+		t.Helper()
+		if err != nil || got != want {
+			t.Errorf("%s = %v, %v, want %v", name, got, err, want)
+		}
+	}
+	// checkError 断言调用返回的错误里含 want。
+	checkError := func(name string, err error, want string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s 的错误 = %v, want 含 %q", name, err, want)
+		}
+	}
+
+	// 可空性与默认值。
+	for _, c := range []struct {
+		column string
+		want   bool
+	}{{"name", false}, {"note", true}, {"status", true}, {"nope", false}} {
+		nullable, err := guards.ColumnNullable("sample_guard_cols", c.column)
+		checkBool("columnNullable sample_guard_cols."+c.column, nullable, c.want, err)
+	}
+	for _, c := range []struct {
+		column, want string
+	}{{"status", "2"}, {"enabled", "1"}, {"label", "''"}, {"blank", ""}, {"note", ""}, {"name", ""}, {"nope", ""}} {
+		def, err := guards.ColumnDefault("sample_guard_cols", c.column)
+		check("columnDefault sample_guard_cols."+c.column, def, c.want, err)
+	}
+	// 排序规则：只有 MySQL 逐列设置排序规则，字符列读出它的小写形式，非字符列、不存在的列与其余数据库返回空串。
+	collation, err := guards.ColumnCollation("sample_guard_cols", "name")
+	if err != nil {
+		t.Fatalf("columnDefault sample_guard_cols.name 出错: %v", err)
+	}
+	switch kind {
+	case dialect.MySQL:
+		want := strings.ToLower(liveString(t, conn, "SELECT collation_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'sample_guard_cols' AND column_name = 'name'"))
+		if collation == "" || collation != want {
+			t.Errorf("columnCollation sample_guard_cols.name = %q, want %q", collation, want)
+		}
+	default:
+		check("columnCollation sample_guard_cols.name", collation, "", err)
+	}
+	def, err := guards.ColumnCollation("sample_guard_cols", "status")
+	check("columnCollation sample_guard_cols.status", def, "", err)
+	def, err = guards.ColumnCollation("sample_guard_cols", "nope")
+	check("columnCollation sample_guard_cols.nope", def, "", err)
+
+	// 约束与主键约束名：SQLite 不支持这三个函数。
+	if kind == dialect.SQLite {
+		_, err := guards.HasConstraint("sample_guard_cols", "uk_sample_guard_cols_name")
+		checkError("hasConstraint", err, "守卫函数 hasConstraint 不能在 sqlite 上求值")
+		_, err = guards.PrimaryKeyName("sample_guard_cols")
+		checkError("primaryKeyName", err, "守卫函数 primaryKeyName 不能在 sqlite 上求值")
+	} else {
+		for _, c := range []struct {
+			name string
+			want bool
+		}{{"uk_sample_guard_cols_name", true}, {"ck_sample_guard_cols_status", true}, {"nope", false}} {
+			found, err := guards.HasConstraint("sample_guard_cols", c.name)
+			checkBool("hasConstraint sample_guard_cols."+c.name, found, c.want, err)
+		}
+		// 约束名按原样精确比较：只差大小写的名字不是同一个约束。MySQL 的约束名不区分大小写；达梦的测试实例不区分
+		// 大小写，按原样比较由区分大小写的实例上的探针验证（probe-dameng.md 2.5）。
+		if kind != dialect.MySQL && kind != dialect.Dameng {
+			found, err := guards.HasConstraint("sample_guard_cols", "UK_SAMPLE_GUARD_COLS_NAME")
+			checkBool("hasConstraint sample_guard_cols.UK_SAMPLE_GUARD_COLS_NAME", found, false, err)
+		}
+		switch {
+		case isPostgresFamily(kind):
+			name, err := guards.PrimaryKeyName("sample_guard_cols")
+			check("primaryKeyName sample_guard_cols", name, "sample_guard_cols_pkey", err)
+		case kind == dialect.MySQL:
+			found, err := guards.HasConstraint("sample_guard_cols", "PRIMARY")
+			checkBool("hasConstraint PRIMARY", found, true, err)
+			_, err = guards.PrimaryKeyName("sample_guard_cols")
+			checkError("primaryKeyName", err, "守卫函数 primaryKeyName 不能在 mysql 上求值")
+		case kind == dialect.Dameng:
+			// 达梦为主键约束自动起名：守卫读出的就是字典里的那个名字。
+			want := liveString(t, conn, "SELECT constraint_name FROM all_constraints WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = 'sample_guard_cols' AND constraint_type = 'P'")
+			name, err := guards.PrimaryKeyName("sample_guard_cols")
+			check("primaryKeyName sample_guard_cols", name, want, err)
+		}
+		// 外键也算约束：加上之后存在，删除之后不存在。
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols ADD CONSTRAINT fk_sample_guard_cols_status FOREIGN KEY (status) REFERENCES sample_guard_parent (id)")
+		found, err := guards.HasConstraint("sample_guard_cols", "fk_sample_guard_cols_status")
+		checkBool("hasConstraint fk_sample_guard_cols_status", found, true, err)
+		if kind == dialect.MySQL {
+			liveExec(t, conn, "ALTER TABLE sample_guard_cols DROP FOREIGN KEY fk_sample_guard_cols_status")
+		} else {
+			liveExec(t, conn, "ALTER TABLE sample_guard_cols DROP CONSTRAINT fk_sample_guard_cols_status")
+		}
+		found, err = guards.HasConstraint("sample_guard_cols", "fk_sample_guard_cols_status")
+		checkBool("hasConstraint fk_sample_guard_cols_status（删除之后）", found, false, err)
+	}
+
+	// 序列：只有 PostgreSQL 系用序列。
+	if isPostgresFamily(kind) {
+		liveExec(t, conn, "CREATE SEQUENCE sample_guard_seq")
+		t.Cleanup(func() { liveExec(t, conn, "DROP SEQUENCE sample_guard_seq") })
+		found, err := guards.HasSequence("sample_guard_seq")
+		checkBool("hasSequence sample_guard_seq", found, true, err)
+		found, err = guards.HasSequence("sample_guard_nope")
+		checkBool("hasSequence sample_guard_nope", found, false, err)
+	} else {
+		_, err := guards.HasSequence("sample_guard_seq")
+		checkError("hasSequence", err, "守卫函数 hasSequence 不能在 "+string(kind)+" 上求值")
+	}
+
+	// 结构改动之后取值随之变化。
+	if kind != dialect.SQLite {
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols ALTER COLUMN status DROP DEFAULT")
+		def, err := guards.ColumnDefault("sample_guard_cols", "status")
+		check("columnDefault sample_guard_cols.status（去掉默认值之后）", def, "", err)
+	}
+	if kind == dialect.Dameng {
+		// 达梦上用 MODIFY … DEFAULT NULL 去掉默认值之后，字典里留下文本 NULL：同样是没有默认值。
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols MODIFY enabled INTEGER DEFAULT NULL")
+		def, err := guards.ColumnDefault("sample_guard_cols", "enabled")
+		check("columnDefault sample_guard_cols.enabled（MODIFY … DEFAULT NULL 之后）", def, "", err)
+	}
+	switch kind {
+	case dialect.MySQL, dialect.Dameng:
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols MODIFY note VARCHAR(32) NOT NULL")
+	default:
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols ALTER COLUMN note SET NOT NULL")
+	}
+	nullable, err := guards.ColumnNullable("sample_guard_cols", "note")
+	checkBool("columnNullable sample_guard_cols.note（加非空之后）", nullable, false, err)
+	if !dirIs(kindDirs[kind], dialect.MySQL, dialect.Dameng) {
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols ALTER COLUMN note DROP NOT NULL")
+		nullable, err = guards.ColumnNullable("sample_guard_cols", "note")
+		checkBool("columnNullable sample_guard_cols.note（去非空之后）", nullable, true, err)
+	}
+	switch {
+	case isPostgresFamily(kind):
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols RENAME CONSTRAINT sample_guard_cols_pkey TO pk_sample_guard_cols")
+		name, err := guards.PrimaryKeyName("sample_guard_cols")
+		check("primaryKeyName sample_guard_cols（改名之后）", name, "pk_sample_guard_cols", err)
+	case kind == dialect.Dameng:
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols DROP PRIMARY KEY")
+		name, err := guards.PrimaryKeyName("sample_guard_cols")
+		check("primaryKeyName sample_guard_cols（删除主键约束之后）", name, "", err)
+		liveExec(t, conn, "ALTER TABLE sample_guard_cols ADD CONSTRAINT pk_sample_guard_cols PRIMARY KEY (id)")
+		name, err = guards.PrimaryKeyName("sample_guard_cols")
+		check("primaryKeyName sample_guard_cols（重建之后）", name, "pk_sample_guard_cols", err)
+	}
+}
+
+// TestLiveOpenGaussStatementTimeout 是 openGauss 上 -- @statement_timeout 的执行效果：等锁上限是 1 秒时，一条用时
+// 超过 1 秒的语句在没有声明的版本里超时、以包装 ErrStatementBlocked 的错误结束；同一个版本在 opengauss 目录里的
+// 脚本带上声明之后执行成功，写一条放宽时限的日志，版本结束之后连接上的 statement_timeout 恢复成迁移之前的值。
+func TestLiveOpenGaussStatementTimeout(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind != dialect.OpenGauss {
+		t.Skipf("-- @statement_timeout 只在 openGauss 上生效，当前是 %s", kind)
+	}
+	pool := livePool(t, handle)
+	pool.SetMaxOpenConns(2)
+	// 准备与核对用的连接取自另一个句柄：连接池的两条连接留给执行器。
+	verify := liveConn(t, openRival(t, kind))
+	liveExec(t, verify, "CREATE TABLE sample_slow (id INTEGER PRIMARY KEY)")
+	liveExec(t, verify, "INSERT INTO sample_slow (id) VALUES (1), (2), (3), (4)")
+	before := pooledSettings(t, pool, kind)
+
+	// 加检查约束时对每一行求一次条件，条件里有一次半秒的等待：四行一共约 2 秒。
+	const slow = "-- @rollback_safe false\n\n-- 加检查约束时对表里的每一行求一次条件。\n-- @statement\n" +
+		"{{- if not (hasConstraint \"sample_slow\" \"ck_sample_slow\")}}\nALTER TABLE sample_slow ADD CONSTRAINT ck_sample_slow CHECK (pg_sleep(0.5 + id * 0) IS NULL OR id > 0)\n{{- end }}\n"
+	const relaxed = "-- @rollback_safe false\n-- @statement_timeout 20s\n\n-- 加检查约束时对表里的每一行求一次条件。\n-- @statement\n" +
+		"{{- if not (hasConstraint \"sample_slow\" \"ck_sample_slow\")}}\nALTER TABLE sample_slow ADD CONSTRAINT ck_sample_slow CHECK (pg_sleep(0.5 + id * 0) IS NULL OR id > 0)\n{{- end }}\n"
+	opts := Options{
+		Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle, StatementWait: time.Second,
+		Logf: func(string, ...any) {},
+	}
+	// 没有声明：语句超过等锁上限，版本回滚。
+	err := Run(context.Background(), planFrom(t, sampleScriptsWith(t, map[string]string{"postgres/main/0003_relax.sql": slow})), handle, opts)
+	if !errors.Is(err, ErrStatementBlocked) || !strings.Contains(err.Error(), "语句超过 1s 没有完成") {
+		t.Fatalf("没有声明的版本：报错 = %v, want 包装 ErrStatementBlocked 并写明语句超过 1s", err)
+	}
+	if got, want := liveStrings(t, verify, "SELECT name FROM schema_migrations WHERE track = 'main' AND version = 3"), []string(nil); !slices.Equal(got, want) {
+		t.Errorf("失败的版本留下了版本行：%q", got)
+	}
+	// 带声明：时限放宽到 20 秒，语句执行成功。
+	var logs []string
+	opts.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	if err := Run(context.Background(), planFrom(t, sampleScriptsWith(t, map[string]string{
+		"postgres/main/0003_relax.sql": slow, "opengauss/main/0003_relax.sql": relaxed,
+	})), handle, opts); err != nil {
+		t.Fatalf("带声明的版本执行失败: %v", err)
+	}
+	if got := liveString(t, verify, "SELECT name FROM schema_migrations WHERE track = 'main' AND version = 3"); got != "relax" {
+		t.Errorf("版本 3 的版本行：%q", got)
+	}
+	if got := liveString(t, verify, "SELECT count(*) FROM pg_constraint WHERE conname = 'ck_sample_slow'"); got != "1" {
+		t.Errorf("加检查约束的语句没有生效：%s", got)
+	}
+	if !slices.Contains(logs, "迁移：main 轨道的版本 3（relax）按脚本的声明把每条语句的时限放宽为 20s") {
+		t.Errorf("日志里没有放宽时限的一行：%q", logs)
+	}
+	if after := pooledSettings(t, pool, kind); !slices.Equal(before, after) {
+		t.Errorf("迁移之后连接上的设置没有复原：迁移前 %q，迁移后 %q", before, after)
+	}
+}
+
+// TestLiveMySQLForeignKeyChecks 是 MySQL 上 -- @foreign_key_checks off 的执行效果：子表里有一行指向不存在的父行时，
+// 加外键的语句在没有声明的版本里被外键检查拦下；同一个版本带上声明之后执行成功，版本结束之后连接上的
+// foreign_key_checks 恢复成 1，版本执行失败时同样恢复。
+func TestLiveMySQLForeignKeyChecks(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind != dialect.MySQL {
+		t.Skipf("-- @foreign_key_checks off 只在 MySQL 上生效，当前是 %s", kind)
+	}
+	pool := livePool(t, handle)
+	pool.SetMaxOpenConns(2)
+	conn := liveConn(t, pool)
+	liveExec(t, conn, "CREATE TABLE sample_parent (id INT PRIMARY KEY)")
+	liveExec(t, conn, "CREATE TABLE sample_child (id INT PRIMARY KEY, parent_id INT NOT NULL)")
+	liveExec(t, conn, "INSERT INTO sample_child (id, parent_id) VALUES (1, 99)")
+	_ = conn.Close()
+	// 查询核对用的连接取自另一个句柄：连接池的两条连接留给执行器。
+	verify := liveConn(t, openRival(t, kind))
+
+	// foreignKeyChecks 同时取出连接池里的两条连接，返回它们各自的 foreign_key_checks（排序之后）。
+	foreignKeyChecks := func() []string {
+		first, second := liveConn(t, pool), liveConn(t, pool)
+		values := []string{
+			liveString(t, first, "SELECT @@session.foreign_key_checks"),
+			liveString(t, second, "SELECT @@session.foreign_key_checks"),
+		}
+		slices.Sort(values)
+		_ = first.Close()
+		_ = second.Close()
+		return values
+	}
+	before := foreignKeyChecks()
+	if !slices.Equal(before, []string{"1", "1"}) {
+		t.Fatalf("迁移之前连接上的 foreign_key_checks = %q, want [1 1]", before)
+	}
+	const strict = "-- @rollback_safe false\n-- @statement\n" +
+		"{{- if not (hasConstraint \"sample_child\" \"fk_sample_child_parent\")}}\nALTER TABLE sample_child ADD CONSTRAINT fk_sample_child_parent FOREIGN KEY (parent_id) REFERENCES sample_parent (id)\n{{- end }}\n"
+	const relaxed = "-- @rollback_safe false\n-- @foreign_key_checks off\n-- @statement\n" +
+		"{{- if not (hasConstraint \"sample_child\" \"fk_sample_child_parent\")}}\nALTER TABLE sample_child ADD CONSTRAINT fk_sample_child_parent FOREIGN KEY (parent_id) REFERENCES sample_parent (id)\n{{- end }}\n"
+	const broken = "-- @rollback_safe false\n-- @foreign_key_checks off\n-- @statement\n" +
+		"{{- if not (hasConstraint \"sample_child\" \"fk_sample_broken\")}}\nALTER TABLE sample_child ADD CONSTRAINT fk_sample_broken FOREIGN KEY (nope) REFERENCES sample_parent (id)\n{{- end }}\n"
+	opts := Options{Tracks: bothTracks(), AppTables: []string{"sample_tokens", "sample_logs"}, MainDB: handle, Logf: nopLogf}
+	const constraint = "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name = 'sample_child' AND constraint_name = 'fk_sample_child_parent'"
+	fk := func() []string { return liveStrings(t, verify, constraint) }
+
+	// 没有声明：子表里的孤儿行让加外键的语句失败，约束没有建立。
+	err := Run(context.Background(), planFrom(t, sampleScriptsWith(t, map[string]string{"mysql/main/0003_add_fk.sql": strict})), handle, opts)
+	if err == nil || errors.Is(err, ErrStatementBlocked) {
+		t.Fatalf("没有声明的版本：报错 = %v, want 外键检查拦下加外键语句的错误", err)
+	}
+	if got := fk(); len(got) != 0 {
+		t.Errorf("失败的版本留下了外键约束：%q", got)
+	}
+	if got := liveStrings(t, verify, "SELECT name FROM schema_migrations WHERE track = 'main' AND version = 3"); len(got) != 0 {
+		t.Errorf("失败的版本留下了版本行：%q", got)
+	}
+	if got := foreignKeyChecks(); !slices.Equal(got, before) {
+		t.Errorf("没有声明的版本执行之后连接上的 foreign_key_checks = %q, want %q", got, before)
+	}
+	// 带声明：外键检查关闭期间约束建立成功，孤儿行原样保留。
+	if err := Run(context.Background(), planFrom(t, sampleScriptsWith(t, map[string]string{"mysql/main/0003_add_fk.sql": relaxed})), handle, opts); err != nil {
+		t.Fatalf("带声明的版本执行失败: %v", err)
+	}
+	if got := fk(); !slices.Equal(got, []string{"fk_sample_child_parent"}) {
+		t.Errorf("加外键的语句没有生效：%q", got)
+	}
+	if got := liveString(t, verify, "SELECT count(*) FROM sample_child WHERE parent_id = 99"); got != "1" {
+		t.Errorf("子表里的孤儿行 = %s 行, want 1 行", got)
+	}
+	if got := foreignKeyChecks(); !slices.Equal(got, before) {
+		t.Errorf("带声明的版本执行之后连接上的 foreign_key_checks = %q, want %q", got, before)
+	}
+	// 带声明的版本执行失败之后同样恢复。
+	err = Run(context.Background(), planFrom(t, sampleScriptsWith(t, map[string]string{
+		"mysql/main/0003_add_fk.sql": relaxed, "mysql/main/0004_broken.sql": broken,
+	})), handle, opts)
+	if err == nil {
+		t.Fatalf("引用不存在的外键列的语句执行成功")
+	}
+	if got := foreignKeyChecks(); !slices.Equal(got, before) {
+		t.Errorf("带声明的版本执行失败之后连接上的 foreign_key_checks = %q, want %q", got, before)
+	}
+}

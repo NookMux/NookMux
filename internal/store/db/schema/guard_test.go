@@ -1,13 +1,17 @@
 package dbschema
 
 import (
+	"database/sql"
 	"io"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"text/template"
+
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
-// TestGuardsOnSQLite 在临时 SQLite 库上核对四个守卫函数的取值：存在与不存在两种结果，列名按整个名字
+// TestGuardsOnSQLite 在临时 SQLite 库上核对 hasTable、hasColumn、hasIndex 与 columnType 的取值：存在与不存在两种结果，列名按整个名字
 // 比较，表里另有以被查列名结尾的列时不算这一列存在。
 func TestGuardsOnSQLite(t *testing.T) {
 	_, conn := openSQLiteConn(t)
@@ -86,7 +90,7 @@ func TestGuardErrorsReachTemplate(t *testing.T) {
 	}
 }
 
-// TestGuardTemplateFunctionArity 核对四个守卫函数的实参个数在模板执行时同样受约束。
+// TestGuardTemplateFunctionArity 核对十个守卫函数的实参个数在模板执行时同样受约束。
 func TestGuardTemplateFunctionArity(t *testing.T) {
 	_, conn := openSQLiteConn(t)
 	g := sqliteGuards(conn)
@@ -97,6 +101,12 @@ func TestGuardTemplateFunctionArity(t *testing.T) {
 	}{
 		{"hasTable 两个名字", "{{ hasTable \"a\" \"b\" }}", nil},
 		{"hasColumn 一个名字", "{{ hasColumn \"a\" }}", nil},
+		{"hasConstraint 一个名字", "{{ hasConstraint \"a\" }}", nil},
+		{"columnNullable 一个名字", "{{ columnNullable \"a\" }}", nil},
+		{"columnDefault 一个名字", "{{ columnDefault \"a\" }}", nil},
+		{"columnCollation 一个名字", "{{ columnCollation \"a\" }}", nil},
+		{"primaryKeyName 两个名字", "{{ primaryKeyName \"a\" \"b\" }}", nil},
+		{"hasSequence 没有名字", "{{ hasSequence }}", nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -108,5 +118,103 @@ func TestGuardTemplateFunctionArity(t *testing.T) {
 				t.Fatalf("实参个数不对的守卫调用没有报错")
 			}
 		})
+	}
+}
+
+// TestColumnGuardsOnSQLite 在临时 SQLite 库上核对 columnNullable 与 columnDefault 的取值：列允许为空时 columnNullable
+// 为 true；columnDefault 返回统一形式的默认值，没有默认值时为空串（写成 DEFAULT NULL 的列同样是没有默认值，默认值是
+// 字符串 NULL 的列不是），默认值是空串时是两个单引号。只能在部分数据库上取数的守卫函数在 SQLite 上的结果：
+// columnCollation 返回空串，hasConstraint、primaryKeyName、hasSequence 报错。
+func TestColumnGuardsOnSQLite(t *testing.T) {
+	_, conn := openSQLiteConn(t)
+	exec(t, conn, "CREATE TABLE sample_tokens (\n\tid INTEGER PRIMARY KEY,\n\tname VARCHAR(32) NOT NULL,\n\tstatus INT DEFAULT 2,\n\tnote VARCHAR(32) DEFAULT 'Done',\n\tlabel VARCHAR(8) DEFAULT '',\n\tblank VARCHAR(32) DEFAULT NULL,\n\tword VARCHAR(32) DEFAULT 'NULL',\n\treason VARCHAR(32)\n)")
+	g := sqliteGuards(conn)
+
+	for _, c := range []struct {
+		column string
+		want   bool
+	}{
+		{"name", false}, {"status", true}, {"reason", true}, {"nope", false},
+	} {
+		if got, err := g.ColumnNullable("sample_tokens", c.column); err != nil || got != c.want {
+			t.Errorf("columnNullable sample_tokens.%s = %v, %v, want %v", c.column, got, err, c.want)
+		}
+	}
+	// 默认值去掉字符串两边的引号并转成小写；默认值是空串的列与没有默认值的列返回值不同。
+	for _, c := range []struct {
+		column string
+		want   string
+	}{
+		{"status", "2"}, {"note", "done"}, {"label", "''"}, {"blank", ""}, {"word", "null"}, {"reason", ""}, {"name", ""}, {"nope", ""},
+	} {
+		if got, err := g.ColumnDefault("sample_tokens", c.column); err != nil || got != c.want {
+			t.Errorf("columnDefault sample_tokens.%s = %q, %v, want %q", c.column, got, err, c.want)
+		}
+	}
+	for _, column := range []string{"note", "nope"} {
+		if got, err := g.ColumnCollation("sample_tokens", column); err != nil || got != "" {
+			t.Errorf("columnCollation sample_tokens.%s = %q, %v, want 空串", column, got, err)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		call func() error
+	}{
+		{"hasConstraint", func() error { _, err := g.HasConstraint("sample_tokens", "c"); return err }},
+		{"primaryKeyName", func() error { _, err := g.PrimaryKeyName("sample_tokens"); return err }},
+		{"hasSequence", func() error { _, err := g.HasSequence("s"); return err }},
+	} {
+		err := c.call()
+		if err == nil || !strings.Contains(err.Error(), "守卫函数 "+c.name+" 不能在 sqlite 上求值") {
+			t.Errorf("%s 在 SQLite 上的结果 = %v, want 报错「守卫函数 %s 不能在 sqlite 上求值」", c.name, err, c.name)
+		}
+	}
+}
+
+// TestNormalizeDefault 是各库数据字典里默认值的原文统一成可以与脚本里的字面量比较的形式：转成小写，PostgreSQL 系
+// 去掉末尾的类型转换，去掉字符串两边的引号；没有默认值的列与默认值是 NULL 的列都是空串——达梦上用 MODIFY … DEFAULT NULL
+// 去掉默认值之后留下的文本 NULL，SQLite、PostgreSQL 系上 DEFAULT NULL 的列在字典里的文本 NULL（PostgreSQL 系可以带类型
+// 转换）；MySQL 的字典里字符串默认值不带引号，文本 NULL 是默认值为字符串 NULL；默认值是空串的列返回两个单引号，与
+// 没有默认值的列分得开。原文取自各库的字典视图。
+func TestNormalizeDefault(t *testing.T) {
+	text := func(s string) sql.NullString { return sql.NullString{String: s, Valid: true} }
+	cases := []struct {
+		kind dialect.Kind
+		raw  sql.NullString
+		want string
+	}{
+		{dialect.PostgreSQL, text("'Done'::pg_catalog.varchar"), "done"},
+		{dialect.PostgreSQL, text("''::pg_catalog.varchar"), "''"},
+		{dialect.PostgreSQL, text("nextval('tokens_id_seq'::regclass)"), "nextval('tokens_id_seq'::regclass)"},
+		{dialect.PostgreSQL, text("2"), "2"},
+		{dialect.PostgreSQL, text("FALSE"), "false"},
+		{dialect.PostgreSQL, text("NULL"), ""},
+		{dialect.PostgreSQL, text("NULL::character varying"), ""},
+		{dialect.PostgreSQL, text("'NULL'::text"), "null"},
+		{dialect.PostgreSQL, sql.NullString{}, ""},
+		{dialect.OpenGauss, text("''::character varying"), "''"},
+		{dialect.Kingbase, text("'[]'::pg_catalog.jsonb"), "[]"},
+		{dialect.MySQL, text(""), "''"},
+		{dialect.MySQL, text("Done"), "done"},
+		{dialect.MySQL, text("2"), "2"},
+		{dialect.MySQL, text("NULL"), "null"},
+		{dialect.MySQL, sql.NullString{}, ""},
+		{dialect.Dameng, text("'Done'"), "done"},
+		{dialect.Dameng, text("''"), "''"},
+		{dialect.Dameng, text("2"), "2"},
+		{dialect.Dameng, text("NULL"), ""},
+		{dialect.Dameng, text("'NULL'"), "null"},
+		{dialect.Dameng, sql.NullString{}, ""},
+		{dialect.SQLite, text("'Done'"), "done"},
+		{dialect.SQLite, text("''"), "''"},
+		{dialect.SQLite, text("NULL"), ""},
+		{dialect.SQLite, text("'NULL'"), "null"},
+		{dialect.SQLite, text("2"), "2"},
+		{dialect.SQLite, sql.NullString{}, ""},
+	}
+	for _, c := range cases {
+		if got := normalizeDefault(c.kind, c.raw); got != c.want {
+			t.Errorf("normalizeDefault(%s, %q) = %q, want %q", c.kind, c.raw.String, got, c.want)
+		}
 	}
 }
