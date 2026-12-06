@@ -281,12 +281,15 @@ jobs:
       # openGauss 7.0.0 的镜像按官方文档《容器镜像安装》第 2 节取得：从官网下载镜像包后载入。Docker Hub 上的
       # opengauss/opengauss-server 只发布到 7.0.0 的候选版，候选版执行 INSERT … ON CONFLICT 时报语法错误，
       # 而 NookMux 在 PostgreSQL 系的库上按唯一键写入时使用这条语句。容器按该文档的启动命令以特权方式启动。
+      # 官网会周期性更新镜像包，所以按校验和固定；镜像包更新之后换上新的校验和，并确认真实库用例仍然通过。
       - name: Start openGauss
+        env:
+          OG_IMAGE_URL: https://opengauss.obs.cn-south-1.myhuaweicloud.com/7.0.0/openEuler24.03/x86/openGauss-Docker-7.0.0-x86_64.tar
+          OG_IMAGE_SHA256: 1b72ce6efc0d7885327a7d3daa72232081f40706bb3a7c4613e2f7e7347de3ee
         run: |
           image_tar="$(mktemp /tmp/opengauss-XXXXXX.tar)"
-          curl -fsSL --retry 3 --connect-timeout 20 -o "$image_tar" \
-            "https://opengauss.obs.cn-south-1.myhuaweicloud.com/7.0.0/openEuler24.03/x86/openGauss-Docker-7.0.0-x86_64.tar"
-          sha256sum "$image_tar"
+          curl -fsSL --retry 3 --connect-timeout 20 -o "$image_tar" "$OG_IMAGE_URL"
+          echo "$OG_IMAGE_SHA256  $image_tar" | sha256sum -c -
           # docker load 对载入的每个镜像名输出一行「Loaded image: 镜像名」，镜像包里只有一个镜像。
           loaded="$(docker load -i "$image_tar" | sed -n 's/^Loaded image: //p')"
           rm -f "$image_tar"
