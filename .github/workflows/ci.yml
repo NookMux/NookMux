@@ -284,18 +284,18 @@ jobs:
           GS_PASSWORD: Nmlx-ci-db-passw0rd
         ports:
           - 5433:5432
+        # 官方文档《容器镜像安装》的启动命令带 --privileged=true。
+        options: --privileged
     steps:
-      # 带健康检查的服务容器（MySQL）通过健康检查后才开始执行步骤；这里再确认发布到宿主机的两个端口可连，
-      # 连不上时在这一步报错，不留到测试里以连接失败出现。openGauss 是否就绪由后面的 Wait for openGauss 一步判定。
-      - name: Check database ports
+      # 带健康检查的服务容器（MySQL）通过健康检查后才开始执行步骤；这里再确认发布到宿主机的端口可连，
+      # 连不上时在这一步报错，不留到测试里以连接失败出现。openGauss 的容器要先初始化数据目录，就绪与端口在后面两步分别确认。
+      - name: Check MySQL port
         run: |
-          for port in 3306 5433; do
-            if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-              echo "::error::127.0.0.1:$port 无法连接"
-              exit 1
-            fi
-            echo "127.0.0.1:$port 可连接"
-          done
+          if ! (exec 3<>"/dev/tcp/127.0.0.1/3306") 2>/dev/null; then
+            echo "::error::127.0.0.1:3306 无法连接"
+            exit 1
+          fi
+          echo "127.0.0.1:3306 可连接"
 
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -341,7 +341,7 @@ jobs:
         run: |
           og_container="${{ job.services.opengauss.id }}"
           probe_error="$(mktemp)"
-          for i in $(seq 1 60); do
+          for i in $(seq 1 120); do
             listen_addresses="$(docker exec -e LD_LIBRARY_PATH=/usr/local/opengauss/lib "$og_container" \
               /usr/local/opengauss/bin/gsql -h 127.0.0.1 -p 5432 -U omm -W "$OG_ADMIN_PASSWORD" \
               -d postgres -tAc "show listen_addresses" 2>"$probe_error")" || listen_addresses=""
@@ -353,9 +353,25 @@ jobs:
             esac
             sleep 5
           done
-          echo "::error::openGauss 在 5 分钟内没有就绪"
+          echo "::error::openGauss 在 10 分钟内没有就绪"
           echo "最后一次探测的报错："
           cat "$probe_error"
+          docker logs "$og_container"
+          exit 1
+
+      # 测试经宿主机的 5433 端口连接 openGauss：服务就绪之后再确认这个端口可连，连不上时打印端口映射与容器日志。
+      - name: Check openGauss port
+        run: |
+          og_container="${{ job.services.opengauss.id }}"
+          for i in $(seq 1 12); do
+            if (exec 3<>"/dev/tcp/127.0.0.1/5433") 2>/dev/null; then
+              echo "127.0.0.1:5433 可连接"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::127.0.0.1:5433 无法连接"
+          docker port "$og_container" || true
           docker logs "$og_container"
           exit 1
 
