@@ -1,10 +1,12 @@
 package logstore_test
 
 import (
-	"github.com/NookMux/NookMux/internal/store/db"
-	"github.com/NookMux/NookMux/internal/store/log"
 	"testing"
 	"time"
+
+	"github.com/NookMux/NookMux/internal/store/db"
+	"github.com/NookMux/NookMux/internal/store/log"
+	"gorm.io/gorm/clause"
 )
 
 func TestSumUsedQuotaAppliesLogOnlyFilters(t *testing.T) {
@@ -56,7 +58,7 @@ func TestSumUsedQuotaAppliesLogOnlyFilters(t *testing.T) {
 	}
 
 	var matched int64
-	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where("request_id = ?", "target-request").Count(&matched).Error; err != nil {
+	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where(clause.Eq{Column: clause.Column{Name: "request_id"}, Value: "target-request"}).Count(&matched).Error; err != nil {
 		t.Fatalf("count target log: %v", err)
 	}
 	if matched != 1 {

@@ -150,7 +150,7 @@ func TestLiveHandleReservedWordColumns(t *testing.T) {
 
 	t.Run("Group", func(t *testing.T) {
 		var got []handleGrouped
-		if err := handle.Model(&handleRow{}).Select("?, COUNT(*) AS total", group).
+		if err := handle.Model(&handleRow{}).Select("?, COUNT(*) AS ?", group, clause.Column{Name: "total"}).
 			Group(group).Order(clause.OrderByColumn{Column: group}).Scan(&got).Error; err != nil {
 			t.Fatalf("分组查询失败: %v", err)
 		}
@@ -220,7 +220,7 @@ func TestLiveBooleanBinding(t *testing.T) {
 		if got := pluckColumn(t, handle.Model(&handleRow{}).Where(clause.Eq{Column: enabled, Value: c.value}), "key"); !slices.Equal(got, c.want) {
 			t.Errorf("enabled 等于 %v 的行 = %v, want %v", c.value, got, c.want)
 		}
-		if got := pluckColumn(t, handle.Model(&handleRow{}).Where("enabled = ?", c.value), "key"); !slices.Equal(got, c.want) {
+		if got := pluckColumn(t, handle.Model(&handleRow{}).Where("? = ?", enabled, c.value), "key"); !slices.Equal(got, c.want) {
 			t.Errorf("enabled = ?（绑定 %v）的行 = %v, want %v", c.value, got, c.want)
 		}
 	}
@@ -289,7 +289,7 @@ func TestLiveInsertFiveHundredRows(t *testing.T) {
 		ids[row.Id] = true
 	}
 	var keys []string
-	if err := handle.Model(&handleRow{}).Order("at").Pluck("key", &keys).Error; err != nil {
+	if err := handle.Model(&handleRow{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "at"}}).Pluck("key", &keys).Error; err != nil {
 		t.Fatalf("读回失败: %v", err)
 	}
 	if len(keys) != len(rows) || keys[0] != "k000" || keys[len(keys)-1] != fmt.Sprintf("k%03d", len(rows)-1) {
@@ -332,7 +332,8 @@ func lowerKeys(row map[string]any) map[string]any {
 // 时结构体里都是 0 且不报错，[]map 里是一行、COUNT 为 0、SUM 为空值。
 func TestLiveSumOverEmptySet(t *testing.T) {
 	handle := openLiveHandle(t, &handleRow{})
-	const selectText = "COUNT(*) AS cnt, SUM(amount) AS total"
+	const selectText = "COUNT(*) AS ?, SUM(?) AS ?"
+	cnt, amount, total := clause.Column{Name: "cnt"}, clause.Column{Name: "amount"}, clause.Column{Name: "total"}
 	type totals struct {
 		Cnt   int64
 		Total int64
@@ -340,11 +341,11 @@ func TestLiveSumOverEmptySet(t *testing.T) {
 	scanTotals := func(t *testing.T) (totals, []map[string]any) {
 		t.Helper()
 		var agg totals
-		if err := handle.Model(&handleRow{}).Select(selectText).Scan(&agg).Error; err != nil {
+		if err := handle.Model(&handleRow{}).Select(selectText, cnt, amount, total).Scan(&agg).Error; err != nil {
 			t.Fatalf("聚合扫进结构体失败: %v", err)
 		}
 		var rows []map[string]any
-		if err := handle.Model(&handleRow{}).Select(selectText).Scan(&rows).Error; err != nil {
+		if err := handle.Model(&handleRow{}).Select(selectText, cnt, amount, total).Scan(&rows).Error; err != nil {
 			t.Fatalf("聚合扫进 []map 失败: %v", err)
 		}
 		return agg, rows
@@ -377,7 +378,7 @@ func TestLiveSumOverEmptySet(t *testing.T) {
 	if total, ok := mapInt(row["total"]); ok {
 		t.Errorf("空集的 SUM 扫进 []map = %#v, want 空值", total)
 	}
-	if err := handle.Model(&handleRow{}).Select("COALESCE(SUM(amount), 0) AS total").Scan(&agg).Error; err != nil {
+	if err := handle.Model(&handleRow{}).Select("COALESCE(SUM(?), 0) AS ?", clause.Column{Name: "amount"}, clause.Column{Name: "total"}).Scan(&agg).Error; err != nil {
 		t.Fatalf("COALESCE 之后的聚合失败: %v", err)
 	}
 	if agg.Total != 0 {
@@ -385,7 +386,7 @@ func TestLiveSumOverEmptySet(t *testing.T) {
 	}
 }
 
-// TestLiveOrderByAggregateAlias ORDER BY 可以引用 SELECT 里的聚合别名，写在逗号分隔的多列排序里也行。
+// TestLiveOrderByAggregateAlias ORDER BY 可以引用 SELECT 里的聚合别名，与别的排序列各调用一次 Order。
 func TestLiveOrderByAggregateAlias(t *testing.T) {
 	handle := openLiveHandle(t, &handleRow{})
 	insertHandleRows(t, handle,
@@ -403,8 +404,9 @@ func TestLiveOrderByAggregateAlias(t *testing.T) {
 		Total int64
 	}
 	var got []perValue
-	if err := handle.Model(&handleRow{}).Select("at, COUNT(*) AS total").Group("at").
-		Order("total DESC, at ASC").Scan(&got).Error; err != nil {
+	if err := handle.Model(&handleRow{}).Select("?, COUNT(*) AS ?", clause.Column{Name: "at"}, clause.Column{Name: "total"}).Group("at").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "total"}, Desc: true}).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "at"}}).Scan(&got).Error; err != nil {
 		t.Fatalf("按聚合别名排序失败: %v", err)
 	}
 	if want := []perValue{{3, 3}, {1, 2}, {4, 2}, {2, 1}}; !slices.Equal(got, want) {
@@ -445,7 +447,7 @@ func TestLiveSoftDeleteUniqueIndex(t *testing.T) {
 	if err := insert(); err == nil || !dbstore.IsUniqueViolation(err) {
 		t.Fatalf("没有软删时重复的唯一键应报唯一键冲突，得到 %v", err)
 	}
-	if err := handle.Where("code = ?", "a").Delete(&softUniqueRow{}).Error; err != nil {
+	if err := handle.Where(clause.Eq{Column: clause.Column{Name: "code"}, Value: "a"}).Delete(&softUniqueRow{}).Error; err != nil {
 		t.Fatalf("软删失败: %v", err)
 	}
 
@@ -480,8 +482,8 @@ func assertTimeBucketOnHandle(t *testing.T, handle *dbstore.Handle) {
 			BucketStart int64
 		}
 		var got []bucketed
-		if err := handle.Model(&handleRow{}).Select("?, ? AS bucket_start", clause.Column{Name: "key"}, hourBucket(handle)).
-			Order("at").Scan(&got).Error; err != nil {
+		if err := handle.Model(&handleRow{}).Select("?, ? AS ?", clause.Column{Name: "key"}, hourBucket(handle), clause.Column{Name: "bucket_start"}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "at"}}).Scan(&got).Error; err != nil {
 			t.Fatalf("分桶查询失败: %v", err)
 		}
 		if want := []bucketed{{"k5", 0}, {"k1", 0}, {"k2", 3600}, {"k3", 3600}, {"k4", 7200}}; !slices.Equal(got, want) {
@@ -491,7 +493,7 @@ func assertTimeBucketOnHandle(t *testing.T, handle *dbstore.Handle) {
 
 	t.Run("小时桶进 GROUP BY 与 ORDER BY", func(t *testing.T) {
 		var got []handleBucket
-		if err := handle.Model(&handleRow{}).Select("? AS bucket_start, COUNT(*) AS total", hourBucket(handle)).
+		if err := handle.Model(&handleRow{}).Select("? AS ?, COUNT(*) AS ?", hourBucket(handle), clause.Column{Name: "bucket_start"}, clause.Column{Name: "total"}).
 			Group(hourBucket(handle)).Order(clause.OrderByColumn{Column: hourBucket(handle), Desc: true}).Scan(&got).Error; err != nil {
 			t.Fatalf("分桶统计失败: %v", err)
 		}
@@ -520,7 +522,7 @@ func assertTimeBucketOnHandle(t *testing.T, handle *dbstore.Handle) {
 			t.Helper()
 			bucket := handle.TimeBucket(clause.Column{Name: "at"}, day, offset)
 			var got []handleBucket
-			if err := handle.Model(&handleRow{}).Select("? AS bucket_start, COUNT(*) AS total", bucket).
+			if err := handle.Model(&handleRow{}).Select("? AS ?, COUNT(*) AS ?", bucket, clause.Column{Name: "bucket_start"}, clause.Column{Name: "total"}).
 				Group(bucket).Order(clause.OrderByColumn{Column: bucket}).Scan(&got).Error; err != nil {
 				t.Fatalf("按天分桶统计失败: %v", err)
 			}

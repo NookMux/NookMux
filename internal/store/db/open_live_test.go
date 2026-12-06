@@ -142,10 +142,10 @@ func TestLiveInitDBDebugWrap(t *testing.T) {
 			// 探针只出现在这一条查询里；日志内容不回显，它可能带着别处的连接信息。
 			const probe = "nookmux_debug_probe"
 			var one int
-			if err := dbstore.DB.Raw("SELECT 1 AS " + probe).Scan(&one).Error; err != nil || one != 1 {
+			if err := dbstore.DB.Raw("SELECT 1 AS ?", clause.Column{Name: probe}).Scan(&one).Error; err != nil || one != 1 {
 				t.Fatalf("探针查询失败: %d, %v", one, err)
 			}
-			if err := dbstore.LOG_DB.Raw("SELECT 1 AS " + probe).Scan(&one).Error; err != nil || one != 1 {
+			if err := dbstore.LOG_DB.Raw("SELECT 1 AS ?", clause.Column{Name: probe}).Scan(&one).Error; err != nil || one != 1 {
 				t.Fatalf("日志库上的探针查询失败: %d, %v", one, err)
 			}
 			if logged := strings.Contains(out.String(), probe); logged != enabled {

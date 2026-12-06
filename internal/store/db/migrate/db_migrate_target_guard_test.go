@@ -18,6 +18,7 @@ import (
 	passkeystore "github.com/NookMux/NookMux/internal/store/passkey"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -255,10 +256,10 @@ func TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	target := openTargetEmptyTestDB(t, "main", func(db *dbstore.Handle) error {
 		return db.AutoMigrate(&userstore.User{}, &logstore.Log{})
 	})
-	if err := target.Exec("CREATE TABLE unrelated_table (id integer primary key, note text)").Error; err != nil {
+	if err := target.Exec("CREATE TABLE ? (? integer primary key, ? text)", clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}, clause.Column{Name: "note"}).Error; err != nil {
 		t.Fatalf("建不属于本应用的表失败: %v", err)
 	}
-	if err := target.Exec("INSERT INTO unrelated_table (id, note) VALUES (1, 'keep')").Error; err != nil {
+	if err := target.Exec("INSERT INTO ? (?, ?) VALUES (1, 'keep')", clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}, clause.Column{Name: "note"}).Error; err != nil {
 		t.Fatalf("写入不属于本应用的表失败: %v", err)
 	}
 	seedGuardRows(t, target, &userstore.User{}, 3)
@@ -287,7 +288,7 @@ func TestReadyTargetMainDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 		t.Fatal("带 Force 时不属于本应用的表应保持不动，unrelated_table 已不在")
 	}
 	var note string
-	if err := target.Raw("SELECT note FROM unrelated_table WHERE id = 1").Scan(&note).Error; err != nil {
+	if err := target.Raw("SELECT ? FROM ? WHERE ? = 1", clause.Column{Name: "note"}, clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}).Scan(&note).Error; err != nil {
 		t.Fatalf("读取不属于本应用的表失败: %v", err)
 	}
 	if note != "keep" {
@@ -415,10 +416,10 @@ func TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 	ctx := context.Background()
 	mainDB := openFreshTargetMain(t, "main-of-log")
 	target := openTargetEmptyTestDB(t, "log", freshTargetLog(mainDB))
-	if err := target.Exec("CREATE TABLE unrelated_table (id integer primary key, note text)").Error; err != nil {
+	if err := target.Exec("CREATE TABLE ? (? integer primary key, ? text)", clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}, clause.Column{Name: "note"}).Error; err != nil {
 		t.Fatalf("建不属于本应用的表失败: %v", err)
 	}
-	if err := target.Exec("INSERT INTO unrelated_table (id, note) VALUES (1, 'keep')").Error; err != nil {
+	if err := target.Exec("INSERT INTO ? (?, ?) VALUES (1, 'keep')", clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}, clause.Column{Name: "note"}).Error; err != nil {
 		t.Fatalf("写入不属于本应用的表失败: %v", err)
 	}
 	seedGuardRows(t, target, &logstore.Log{}, 3)
@@ -440,7 +441,7 @@ func TestReadyTargetLogDBRejectsNonEmptyTargetBeforeDDL(t *testing.T) {
 		t.Errorf("带 Force 时就绪之后 logs 的行数 = %d，want 0", rows)
 	}
 	var note string
-	if err := target.Raw("SELECT note FROM unrelated_table WHERE id = 1").Scan(&note).Error; err != nil {
+	if err := target.Raw("SELECT ? FROM ? WHERE ? = 1", clause.Column{Name: "note"}, clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}).Scan(&note).Error; err != nil {
 		t.Fatalf("读取不属于本应用的表失败: %v", err)
 	}
 	if note != "keep" {

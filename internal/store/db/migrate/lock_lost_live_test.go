@@ -13,6 +13,7 @@ import (
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实库（MySQL）上验证迁移锁在迁移期间丢失之后立刻重启的行为（迁移设计的「持锁期间」一节）：
@@ -128,7 +129,7 @@ func TestLiveMySQLRestartRightAfterMigrationLockLost(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = blocker.Rollback().Error })
 	var firstID int
-	if err := blocker.Raw("SELECT id FROM " + lockProbeTable + " LIMIT 1").Scan(&firstID).Error; err != nil {
+	if err := blocker.Raw("SELECT ? FROM ? LIMIT 1", clause.Column{Name: "id"}, clause.Table{Name: lockProbeTable}).Scan(&firstID).Error; err != nil {
 		t.Fatalf("在事务里读表 %s 失败: %v", lockProbeTable, err)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // quotaRange 是清理用例的时间区间：起点对齐小时桶，跨两个小时桶。quotaBatchSize 是
@@ -94,8 +95,8 @@ func quotaRowsIn(t *testing.T, start, end int64) []usedatastore.QuotaData {
 	t.Helper()
 	var rows []usedatastore.QuotaData
 	require.NoError(t, dbstore.DB.Table("quota_data").
-		Where("created_at >= ? AND created_at <= ?", start, end).
-		Order("created_at, user_id").Find(&rows).Error)
+		Where("? >= ? AND ? <= ?", clause.Column{Name: "created_at"}, start, clause.Column{Name: "created_at"}, end).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).Order(clause.OrderByColumn{Column: clause.Column{Name: "user_id"}}).Find(&rows).Error)
 	return rows
 }
 
@@ -104,7 +105,7 @@ func countQuotaRowsOutside(t *testing.T, start, end int64) int64 {
 	t.Helper()
 	var outside int64
 	require.NoError(t, dbstore.DB.Table("quota_data").
-		Where("created_at < ? OR created_at > ?", start, end).Count(&outside).Error)
+		Where("? < ? OR ? > ?", clause.Column{Name: "created_at"}, start, clause.Column{Name: "created_at"}, end).Count(&outside).Error)
 	return outside
 }
 
@@ -327,7 +328,7 @@ func assertCachedCounts(t *testing.T, count, quota, tokenUsed, failCount int) {
 func quotaRowsOf(t *testing.T, userId int) []usedatastore.QuotaData {
 	t.Helper()
 	var rows []usedatastore.QuotaData
-	require.NoError(t, dbstore.DB.Table("quota_data").Where("user_id = ?", userId).Order("created_at").Find(&rows).Error)
+	require.NoError(t, dbstore.DB.Table("quota_data").Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Order("created_at").Find(&rows).Error)
 	return rows
 }
 

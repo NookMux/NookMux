@@ -10,6 +10,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 )
 
 // TestLiveBatchSetChannelTagKeepsAbilitiesInStep 批量设置渠道标签后，提交到库里的渠道能力行的
@@ -147,7 +148,7 @@ func databaseTagOrder(t *testing.T, first string, second string) []string {
 
 	pair := []string{first, second}
 	var ordered []string
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("tag IN ?", pair).Order("tag asc").
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("? IN ?", clause.Column{Name: "tag"}, pair).Order(clause.OrderByColumn{Column: clause.Column{Name: "tag"}}).
 		Pluck("tag", &ordered).Error; err != nil {
 		t.Fatalf("按标签名排序读取标签 %q 失败: %v", pair, err)
 	}

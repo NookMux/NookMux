@@ -8,6 +8,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"testing"
 )
 
@@ -283,7 +284,7 @@ func TestLogQuotaDataSeparatesPlatforms(t *testing.T) {
 	}
 
 	var rows []usedatastore.QuotaData
-	if err := dbstore.DB.Table("quota_data").Order("platform asc").Find(&rows).Error; err != nil {
+	if err := dbstore.DB.Table("quota_data").Order(clause.OrderByColumn{Column: clause.Column{Name: "platform"}}).Find(&rows).Error; err != nil {
 		t.Fatalf("query quota_data: %v", err)
 	}
 	if len(rows) != 2 {
@@ -302,14 +303,14 @@ func TestLogQuotaDataSeparatesPlatforms(t *testing.T) {
 		t.Fatalf("SaveQuotaDataCache error: %v", err)
 	}
 	var unidentified usedatastore.QuotaData
-	if err := dbstore.DB.Table("quota_data").Where("platform = ''").First(&unidentified).Error; err != nil {
+	if err := dbstore.DB.Table("quota_data").Where("? = ''", clause.Column{Name: "platform"}).First(&unidentified).Error; err != nil {
 		t.Fatalf("query unidentified row: %v", err)
 	}
 	if unidentified.Quota != 150 {
 		t.Fatalf("unidentified quota = %d, want 150", unidentified.Quota)
 	}
 	var claudeCode usedatastore.QuotaData
-	if err := dbstore.DB.Table("quota_data").Where("platform = ?", "claude-code").First(&claudeCode).Error; err != nil {
+	if err := dbstore.DB.Table("quota_data").Where(clause.Eq{Column: clause.Column{Name: "platform"}, Value: "claude-code"}).First(&claudeCode).Error; err != nil {
 		t.Fatalf("query claude-code row: %v", err)
 	}
 	if claudeCode.Quota != 500 {
@@ -383,7 +384,7 @@ func TestRecalculateQuotaDataSeparatesPlatformsAndHours(t *testing.T) {
 	}
 
 	var rows []*usedatastore.QuotaData
-	if err := dbstore.DB.Table("quota_data").Order("platform asc, created_at asc").Find(&rows).Error; err != nil {
+	if err := dbstore.DB.Table("quota_data").Order(clause.OrderByColumn{Column: clause.Column{Name: "platform"}}).Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).Find(&rows).Error; err != nil {
 		t.Fatalf("query quota_data: %v", err)
 	}
 	if len(rows) != 3 {
@@ -438,7 +439,7 @@ func TestDeleteQuotaDataInRange(t *testing.T) {
 	}
 
 	var remaining []*usedatastore.QuotaData
-	if err := dbstore.DB.Table("quota_data").Order("created_at asc").Find(&remaining).Error; err != nil {
+	if err := dbstore.DB.Table("quota_data").Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).Find(&remaining).Error; err != nil {
 		t.Fatalf("query remaining: %v", err)
 	}
 	if len(remaining) != 1 || remaining[0].CreatedAt != 3000 {

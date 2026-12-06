@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // liveTicketUserID 是排序、Unscoped 与上下文取消用例划定的工单归属，与别的用例的数据互不相干。
@@ -35,12 +36,12 @@ func liveTicketRows(prefix string, count int) []map[string]any {
 // liveTicketTitles 返回用例工单的标题，按标题升序；includeDeleted 为真时连软删的行一起取。
 func liveTicketTitles(t *testing.T, includeDeleted bool) []string {
 	t.Helper()
-	query := dbstore.DB.Model(&ticketstore.Ticket{}).Where("user_id = ?", liveTicketUserID)
+	query := dbstore.DB.Model(&ticketstore.Ticket{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: liveTicketUserID})
 	if includeDeleted {
 		query = query.Unscoped()
 	}
 	var titles []string
-	if err := query.Order("title").Pluck("title", &titles).Error; err != nil {
+	if err := query.Order(clause.OrderByColumn{Column: clause.Column{Name: "title"}}).Pluck("title", &titles).Error; err != nil {
 		t.Fatalf("读回工单标题失败: %v", err)
 	}
 	return titles
@@ -61,7 +62,7 @@ func titlesLike(prefix string, count int) []string {
 func TestLiveDeleteBatchOrderUnscopedAndCancel(t *testing.T) {
 	bootBatchDeleteStore(t)
 	scope := func() *dbstore.Handle {
-		return dbstore.DB.Model(&ticketstore.Ticket{}).Where("user_id = ?", liveTicketUserID)
+		return dbstore.DB.Model(&ticketstore.Ticket{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: liveTicketUserID})
 	}
 	// 每个用例从干净的用例数据开始：连前面用例软删的行一起清掉。
 	reset := func(t *testing.T) {
@@ -74,13 +75,13 @@ func TestLiveDeleteBatchOrderUnscopedAndCancel(t *testing.T) {
 	t.Run("Order 决定删哪一批", func(t *testing.T) {
 		reset(t)
 		storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("ord", 7))
-		if deleted, err := scope().Order("created_at desc").DeleteBatch(3); err != nil || deleted != 3 {
+		if deleted, err := scope().Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}, Desc: true}).DeleteBatch(3); err != nil || deleted != 3 {
 			t.Fatalf("按 created_at 降序删一批：%d 行, %v, want 3, nil", deleted, err)
 		}
 		if got, want := liveTicketTitles(t, false), titlesLike("ord", 4); !slices.Equal(got, want) {
 			t.Errorf("按 created_at 降序删一批之后 = %v, want %v（created_at 最大的三行被删）", got, want)
 		}
-		if deleted, err := scope().Order("created_at asc").DeleteBatch(2); err != nil || deleted != 2 {
+		if deleted, err := scope().Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).DeleteBatch(2); err != nil || deleted != 2 {
 			t.Fatalf("按 created_at 升序删一批：%d 行, %v, want 2, nil", deleted, err)
 		}
 		if got, want := liveTicketTitles(t, false), []string{"ord-2", "ord-3"}; !slices.Equal(got, want) {
@@ -91,7 +92,7 @@ func TestLiveDeleteBatchOrderUnscopedAndCancel(t *testing.T) {
 	t.Run("Unscoped 连软删的行一起硬删", func(t *testing.T) {
 		reset(t)
 		storetest.InsertRows(t, dbstore.DB, &ticketstore.Ticket{}, liveTicketRows("soft", 6))
-		if err := scope().Where("created_at < ?", 2).Delete(&ticketstore.Ticket{}).Error; err != nil {
+		if err := scope().Where("? < ?", clause.Column{Name: "created_at"}, 2).Delete(&ticketstore.Ticket{}).Error; err != nil {
 			t.Fatalf("预先软删两行失败: %v", err)
 		}
 
@@ -135,7 +136,7 @@ func TestLiveDeleteBatchOrderUnscopedAndCancel(t *testing.T) {
 		})
 
 		deleted, err := dbstore.DB.WithContext(ctx).Model(&ticketstore.Ticket{}).
-			Where("user_id = ?", liveTicketUserID).DeleteInBatches(2)
+			Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: liveTicketUserID}).DeleteInBatches(2)
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("上下文取消之后的错误 = (%T) %v, want context.Canceled", err, err)
 		}

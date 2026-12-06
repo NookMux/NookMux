@@ -9,6 +9,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // errNoPool 表示测试用的连接池不提供连接池。
@@ -85,7 +86,7 @@ func TestConnPoolAliasIsGormConnPool(t *testing.T) {
 		if err := tx.Connection(func(*gorm.DB) error { called = true; return nil }); !errors.Is(err, errNoPool) || called {
 			t.Errorf("Transaction 回调里的句柄上的 Connection = %v（函数被执行 = %v）, want errNoPool、函数不执行", err, called)
 		}
-		return tx.Exec("CREATE TABLE alias_rows (id INTEGER PRIMARY KEY)").Error
+		return tx.Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY)", clause.Table{Name: "alias_rows"}, clause.Column{Name: "id"}).Error
 	})
 	if err != nil {
 		t.Fatalf("句柄上的 Transaction 失败: %v", err)

@@ -7,6 +7,7 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
+	"gorm.io/gorm/clause"
 )
 
 // reloadedDescription 是并发用例写进库里的模型描述。重新加载之后定价缓存里 meta-model 的描述
@@ -27,7 +28,7 @@ func TestPricingCacheConcurrentReadAndReload(t *testing.T) {
 	// seedPricingStore 的渠道让 meta-model 支持的端点类型数，以及全局端点映射里的端点数。
 	wantModelEndpoints := len(GetModelSupportEndpointTypes("meta-model"))
 	wantEndpointInfos := len(GetSupportedEndpointMap())
-	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("model_name = ?", "meta-model").
+	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: "meta-model"}).
 		Update("description", reloadedDescription).Error; err != nil {
 		t.Fatalf("更新模型描述失败: %v", err)
 	}

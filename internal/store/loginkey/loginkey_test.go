@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // activeSlot 是登录密码加密密钥的活跃槽位。
@@ -33,7 +34,7 @@ func storedLoginKeys(t *testing.T) []loginkeystore.LoginEncryptionKey {
 func clearLoginKeys(t *testing.T) {
 	t.Helper()
 
-	if err := dbstore.DB.Where("id > ?", 0).Delete(&loginkeystore.LoginEncryptionKey{}).Error; err != nil {
+	if err := dbstore.DB.Where("? > ?", clause.Column{Name: "id"}, 0).Delete(&loginkeystore.LoginEncryptionKey{}).Error; err != nil {
 		t.Fatalf("清空密钥表失败: %v", err)
 	}
 }

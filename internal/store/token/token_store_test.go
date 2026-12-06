@@ -40,7 +40,7 @@ func seedOwnedTokens(t *testing.T, userID int, keyPrefix string, count int) []in
 	})
 	require.NoError(t, err, "写入用户的令牌")
 	var ids []int
-	require.NoError(t, dbstore.DB.Model(&tokenstore.Token{}).Where("user_id = ?", userID).Order("id").Pluck("id", &ids).Error,
+	require.NoError(t, dbstore.DB.Model(&tokenstore.Token{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("id", &ids).Error,
 		"读回用户的令牌主键")
 	require.Len(t, ids, count, "用户的令牌数")
 	return ids
@@ -51,7 +51,7 @@ func ownerTokenCount(t *testing.T, userID int) int64 {
 	t.Helper()
 
 	var count int64
-	require.NoError(t, dbstore.DB.Model(&tokenstore.Token{}).Where("user_id = ?", userID).Count(&count).Error, "统计用户的令牌数")
+	require.NoError(t, dbstore.DB.Model(&tokenstore.Token{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Count(&count).Error, "统计用户的令牌数")
 	return count
 }
 
@@ -64,8 +64,8 @@ func assertBatchDeleteTokensSplitsLongIdLists(t *testing.T, failSecondDelete fun
 	seedSearchUser(t, "批量删除-属主")
 	seedSearchUser(t, "批量删除-他人")
 	var ownerIDs, otherIDs []int
-	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where("username = ?", "批量删除-属主").Pluck("id", &ownerIDs).Error, "读回属主的主键")
-	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where("username = ?", "批量删除-他人").Pluck("id", &otherIDs).Error, "读回他人的主键")
+	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: "批量删除-属主"}).Pluck("id", &ownerIDs).Error, "读回属主的主键")
+	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: "批量删除-他人"}).Pluck("id", &otherIDs).Error, "读回他人的主键")
 	require.Len(t, ownerIDs, 1, "属主的主键")
 	require.Len(t, otherIDs, 1, "他人的主键")
 	owner, other := ownerIDs[0], otherIDs[0]
@@ -138,7 +138,7 @@ func assertTokenUpdateWritesZeroValues(t *testing.T) {
 	require.NoError(t, token.Update(), "更新令牌")
 
 	var saved tokenstore.Token
-	require.NoError(t, dbstore.DB.Where("id = ?", token.Id).First(&saved).Error, "读回更新后的令牌")
+	require.NoError(t, dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: token.Id}).First(&saved).Error, "读回更新后的令牌")
 	assert.Empty(t, saved.Name, "零值一并写入：名称")
 	assert.Zero(t, saved.RemainQuota, "零值一并写入：剩余额度")
 	assert.Empty(t, saved.Group, "零值一并写入：分组")

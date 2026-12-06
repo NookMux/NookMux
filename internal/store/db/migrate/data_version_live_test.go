@@ -289,7 +289,7 @@ func seedLiveDataVersionRows(t *testing.T) {
 	}
 	insertWithIDs(t, dbstore.LOG_DB, "logs", func(h *dbstore.Handle) error { return h.InsertBatches(&logs) })
 	// 快照为 NULL 的日志行同样回填。
-	if err := dbstore.LOG_DB.Exec("UPDATE logs SET channel_name = NULL WHERE id = ? OR id = ?", 2, liveSecondRangeStart+1).Error; err != nil {
+	if err := dbstore.LOG_DB.Exec("UPDATE ? SET ? = NULL WHERE ? = ? OR ? = ?", clause.Table{Name: "logs"}, clause.Column{Name: "channel_name"}, clause.Column{Name: "id"}, 2, clause.Column{Name: "id"}, liveSecondRangeStart+1).Error; err != nil {
 		t.Fatalf("把两条日志的渠道名快照置为 NULL 失败: %v", err)
 	}
 }
@@ -306,13 +306,13 @@ func insertWithIDs(t *testing.T, handle *dbstore.Handle, table string, insert fu
 		return
 	}
 	err := handle.Transaction(func(tx *dbstore.Handle) error {
-		if err := tx.Exec("SET IDENTITY_INSERT " + table + " ON").Error; err != nil {
+		if err := tx.Exec("SET IDENTITY_INSERT ? ON", clause.Table{Name: table}).Error; err != nil {
 			return err
 		}
 		if err := insert(tx); err != nil {
 			return err
 		}
-		return tx.Exec("SET IDENTITY_INSERT " + table + " OFF").Error
+		return tx.Exec("SET IDENTITY_INSERT ? OFF", clause.Table{Name: table}).Error
 	})
 	if err != nil {
 		t.Fatalf("写入表 %s 失败: %v", table, err)
@@ -335,7 +335,7 @@ func assertLiveDataVersionRowsProcessed(t *testing.T) {
 	t.Helper()
 
 	// pending 统计 handle 上 model 对应的表里满足条件的行数。
-	pending := func(handle *dbstore.Handle, model any, query string, args ...any) int64 {
+	pending := func(handle *dbstore.Handle, model any, query any, args ...any) int64 {
 		t.Helper()
 		var n int64
 		if err := handle.Model(model).Where(query, args...).Count(&n).Error; err != nil {
@@ -348,7 +348,7 @@ func assertLiveDataVersionRowsProcessed(t *testing.T) {
 		Id    int
 		Email sql.NullString
 	}
-	if err := dbstore.DB.Model(&userstore.User{}).Select("id, email").Order("id").Find(&emails).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Select("?, ?", clause.Column{Name: "id"}, clause.Column{Name: "email"}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&emails).Error; err != nil {
 		t.Fatalf("读回邮箱失败: %v", err)
 	}
 	if len(emails) != 2*liveSecondRangeRows {
@@ -364,7 +364,7 @@ func assertLiveDataVersionRowsProcessed(t *testing.T) {
 		Key string
 	}
 	// key 是保留字列，经 clause.Column 交由主库句柄的方言引用。
-	if err := dbstore.DB.Model(&tokenstore.Token{}).Select("id, ?", clause.Column{Name: "key"}).Order("id").Find(&tokens).Error; err != nil {
+	if err := dbstore.DB.Model(&tokenstore.Token{}).Select("?, ?", clause.Column{Name: "id"}, clause.Column{Name: "key"}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&tokens).Error; err != nil {
 		t.Fatalf("读回令牌 key 失败: %v", err)
 	}
 	if len(tokens) != 2*liveSecondRangeRows {
@@ -375,22 +375,22 @@ func assertLiveDataVersionRowsProcessed(t *testing.T) {
 			t.Errorf("令牌 %d 的 key = %q, want 带默认前缀", row.Id, row.Key)
 		}
 	}
-	if n := pending(dbstore.DB, &userstore.User{}, "setting LIKE ?", "%sidebar_modules%"); n != 0 {
+	if n := pending(dbstore.DB, &userstore.User{}, "? LIKE ?", clause.Column{Name: "setting"}, "%sidebar_modules%"); n != 0 {
 		t.Errorf("setting 里仍带着 sidebar_modules 的用户 = %d 个, want 0 个", n)
 	}
-	if n := pending(dbstore.DB, &channelstore.Channel{}, "settings LIKE ?", "%\"image_auto_convert_to_url\":%"); n != 0 {
+	if n := pending(dbstore.DB, &channelstore.Channel{}, "? LIKE ?", clause.Column{Name: "settings"}, "%\"image_auto_convert_to_url\":%"); n != 0 {
 		t.Errorf("settings 里仍带着旧开关的渠道 = %d 个, want 0 个", n)
 	}
 
 	logs := dbstore.LOG_DB
-	if n := pending(logs, &logstore.Log{}, "other LIKE ?", "%x_title%"); n != 0 {
+	if n := pending(logs, &logstore.Log{}, "? LIKE ?", clause.Column{Name: "other"}, "%x_title%"); n != 0 {
 		t.Errorf("Other 里仍带着客户端请求头的日志 = %d 条, want 0 条", n)
 	}
-	if n := pending(logs, &logstore.Log{}, "ua <> '' AND platform = ''"); n != 0 {
+	if n := pending(logs, &logstore.Log{}, "? <> '' AND ? = ''", clause.Column{Name: "ua"}, clause.Column{Name: "platform"}); n != 0 {
 		t.Errorf("带着客户端请求头而 platform 仍为空的日志 = %d 条, want 0 条", n)
 	}
 	for _, channelID := range liveLogChannelIDs[:2] {
-		if n := pending(logs, &logstore.Log{}, "channel_id = ? AND (channel_name = '' OR channel_name IS NULL)", channelID); n != 0 {
+		if n := pending(logs, &logstore.Log{}, "? = ? AND (? = '' OR ? IS NULL)", clause.Column{Name: "channel_id"}, channelID, clause.Column{Name: "channel_name"}, clause.Column{Name: "channel_name"}); n != 0 {
 			t.Errorf("渠道 %d 名下渠道名快照仍为空的日志 = %d 条, want 0 条", channelID, n)
 		}
 	}
@@ -400,7 +400,7 @@ func assertLiveDataVersionRowsProcessed(t *testing.T) {
 			deleted++
 		}
 	}
-	if got := pending(logs, &logstore.Log{}, "channel_id = ? AND (channel_name = '' OR channel_name IS NULL)", liveLogChannelIDs[2]); got != deleted {
+	if got := pending(logs, &logstore.Log{}, "? = ? AND (? = '' OR ? IS NULL)", clause.Column{Name: "channel_id"}, liveLogChannelIDs[2], clause.Column{Name: "channel_name"}, clause.Column{Name: "channel_name"}); got != deleted {
 		t.Errorf("没有对应渠道的日志行里快照为空的 = %d 条, want %d 条", got, deleted)
 	}
 }

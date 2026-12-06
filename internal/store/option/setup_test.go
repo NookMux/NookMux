@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 	"sync"
 	"testing"
@@ -92,7 +93,7 @@ func TestInitializeSetupConcurrentInstancesCreateSingleRoot(t *testing.T) {
 
 	// 只有一个 root 用户
 	var rootCount int64
-	if err := dbstore.DB.Model(&userstore.User{}).Where("role = ?", common.RoleRootUser).Count(&rootCount).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "role"}, Value: common.RoleRootUser}).Count(&rootCount).Error; err != nil {
 		t.Fatalf("count root users: %v", err)
 	}
 	if rootCount != 1 {

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // loadStoredUser 读回未软删除的用户 userID，用户不存在时判测试失败。
@@ -233,7 +234,7 @@ func assertOAuthBindingWrites(t *testing.T) {
 		assert.ErrorIs(t, err, testsupport.FaultError, "邀请码赠送写不进库")
 
 		var newcomers int64
-		require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where("username = ?", user.Username).Count(&newcomers).Error,
+		require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: user.Username}).Count(&newcomers).Error,
 			"统计回滚后的建号")
 		assert.Zero(t, newcomers, "回滚后没有新用户")
 		inviter := loadStoredUser(t, inviterID)

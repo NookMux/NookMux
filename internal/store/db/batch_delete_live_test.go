@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // batchRange 是分批删除用例划定的 bucket_start 区间；batchSize 是每条语句最多删除的行数。
@@ -61,14 +62,14 @@ func bucketStarts(t *testing.T, model string) []int64 {
 	t.Helper()
 	var starts []int64
 	require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).
-		Where("model_name = ?", model).Order("bucket_start").Pluck("bucket_start", &starts).Error)
+		Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: model}).Order(clause.OrderByColumn{Column: clause.Column{Name: "bucket_start"}}).Pluck("bucket_start", &starts).Error)
 	return starts
 }
 
 // bucketScope 返回圈定 model 在 [start, end] 内各桶的查询；连接（事务句柄）随 handle 传入。
 func bucketScope(handle *dbstore.Handle, model string, start, end int64) *dbstore.Handle {
 	return handle.Model(&perfmetricsstore.PerfMetric{}).
-		Where("model_name = ? AND bucket_start >= ? AND bucket_start <= ?", model, start, end)
+		Where("? = ? AND ? >= ? AND ? <= ?", clause.Column{Name: "model_name"}, model, clause.Column{Name: "bucket_start"}, start, clause.Column{Name: "bucket_start"}, end)
 }
 
 // TestLiveDeleteInBatches 验证按主键分批删除在当前库上的行为：循环到范围内清空时
@@ -98,7 +99,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 		const model = "live-one-batch"
 		storetest.InsertRows(t, dbstore.DB, &perfmetricsstore.PerfMetric{}, bucketRows(model, batchRangeStart, 250))
 
-		deleted, err := bucketScope(dbstore.DB, model, batchRangeStart, batchRangeEnd).Order("bucket_start asc").DeleteBatch(batchSize)
+		deleted, err := bucketScope(dbstore.DB, model, batchRangeStart, batchRangeEnd).Order(clause.OrderByColumn{Column: clause.Column{Name: "bucket_start"}}).DeleteBatch(batchSize)
 		require.NoError(t, err)
 		assert.Equal(t, int64(100), deleted)
 		assert.Equal(t, []int64{100}, rows.Take(), "只发一条删除语句")
@@ -120,8 +121,8 @@ func TestLiveDeleteInBatches(t *testing.T) {
 
 		// 各批都落在这个事务里：事务内已经看不到这些行，事务外的连接仍然看得到。
 		var inTransaction, outside int64
-		require.NoError(t, tx.Model(&perfmetricsstore.PerfMetric{}).Where("model_name = ?", model).Count(&inTransaction).Error)
-		require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).Where("model_name = ?", model).Count(&outside).Error)
+		require.NoError(t, tx.Model(&perfmetricsstore.PerfMetric{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: model}).Count(&inTransaction).Error)
+		require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: model}).Count(&outside).Error)
 		assert.Zero(t, inTransaction)
 		assert.Equal(t, int64(250), outside)
 
@@ -136,7 +137,7 @@ func TestLiveDeleteInBatches(t *testing.T) {
 			{"group": "vip", "model": "live-a", "channel_id": 2, "enabled": true},
 		})
 
-		_, err := dbstore.DB.Model(&channelstore.Ability{}).Where("channel_id = ?", 1).DeleteInBatches(batchSize)
+		_, err := dbstore.DB.Model(&channelstore.Ability{}).Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: 1}).DeleteInBatches(batchSize)
 		require.ErrorContains(t, err, "模型 Ability 的主键有 3 列")
 
 		var remaining int64
@@ -233,12 +234,12 @@ func TestLiveDeleteInBatchesWithStringKeys(t *testing.T) {
 	rows := storetest.RecordStatementRows(t, dbstore.DB, "stored_media")
 
 	const keyBatchSize = 3
-	deleted, err := dbstore.DB.Model(&storedmediastore.StoredMedia{}).Where("media_type = ?", image).DeleteInBatches(keyBatchSize)
+	deleted, err := dbstore.DB.Model(&storedmediastore.StoredMedia{}).Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: image}).DeleteInBatches(keyBatchSize)
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(keys)), deleted, "条件命中的图片全部删除")
 	assert.Equal(t, []int64{3, 3, 3, 1}, rows.Take(), "每条语句最多删除 keyBatchSize 行")
 
 	var remaining []string
-	require.NoError(t, dbstore.DB.Model(&storedmediastore.StoredMedia{}).Order("id").Pluck("id", &remaining).Error)
+	require.NoError(t, dbstore.DB.Model(&storedmediastore.StoredMedia{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("id", &remaining).Error)
 	assert.Equal(t, []string{"live-中文-视频"}, remaining, "其它类型的媒体不受影响")
 }

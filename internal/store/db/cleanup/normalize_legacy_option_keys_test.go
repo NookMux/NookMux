@@ -21,7 +21,7 @@ func openCaseInsensitiveOptionsTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
 	handle := openOptionsTestDB(t, false)
-	if err := handle.Exec("CREATE TABLE `options` (`key` text COLLATE NOCASE PRIMARY KEY, `value` text)").Error; err != nil {
+	if err := handle.Exec("CREATE TABLE ? (? text COLLATE NOCASE PRIMARY KEY, ? text)", clause.Table{Name: "options"}, clause.Column{Name: "key"}, clause.Column{Name: "value"}).Error; err != nil {
 		t.Fatalf("建出不区分 key 大小写的 options 表失败: %v", err)
 	}
 	return handle

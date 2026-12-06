@@ -16,6 +16,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实库上验证数据版本经启动路径由执行器执行（TestLiveDataVersionsRunOnceOnStartup），以及数据版本执行到
@@ -80,7 +81,7 @@ func seedStartupDataVersionWork(t *testing.T, main, logs *dbstore.Handle) startu
 		t.Fatalf("写入渠道失败: %v", err)
 	}
 	var channelIDs []int
-	if err := main.Model(&channelstore.Channel{}).Where("name = ?", startupChannelName).Pluck("id", &channelIDs).Error; err != nil {
+	if err := main.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: startupChannelName}).Pluck("id", &channelIDs).Error; err != nil {
 		t.Fatalf("读回渠道 %s 的主键失败: %v", startupChannelName, err)
 	}
 	if len(channelIDs) != 1 {

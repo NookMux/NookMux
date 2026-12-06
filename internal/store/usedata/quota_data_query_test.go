@@ -7,6 +7,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
+	"gorm.io/gorm/clause"
 )
 
 // quotaDataHour 是准备数据所在的整点；各查询的区间是它开始的一个小时。
@@ -112,7 +113,7 @@ func TestRecalculateQuotaDataAggregatesLogsInRange(t *testing.T) {
 		t.Fatalf("从日志重新聚合用量失败: %v", err)
 	}
 	var rows []*usedatastore.QuotaData
-	if err := dbstore.DB.Where("created_at >= ? AND created_at <= ?", start, end).Find(&rows).Error; err != nil {
+	if err := dbstore.DB.Where("? >= ? AND ? <= ?", clause.Column{Name: "created_at"}, start, clause.Column{Name: "created_at"}, end).Find(&rows).Error; err != nil {
 		t.Fatalf("读回重新聚合的用量失败: %v", err)
 	}
 	if len(rows) != 1 {

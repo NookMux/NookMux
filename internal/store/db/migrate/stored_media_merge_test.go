@@ -6,6 +6,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/store/stored_media"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func createLegacyStoredMediaTable(t *testing.T, db *gorm.DB, table string, rows int, seed string) {
@@ -36,7 +37,7 @@ func createLegacyStoredMediaTable(t *testing.T, db *gorm.DB, table string, rows 
 func countStoredMediaByType(t *testing.T, db *gorm.DB, mediaType string) int64 {
 	t.Helper()
 	var cnt int64
-	if err := db.Model(&storedmediastore.StoredMedia{}).Where("media_type = ?", mediaType).Count(&cnt).Error; err != nil {
+	if err := db.Model(&storedmediastore.StoredMedia{}).Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: mediaType}).Count(&cnt).Error; err != nil {
 		t.Fatalf("count stored_media %s: %v", mediaType, err)
 	}
 	return cnt
@@ -66,14 +67,14 @@ func TestMergeLegacyStoredMediaTables_MergesBothLegacyTables(t *testing.T) {
 
 	// 数据内容随行迁移，不被清空或改写。
 	var m storedmediastore.StoredMedia
-	if err := db.Where("id = ?", "img-id-0000").First(&m).Error; err != nil {
+	if err := db.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: "img-id-0000"}).First(&m).Error; err != nil {
 		t.Fatalf("load migrated image row: %v", err)
 	}
 	if m.MediaType != storedmediastore.MediaTypeImage || string(m.Data) != "img-bytes-0" || m.Sha256 != "img-sha-0000" {
 		t.Fatalf("migrated row content mismatch: %+v", m)
 	}
 	var v storedmediastore.StoredMedia
-	if err := db.Where("id = ?", "vid-id-0002").First(&v).Error; err != nil {
+	if err := db.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: "vid-id-0002"}).First(&v).Error; err != nil {
 		t.Fatalf("load migrated video row: %v", err)
 	}
 	if v.MediaType != storedmediastore.MediaTypeVideo || string(v.Data) != "vid-bytes-2" {

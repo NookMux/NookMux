@@ -11,6 +11,7 @@ import (
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // TestLiveIsUniqueViolation 在当前库上真实制造唯一键冲突、主键冲突与其它错误，验证
@@ -48,7 +49,7 @@ func TestLiveIsUniqueViolation(t *testing.T) {
 	require.Error(t, notNullErr, "非空列写入 NULL 必须被数据库拒绝")
 	assert.False(t, dbstore.IsUniqueViolation(notNullErr), "非空约束冲突不应判定为唯一键冲突: (%T) %v", notNullErr, notNullErr)
 
-	missingTableErr := dbstore.DB.Exec("SELECT * FROM live_test_no_such_table").Error
+	missingTableErr := dbstore.DB.Exec("SELECT * FROM ?", clause.Table{Name: "live_test_no_such_table"}).Error
 	require.Error(t, missingTableErr, "访问不存在的表必须报错")
 	assert.False(t, dbstore.IsUniqueViolation(missingTableErr), "表不存在不应判定为唯一键冲突: (%T) %v", missingTableErr, missingTableErr)
 
@@ -62,11 +63,11 @@ func TestLiveIsUniqueViolationIgnoresCheckConstraint(t *testing.T) {
 	bootBatchDeleteStore(t)
 
 	const table = "live_test_unique_violation_check"
-	require.NoError(t, dbstore.DB.Exec("CREATE TABLE "+table+" (v INTEGER CHECK (v > 0))").Error)
-	t.Cleanup(func() { _ = dbstore.DB.Exec("DROP TABLE " + table).Error })
+	require.NoError(t, dbstore.DB.Exec("CREATE TABLE ? (? INTEGER CHECK (? > 0))", clause.Table{Name: table}, clause.Column{Name: "v"}, clause.Column{Name: "v"}).Error)
+	t.Cleanup(func() { _ = dbstore.DB.Exec("DROP TABLE ?", clause.Table{Name: table}).Error })
 
-	require.NoError(t, dbstore.DB.Exec("INSERT INTO "+table+" (v) VALUES (1)").Error)
-	checkErr := dbstore.DB.Exec("INSERT INTO " + table + " (v) VALUES (-1)").Error
+	require.NoError(t, dbstore.DB.Exec("INSERT INTO ? (?) VALUES (1)", clause.Table{Name: table}, clause.Column{Name: "v"}).Error)
+	checkErr := dbstore.DB.Exec("INSERT INTO ? (?) VALUES (-1)", clause.Table{Name: table}, clause.Column{Name: "v"}).Error
 	require.Error(t, checkErr, "违反检查约束的写入必须被数据库拒绝")
 	assert.False(t, dbstore.IsUniqueViolation(checkErr), "检查约束冲突不应判定为唯一键冲突: (%T) %v", checkErr, checkErr)
 }

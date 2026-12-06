@@ -11,6 +11,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -52,13 +53,18 @@ func openLegacyUniqueProbeTestDB(t *testing.T) *gorm.DB {
 	if err := handle.AutoMigrate(&legacyUniqueProbeRow{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-	for _, stmt := range []string{
-		`CREATE UNIQUE INDEX uni_legacy_unique_probe_rows_name ON legacy_unique_probe_rows (name)`,
-		`CREATE INDEX idx_legacy_unique_probe_name ON legacy_unique_probe_rows (name)`,
-		`CREATE INDEX idx_legacy_unique_probe_keep ON legacy_unique_probe_rows (name)`,
-		`CREATE INDEX idx_legacy_unique_probe_id ON legacy_unique_probe_rows (id)`,
+	table := clause.Table{Name: legacyUniqueProbeRow{}.TableName()}
+	name, id := clause.Column{Name: "name"}, clause.Column{Name: "id"}
+	for _, stmt := range []struct {
+		sql  string
+		vars []any
+	}{
+		{"CREATE UNIQUE INDEX ? ON ? (?)", []any{clause.Column{Name: legacyUniqueProbeUniqueIndex}, table, name}},
+		{"CREATE INDEX ? ON ? (?)", []any{clause.Column{Name: legacyUniqueProbePlainIndex}, table, name}},
+		{"CREATE INDEX ? ON ? (?)", []any{clause.Column{Name: legacyUniqueProbeKeepIndex}, table, name}},
+		{"CREATE INDEX ? ON ? (?)", []any{clause.Column{Name: legacyUniqueProbeOtherIndex}, table, id}},
 	} {
-		if err := handle.Exec(stmt).Error; err != nil {
+		if err := handle.Exec(stmt.sql, stmt.vars...).Error; err != nil {
 			t.Fatalf("建索引失败: %v", err)
 		}
 	}

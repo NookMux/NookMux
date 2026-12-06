@@ -48,7 +48,7 @@ func setupEmailNormalizeTestDB(t *testing.T) *gorm.DB {
 func userEmailOf(t *testing.T, username string) *string {
 	t.Helper()
 	rows, err := dbstore.DB.Unscoped().Model(&userstore.User{}).Select("email").
-		Where("username = ?", username).Rows()
+		Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Rows()
 	if err != nil {
 		t.Fatalf("读回用户 %s 的邮箱失败: %v", username, err)
 	}
@@ -105,7 +105,7 @@ func TestNormalizeUserEmails(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("写入用户失败: %v", err)
 	}
-	if err := dbstore.DB.Where("username = ?", "deleted").Delete(&userstore.User{}).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: "deleted"}).Delete(&userstore.User{}).Error; err != nil {
 		t.Fatalf("软删用户失败: %v", err)
 	}
 

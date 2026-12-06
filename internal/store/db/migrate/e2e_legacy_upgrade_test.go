@@ -16,7 +16,6 @@
 package dbmigrate
 
 import (
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -28,6 +27,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -55,7 +55,7 @@ func dropAllTables(t *testing.T, db *gorm.DB, flavor string) {
 		t.Fatalf("list tables: %v", err)
 	}
 	for _, table := range tables {
-		if err := db.Exec(fmt.Sprintf(`DROP TABLE IF EXISTS %s CASCADE`, table)).Error; err != nil {
+		if err := db.Exec("DROP TABLE IF EXISTS ? CASCADE", clause.Table{Name: table}).Error; err != nil {
 			t.Fatalf("drop table %s: %v", table, err)
 		}
 	}
@@ -64,44 +64,50 @@ func dropAllTables(t *testing.T, db *gorm.DB, flavor string) {
 // createLegacyTokensTable 按 89a3cafd 版本的模型定义重建旧 tokens 表，
 // model_limits 为 varchar(1024) 且默认空字符串，是本次升级失败的触发列。
 func createLegacyTokensTable(t *testing.T, db *gorm.DB, flavor string) {
-	t.Helper()
-
+	col := func(name string) clause.Column { return clause.Column{Name: name} }
+	table := clause.Table{Name: "tokens"}
 	var ddl string
+	var vars []any
 	switch flavor {
 	case "mysql":
-		ddl = `CREATE TABLE tokens (
-			id bigint NOT NULL AUTO_INCREMENT,
-			user_id bigint, ` + "`key`" + ` char(48) DEFAULT '', status bigint DEFAULT 1,
-			name varchar(191) DEFAULT '', created_time bigint, accessed_time bigint,
-			expired_time bigint DEFAULT -1, remain_quota bigint DEFAULT 0,
-			unlimited_quota tinyint(1) DEFAULT 0, model_limits_enabled tinyint(1) DEFAULT 0,
-			model_limits varchar(1024) DEFAULT '',
-			allow_ips varchar(191) DEFAULT '', used_quota bigint DEFAULT 0,
-			` + "`group`" + ` varchar(191) DEFAULT '', deleted_at datetime DEFAULT NULL,
-			PRIMARY KEY (id), UNIQUE KEY uni_tokens_key (` + "`key`" + `), KEY idx_tokens_user_id (user_id)
-		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+		ddl = `CREATE TABLE ? (
+				? bigint NOT NULL AUTO_INCREMENT,
+				? bigint, ? char(48) DEFAULT '', ? bigint DEFAULT 1,
+				? varchar(191) DEFAULT '', ? bigint, ? bigint,
+				? bigint DEFAULT -1, ? bigint DEFAULT 0,
+				? tinyint(1) DEFAULT 0, ? tinyint(1) DEFAULT 0,
+				? varchar(1024) DEFAULT '',
+				? varchar(191) DEFAULT '', ? bigint DEFAULT 0,
+				? varchar(191) DEFAULT '', ? datetime DEFAULT NULL,
+				PRIMARY KEY (?), UNIQUE KEY ? (?), KEY ? (?)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+		vars = []any{table,
+			col("id"), col("user_id"), col("key"), col("status"), col("name"), col("created_time"), col("accessed_time"),
+			col("expired_time"), col("remain_quota"), col("unlimited_quota"), col("model_limits_enabled"), col("model_limits"),
+			col("allow_ips"), col("used_quota"), col("group"), col("deleted_at"),
+			col("id"), col("uni_tokens_key"), col("key"), col("idx_tokens_user_id"), col("user_id")}
 	case "postgres":
-		ddl = `CREATE TABLE tokens (
-			id bigserial PRIMARY KEY,
-			user_id bigint, key char(48) DEFAULT '', status bigint DEFAULT 1,
-			name varchar(191) DEFAULT '', created_time bigint, accessed_time bigint,
-			expired_time bigint DEFAULT -1, remain_quota bigint DEFAULT 0,
-			unlimited_quota boolean DEFAULT false, model_limits_enabled boolean DEFAULT false,
-			model_limits varchar(1024) DEFAULT '',
-			allow_ips varchar(191) DEFAULT '', used_quota bigint DEFAULT 0,
-			"group" varchar(191) DEFAULT '', deleted_at timestamptz
-		)`
+		ddl = `CREATE TABLE ? (
+				? bigserial PRIMARY KEY,
+				? bigint, ? char(48) DEFAULT '', ? bigint DEFAULT 1,
+				? varchar(191) DEFAULT '', ? bigint, ? bigint,
+				? bigint DEFAULT -1, ? bigint DEFAULT 0,
+				? boolean DEFAULT false, ? boolean DEFAULT false,
+				? varchar(1024) DEFAULT '',
+				? varchar(191) DEFAULT '', ? bigint DEFAULT 0,
+				? varchar(191) DEFAULT '', ? timestamptz
+			)`
+		vars = []any{table,
+			col("id"), col("user_id"), col("key"), col("status"), col("name"), col("created_time"), col("accessed_time"),
+			col("expired_time"), col("remain_quota"), col("unlimited_quota"), col("model_limits_enabled"), col("model_limits"),
+			col("allow_ips"), col("used_quota"), col("group"), col("deleted_at")}
 	}
-	if err := db.Exec(ddl).Error; err != nil {
+	if err := db.Exec(ddl, vars...).Error; err != nil {
 		t.Fatalf("create legacy tokens table (%s): %v", flavor, err)
 	}
-	// key 是保留字，按方言转义。
-	keyCol := `"key"`
-	if flavor == "mysql" {
-		keyCol = "`key`"
-	}
 	if err := db.Exec(
-		fmt.Sprintf(`INSERT INTO tokens (user_id, %s, name, model_limits) VALUES (?, ?, ?, ?)`, keyCol),
+		"INSERT INTO ? (?, ?, ?, ?, ?) VALUES (?, ?, ?, ?, ?)",
+		table, col("user_id"), col("key"), col("name"), col("model_limits"),
 		1, legacyTokenKey, "legacy", legacyModelLimits,
 	).Error; err != nil {
 		t.Fatalf("seed legacy row: %v", err)
@@ -227,47 +233,69 @@ func openE2EDB(dsn, flavor string) (*gorm.DB, error) {
 func createE2ELegacyMinimaxVoicesTable(t *testing.T, db *gorm.DB, flavor string, voiceIds []string) {
 	t.Helper()
 
+	col := func(name string) clause.Column { return clause.Column{Name: name} }
+	legacyTable := clause.Table{Name: "minimax_voices"}
 	var ddl string
+	var vars []any
 	switch flavor {
 	case "mysql":
-		ddl = `CREATE TABLE minimax_voices (
-			id bigint NOT NULL AUTO_INCREMENT,
-			created_at bigint, updated_at bigint, type varchar(16) NOT NULL,
-			operator_id bigint, operator_kind varchar(16), voice_id varchar(256) NOT NULL,
-			quota_cost bigint DEFAULT 0, redirect_id varchar(256), allowed tinyint(1) DEFAULT 0,
-			remark varchar(255),
-			PRIMARY KEY (id), UNIQUE KEY uk_minimax_voice_id (voice_id),
-			KEY idx_minimax_voice_created_at (created_at), KEY idx_minimax_voice_type (type),
-			KEY idx_minimax_voice_operator_id (operator_id)
-		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+		ddl = `CREATE TABLE ? (
+				? bigint NOT NULL AUTO_INCREMENT,
+				? bigint, ? bigint, ? varchar(16) NOT NULL,
+				? bigint, ? varchar(16), ? varchar(256) NOT NULL,
+				? bigint DEFAULT 0, ? varchar(256), ? tinyint(1) DEFAULT 0,
+				? varchar(255),
+				PRIMARY KEY (?), UNIQUE KEY ? (?),
+				KEY ? (?), KEY ? (?),
+				KEY ? (?)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+		vars = []any{legacyTable,
+			col("id"), col("created_at"), col("updated_at"), col("type"),
+			col("operator_id"), col("operator_kind"), col("voice_id"),
+			col("quota_cost"), col("redirect_id"), col("allowed"), col("remark"),
+			col("id"), col("uk_minimax_voice_id"), col("voice_id"),
+			col("idx_minimax_voice_created_at"), col("created_at"),
+			col("idx_minimax_voice_type"), col("type"),
+			col("idx_minimax_voice_operator_id"), col("operator_id")}
 	case "postgres":
-		ddl = `CREATE TABLE minimax_voices (
-			id bigserial PRIMARY KEY,
-			created_at bigint, updated_at bigint, type varchar(16) NOT NULL,
-			operator_id bigint, operator_kind varchar(16), voice_id varchar(256) NOT NULL,
-			quota_cost bigint DEFAULT 0, redirect_id varchar(256), allowed boolean DEFAULT false,
-			remark varchar(255)
-		)`
+		ddl = `CREATE TABLE ? (
+				? bigserial PRIMARY KEY,
+				? bigint, ? bigint, ? varchar(16) NOT NULL,
+				? bigint, ? varchar(16), ? varchar(256) NOT NULL,
+				? bigint DEFAULT 0, ? varchar(256), ? boolean DEFAULT false,
+				? varchar(255)
+			)`
+		vars = []any{legacyTable,
+			col("id"), col("created_at"), col("updated_at"), col("type"),
+			col("operator_id"), col("operator_kind"), col("voice_id"),
+			col("quota_cost"), col("redirect_id"), col("allowed"), col("remark")}
 	}
-	if err := db.Exec(ddl).Error; err != nil {
+	if err := db.Exec(ddl, vars...).Error; err != nil {
 		t.Fatalf("create legacy minimax_voices table (%s): %v", flavor, err)
 	}
 	if flavor == "postgres" {
-		for _, idx := range []string{
-			`CREATE UNIQUE INDEX uk_minimax_voice_id ON minimax_voices (voice_id)`,
-			`CREATE INDEX idx_minimax_voice_created_at ON minimax_voices (created_at)`,
-			`CREATE INDEX idx_minimax_voice_type ON minimax_voices (type)`,
-			`CREATE INDEX idx_minimax_voice_operator_id ON minimax_voices (operator_id)`,
+		for _, index := range []struct {
+			name, column string
+			unique       bool
+		}{
+			{"uk_minimax_voice_id", "voice_id", true},
+			{"idx_minimax_voice_created_at", "created_at", false},
+			{"idx_minimax_voice_type", "type", false},
+			{"idx_minimax_voice_operator_id", "operator_id", false},
 		} {
-			if err := db.Exec(idx).Error; err != nil {
+			kind := "INDEX"
+			if index.unique {
+				kind = "UNIQUE INDEX"
+			}
+			if err := db.Exec("CREATE "+kind+" ? ON ? (?)", clause.Column{Name: index.name}, legacyTable, col(index.column)).Error; err != nil {
 				t.Fatalf("create legacy index (%s): %v", flavor, err)
 			}
 		}
 	}
 	for _, voiceId := range voiceIds {
 		if err := db.Exec(
-			`INSERT INTO minimax_voices (voice_id, type, allowed, operator_kind, created_at, updated_at)
-			 VALUES (?, 'created', ?, 'admin', 1700000000, 1700000000)`,
+			"INSERT INTO ? (?, ?, ?, ?, ?, ?) VALUES (?, 'created', ?, 'admin', 1700000000, 1700000000)",
+			legacyTable, col("voice_id"), col("type"), col("allowed"), col("operator_kind"), col("created_at"), col("updated_at"),
 			voiceId, true,
 		).Error; err != nil {
 			t.Fatalf("seed legacy voice row (%s): %v", flavor, err)
@@ -303,8 +331,9 @@ func runVoiceRollbackMerge(t *testing.T, dsn, flavor string) {
 
 	// 回滚前 voices 已积累第二条记录，占用旧表重建后将要撞上的主键。
 	if err := db.Exec(
-		`INSERT INTO voices (voice_id, type, allowed, operator_kind, created_at, updated_at)
-		 VALUES (?, 'created', ?, 'admin', 1, 1)`,
+		"INSERT INTO ? (?, ?, ?, ?, ?, ?) VALUES (?, 'created', ?, 'admin', 1, 1)",
+		clause.Table{Name: "voices"}, clause.Column{Name: "voice_id"}, clause.Column{Name: "type"}, clause.Column{Name: "allowed"},
+		clause.Column{Name: "operator_kind"}, clause.Column{Name: "created_at"}, clause.Column{Name: "updated_at"},
 		legacyFillerVoiceId, true,
 	).Error; err != nil {
 		t.Fatalf("seed filler voices row (%s): %v", flavor, err)
@@ -328,11 +357,11 @@ func runVoiceRollbackMerge(t *testing.T, dsn, flavor string) {
 		t.Fatalf("voices row count = %d, want 3 (duplicate skipped, rollback row merged)", cnt)
 	}
 	var rollbackId int64
-	if err := db.Raw(`SELECT id FROM voices WHERE voice_id = ?`, legacyRollbackVoiceId).Scan(&rollbackId).Error; err != nil || rollbackId <= 2 {
+	if err := db.Raw("SELECT ? FROM ? WHERE ? = ?", clause.Column{Name: "id"}, clause.Table{Name: "voices"}, clause.Column{Name: "voice_id"}, legacyRollbackVoiceId).Scan(&rollbackId).Error; err != nil || rollbackId <= 2 {
 		t.Fatalf("rollback voice should survive merge with a fresh primary key: id=%d err=%v", rollbackId, err)
 	}
 	var sharedCount int64
-	if err := db.Raw(`SELECT COUNT(1) FROM voices WHERE voice_id = ?`, legacySharedVoiceId).Scan(&sharedCount).Error; err != nil || sharedCount != 1 {
+	if err := db.Raw("SELECT COUNT(1) FROM ? WHERE ? = ?", clause.Table{Name: "voices"}, clause.Column{Name: "voice_id"}, legacySharedVoiceId).Scan(&sharedCount).Error; err != nil || sharedCount != 1 {
 		t.Fatalf("shared voice should exist exactly once: count=%d err=%v", sharedCount, err)
 	}
 

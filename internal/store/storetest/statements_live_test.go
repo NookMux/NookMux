@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -61,7 +62,7 @@ func TestLiveSQLSnapshotRecorder(t *testing.T) {
 	t.Run("两个句柄发出的语句按先后收集", func(t *testing.T) {
 		got, err := collectStatements(func() {
 			var probes []statementProbe
-			if err := dbstore.DB.Model(&statementProbe{}).Where("enabled = ? AND tag = ?", true, nil).Limit(1).Find(&probes).Error; err != nil {
+			if err := dbstore.DB.Model(&statementProbe{}).Where("? = ? AND ? = ?", clause.Column{Name: "enabled"}, true, clause.Column{Name: "tag"}, nil).Limit(1).Find(&probes).Error; err != nil {
 				t.Fatalf("主库上的查询失败: %v", err)
 			}
 			if err := query(t, dbstore.LOG_DB, "SELECT 2"); err != nil {
@@ -75,7 +76,9 @@ func TestLiveSQLSnapshotRecorder(t *testing.T) {
 			t.Fatalf("collectStatements 失败: %v", err)
 		}
 		want := []string{
-			fmt.Sprintf("SELECT * FROM %s WHERE enabled = true AND tag = NULL LIMIT 1", dbstore.DB.Dialect.Quote(statementProbe{}.TableName())),
+			fmt.Sprintf("SELECT * FROM %s WHERE %s = true AND %s = NULL LIMIT 1",
+				dbstore.DB.Dialect.Quote(statementProbe{}.TableName()),
+				dbstore.DB.Dialect.Quote("enabled"), dbstore.DB.Dialect.Quote("tag")),
 			"SELECT 2",
 			"SELECT 3",
 		}
@@ -90,14 +93,14 @@ func TestLiveSQLSnapshotRecorder(t *testing.T) {
 	t.Run("出错的语句同样记下", func(t *testing.T) {
 		got, err := collectStatements(func() {
 			// 表不存在，这条语句出错。
-			if err := query(t, dbstore.DB, "SELECT * FROM storetest_no_such_table"); err == nil {
+			if err := query(t, dbstore.DB, "SELECT * FROM ?", clause.Table{Name: "storetest_no_such_table"}); err == nil {
 				t.Fatal("查询不存在的表没有报错")
 			}
 		})
 		if err != nil {
 			t.Fatalf("collectStatements 失败: %v", err)
 		}
-		if want := []string{"SELECT * FROM storetest_no_such_table"}; !slices.Equal(got, want) {
+		if want := []string{"SELECT * FROM " + dbstore.DB.Dialect.Quote("storetest_no_such_table")}; !slices.Equal(got, want) {
 			t.Errorf("收集到的语句 = %q, want %q", got, want)
 		}
 	})

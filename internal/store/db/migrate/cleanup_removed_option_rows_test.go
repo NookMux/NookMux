@@ -187,7 +187,7 @@ func loadValue(t *testing.T, handle *gorm.DB, table, column, whereColumn string,
 	t.Helper()
 
 	var values []any
-	if err := handle.Table(table).Where(whereColumn+" = ?", matched).Pluck(column, &values).Error; err != nil {
+	if err := handle.Table(table).Where("? = ?", clause.Column{Name: whereColumn}, matched).Pluck(column, &values).Error; err != nil {
 		t.Fatalf("读回表 %s 的 %s 失败: %v", table, column, err)
 	}
 	if len(values) != 1 {

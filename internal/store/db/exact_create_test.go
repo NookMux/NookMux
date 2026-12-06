@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -140,14 +141,23 @@ func exactCell(value any) string {
 	return fmt.Sprintf("%T(%v)", value, value)
 }
 
+// ascending 给出按这几个列名升序的排序项，每个列名一项。
+func ascending(names ...string) []clause.OrderByColumn {
+	items := make([]clause.OrderByColumn, 0, len(names))
+	for _, name := range names {
+		items = append(items, clause.OrderByColumn{Column: clause.Column{Name: name}})
+	}
+	return items
+}
+
 // assertExactRows 按给定的顺序断言表里的行。want 的每个元素是一行「列名 → 取值」，
 // 取值同样经 exactCell 整理；没有列出的列不断言。
-func assertExactRows(t *testing.T, db *Handle, table string, order string, want []map[string]any) {
+func assertExactRows(t *testing.T, db *Handle, table string, order []clause.OrderByColumn, want []map[string]any) {
 	t.Helper()
 	var rows []map[string]any
 	query := db.Table(table)
-	if order != "" {
-		query = query.Order(order)
+	for _, item := range order {
+		query = query.Order(item)
 	}
 	if err := query.Find(&rows).Error; err != nil {
 		t.Fatalf("读出表 %s 失败: %v", table, err)
@@ -201,7 +211,7 @@ func TestCreateExactStructKeepsZeroValues(t *testing.T) {
 		t.Fatalf("CreateExact: %v", err)
 	}
 
-	assertExactRows(t, db, row.TableName(), "id", []map[string]any{
+	assertExactRows(t, db, row.TableName(), ascending("id"), []map[string]any{
 		merged(exactZero, map[string]any{"id": 1, "title": "t"}),
 	})
 	// 内存里的字段与调用方给的一致，主键已回填。
@@ -226,7 +236,7 @@ func TestCreateExactStructKeepsGivenValues(t *testing.T) {
 	if updates := statementsStartingWith(statements, "UPDATE"); len(updates) != 0 {
 		t.Errorf("没有字段被改写时不发 UPDATE，得到 %d 条: %v", len(updates), updates)
 	}
-	assertExactRows(t, db, row.TableName(), "id", []map[string]any{{
+	assertExactRows(t, db, row.TableName(), ascending("id"), []map[string]any{{
 		"id": 1, "enable": "1", "status": 3, "limit": 1, "note": "n", "expired": -2,
 		"priority": 4, "auto_ban": 5, "remark": "r", "title": "t",
 		"created_at": exactTestCreated, "updated_at": exactTestUpdated,
@@ -267,7 +277,7 @@ func TestCreateExactSliceKeepsZeroValuesAndGroupsWrites(t *testing.T) {
 		}
 	}
 
-	assertExactRows(t, db, rows[0].TableName(), "id", []map[string]any{
+	assertExactRows(t, db, rows[0].TableName(), ascending("id"), []map[string]any{
 		merged(exactZero, map[string]any{"id": 1, "title": "a"}),
 		{
 			"id": 2, "enable": "1", "status": 3, "limit": 1, "note": "n", "expired": -2,
@@ -285,7 +295,7 @@ func TestCreateExactPointerSlice(t *testing.T) {
 	if err := db.CreateExact(&rows); err != nil {
 		t.Fatalf("CreateExact: %v", err)
 	}
-	assertExactRows(t, db, "exact_test_rows", "id", []map[string]any{
+	assertExactRows(t, db, "exact_test_rows", ascending("id"), []map[string]any{
 		{"id": 1, "enable": "0", "status": 0, "title": "a"},
 		{"id": 2, "enable": "0", "status": 0, "title": "b"},
 	})
@@ -297,7 +307,7 @@ func TestCreateExactPointerSlice(t *testing.T) {
 	if err := db.CreateExact(&withNil); err == nil || !strings.Contains(err.Error(), "空指针") {
 		t.Errorf("切片含空指针应报错，得到 %v", err)
 	}
-	assertExactRows(t, db, "exact_test_rows", "", []map[string]any{{"id": 1}, {"id": 2}})
+	assertExactRows(t, db, "exact_test_rows", nil, []map[string]any{{"id": 1}, {"id": 2}})
 }
 
 // TestCreateExactNullsOverrideStructValues 调用方标成 NULL 的列一律写 NULL：字段是
@@ -318,7 +328,7 @@ func TestCreateExactNullsOverrideStructValues(t *testing.T) {
 		t.Fatalf("CreateExactWithNulls: %v", err)
 	}
 
-	assertExactRows(t, db, rows[0].TableName(), "id", []map[string]any{
+	assertExactRows(t, db, rows[0].TableName(), ascending("id"), []map[string]any{
 		{"id": 1, "title": "keep", "status": 3},
 		{"id": 2, "title": nil, "status": nil},
 		{"id": 3, "status": nil, "note": nil, "enable": "1"},
@@ -351,7 +361,7 @@ func TestCreateExactCompositePrimaryKey(t *testing.T) {
 	}
 
 	// weight 的默认值与零值相同，没有被改写，仍是 0。
-	order := "`group`,`model`,`channel_id`"
+	order := ascending("group", "model", "channel_id")
 	assertExactRows(t, db, rows[0].TableName(), order, []map[string]any{
 		{"channel_id": 1, "model": "m", "priority": nil, "enabled": nil, "weight": "0"},
 		{"channel_id": 2, "model": "m", "priority": "0", "enabled": "1", "weight": "0"},
@@ -385,7 +395,7 @@ func TestCreateExactCompositePrimaryKey(t *testing.T) {
 
 func TestCreateExactWriteBackFailureRollsBackInsert(t *testing.T) {
 	db, _ := openExactTestDB(t, &exactTestRow{})
-	if err := db.Exec(`ALTER TABLE exact_test_rows ADD CONSTRAINT exact_test_status_nonzero CHECK (status <> 0)`).Error; err != nil {
+	if err := db.Exec("ALTER TABLE ? ADD CONSTRAINT ? CHECK (? <> 0)", clause.Table{Name: "exact_test_rows"}, clause.Column{Name: "exact_test_status_nonzero"}, clause.Column{Name: "status"}).Error; err != nil {
 		t.Fatalf("加 CHECK 约束失败: %v", err)
 	}
 
@@ -394,7 +404,7 @@ func TestCreateExactWriteBackFailureRollsBackInsert(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "status") {
 		t.Fatalf("写回被 CHECK 约束拒绝时应报错，得到 %v", err)
 	}
-	assertExactRows(t, db, row.TableName(), "", nil)
+	assertExactRows(t, db, row.TableName(), nil, nil)
 	if row.Enable || row.Status != 0 {
 		t.Errorf("失败后内存字段也应恢复成调用方给的值: %+v", *row)
 	}
@@ -412,7 +422,7 @@ func TestCreateExactUsesCallerTransaction(t *testing.T) {
 	if err == nil || err.Error() != "调用方回滚" {
 		t.Fatalf("应返回调用方的错误，得到 %v", err)
 	}
-	assertExactRows(t, db, "exact_test_rows", "", nil)
+	assertExactRows(t, db, "exact_test_rows", nil, nil)
 	for _, statement := range recorder.take() {
 		if strings.Contains(strings.ToUpper(statement), "SAVEPOINT") {
 			t.Errorf("应沿用调用方的事务，不应出现保存点: %s", statement)
@@ -446,7 +456,7 @@ func TestCreateExactRejectsInvalidInput(t *testing.T) {
 			}
 		})
 	}
-	assertExactRows(t, db, "exact_test_rows", "", nil)
+	assertExactRows(t, db, "exact_test_rows", nil, nil)
 }
 
 func TestCreateExactWriteBackChunksByPrimaryKeys(t *testing.T) {
@@ -519,7 +529,7 @@ func TestCreateExactNullInUniqueColumnIsOmittedFromInsert(t *testing.T) {
 		t.Errorf("UPDATE 语句 = %q, want %q", updates, want)
 	}
 
-	assertExactRows(t, db, rows[0].TableName(), "id", []map[string]any{
+	assertExactRows(t, db, rows[0].TableName(), ascending("id"), []map[string]any{
 		{"id": 1, "key": nil, "name": "null"},
 		{"id": 2, "key": "", "name": "empty"},
 		{"id": 3, "key": "k", "name": "k"},
@@ -547,7 +557,7 @@ func TestCreateExactNullInUniqueColumnPointerSlice(t *testing.T) {
 	if rows[0].Id != 2 || rows[1].Id != 1 || rows[2].Id != 3 {
 		t.Errorf("主键回填 = %d, %d, %d, want 2, 1, 3", rows[0].Id, rows[1].Id, rows[2].Id)
 	}
-	assertExactRows(t, db, "exact_unique_rows", "id", []map[string]any{
+	assertExactRows(t, db, "exact_unique_rows", ascending("id"), []map[string]any{
 		{"id": 1, "key": "k", "name": "b"},
 		{"id": 2, "key": nil, "name": "a"},
 		{"id": 3, "key": nil, "name": "c"},
@@ -567,5 +577,5 @@ func TestCreateExactNullInUniqueColumnWithDefaultIsRejected(t *testing.T) {
 	if statements := recorder.take(); len(statements) != 0 {
 		t.Errorf("不应执行任何语句，得到 %q", statements)
 	}
-	assertExactRows(t, db, "exact_unique_default_rows", "", nil)
+	assertExactRows(t, db, "exact_unique_default_rows", nil, nil)
 }

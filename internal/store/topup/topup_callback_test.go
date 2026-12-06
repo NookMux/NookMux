@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func listTopupLogs(t *testing.T) []*logstore.Log {
 	t.Helper()
 
 	var logs []*logstore.Log
-	if err := dbstore.LOG_DB.Where("type = ?", logstore.LogTypeTopup).Order("id asc").Find(&logs).Error; err != nil {
+	if err := dbstore.LOG_DB.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: logstore.LogTypeTopup}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&logs).Error; err != nil {
 		t.Fatalf("query topup logs: %v", err)
 	}
 	return logs
@@ -142,7 +143,7 @@ func TestRechargeCreditsPendingOrder(t *testing.T) {
 		t.Fatalf("topup status = %s, want %s", got, common.TopUpStatusSuccess)
 	}
 	var user userstore.User
-	if err := dbstore.DB.Select("quota", "stripe_customer").Where("id = ?", 1).First(&user).Error; err != nil {
+	if err := dbstore.DB.Select("quota", "stripe_customer").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).First(&user).Error; err != nil {
 		t.Fatalf("get user: %v", err)
 	}
 	// Recharge 的入账额度 = Money * QuotaPerUnit = 9.99 * 100。
@@ -176,7 +177,7 @@ func TestRechargeDuplicateReturnsStatusInvalidError(t *testing.T) {
 
 	// 重复投递不得二次加款。
 	var user userstore.User
-	if err := dbstore.DB.Select("quota").Where("id = ?", 1).First(&user).Error; err != nil {
+	if err := dbstore.DB.Select("quota").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).First(&user).Error; err != nil {
 		t.Fatalf("get user: %v", err)
 	}
 	if user.Quota != 999 {
@@ -204,7 +205,7 @@ func TestCompleteEpayTopUpDuplicateReturnsStatusInvalidError(t *testing.T) {
 	}
 
 	var user userstore.User
-	if err := dbstore.DB.Select("quota").Where("id = ?", 1).First(&user).Error; err != nil {
+	if err := dbstore.DB.Select("quota").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).First(&user).Error; err != nil {
 		t.Fatalf("get user: %v", err)
 	}
 	// CompleteEpayTopUp 的入账额度 = Amount * QuotaPerUnit = 2 * 100。
