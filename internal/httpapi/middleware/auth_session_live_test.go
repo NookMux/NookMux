@@ -10,6 +10,7 @@ import (
 	dbmigrate "github.com/NookMux/NookMux/internal/store/db/migrate"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // bootSessionAuthStore 清空当前库并走生产启动路径建表，日志库与主库同库。
@@ -30,7 +31,7 @@ func TestLiveSessionAuthSeparatesMissingUserFromDatabaseError(t *testing.T) {
 	assertSessionAuthKeepsSessionWhenRevalidationReadFails(t, testsupport.SeedUser(t, "live-session-revalidate", nil))
 
 	missingID := testsupport.SeedUser(t, "live-session-missing", nil)
-	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where("id = ?", missingID).Update("deleted_at", time.Now()).Error, "软删除用户")
+	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: missingID}).Update("deleted_at", time.Now()).Error, "软删除用户")
 	assertSessionAuthClearsSessionWhenUserIsMissing(t, missingID)
 }
 

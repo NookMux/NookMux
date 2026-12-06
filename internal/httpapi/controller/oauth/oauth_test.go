@@ -14,6 +14,7 @@ import (
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -238,7 +239,7 @@ func TestHandleOAuthNonNumericLegacyIDDoesNotAuthenticateLegacyAccount(t *testin
 	}
 
 	attacker := userstore.User{}
-	if err := dbstore.DB.Where("github_id = ?", "987654321").First(&attacker).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "github_id"}, Value: "987654321"}).First(&attacker).Error; err != nil {
 		t.Fatalf("find newly created user bound to numeric provider id: %v", err)
 	}
 	if attacker.Id != body.Data.Id {
@@ -284,7 +285,7 @@ func TestHandleOAuthNumericLoginNameDoesNotMigrateLegacyAccount(t *testing.T) {
 	}
 
 	newcomer := userstore.User{}
-	if err := dbstore.DB.Where("github_id = ?", "123456789").First(&newcomer).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "github_id"}, Value: "123456789"}).First(&newcomer).Error; err != nil {
 		t.Fatalf("find newly created user bound to numeric provider id: %v", err)
 	}
 	if newcomer.Id != body.Data.Id {

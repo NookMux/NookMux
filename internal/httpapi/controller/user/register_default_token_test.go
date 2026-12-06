@@ -10,6 +10,7 @@ import (
 	usercontroller "github.com/NookMux/NookMux/internal/httpapi/controller/user"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
+	"gorm.io/gorm/clause"
 )
 
 // registerWithoutInviteCode 返回以 username 注册、不带邀请码的请求。
@@ -43,7 +44,7 @@ func assertRegisterCreatesDefaultTokenForNewUser(t *testing.T) {
 	}
 	userID := testsupport.UserIDByUsername(t, username)
 	var tokens []tokenstore.Token
-	if err := dbstore.DB.Where("user_id = ?", userID).Find(&tokens).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Find(&tokens).Error; err != nil {
 		t.Fatalf("读取用户 %d 的令牌失败: %v", userID, err)
 	}
 	if len(tokens) != 1 {

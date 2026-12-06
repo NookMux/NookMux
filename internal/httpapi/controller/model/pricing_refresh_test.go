@@ -15,6 +15,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	pricingstore "github.com/NookMux/NookMux/internal/store/pricing"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
+	"gorm.io/gorm/clause"
 )
 
 // 定价缓存按渠道开放的能力建立条目。pricingRefreshListedModel 是渠道开放了能力的模型，定价
@@ -49,7 +50,7 @@ func seedPricingRefreshModels(t *testing.T) {
 		"group": "default", "priority": 0, "weight": 0, "created_time": now,
 	}})
 	var channelIDs []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", "pricing-refresh-channel").
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: "pricing-refresh-channel"}).
 		Pluck("id", &channelIDs).Error; err != nil {
 		t.Fatalf("读回渠道 pricing-refresh-channel 的主键失败: %v", err)
 	}
@@ -82,7 +83,7 @@ func loadPricingRefreshModel(t *testing.T, modelName string) (vendormetastore.Mo
 	t.Helper()
 
 	var models []vendormetastore.Model
-	if err := dbstore.DB.Where("model_name = ?", modelName).Find(&models).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: modelName}).Find(&models).Error; err != nil {
 		t.Fatalf("读回模型 %s 失败: %v", modelName, err)
 	}
 	if len(models) == 0 {

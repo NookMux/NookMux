@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // administratorID 是调用新增兑换码接口的管理员。
@@ -44,7 +45,7 @@ func storedRedemptions(t *testing.T) []redemptionstore.Redemption {
 	t.Helper()
 
 	var redemptions []redemptionstore.Redemption
-	require.NoError(t, dbstore.DB.Order("id").Find(&redemptions).Error, "读回写入的兑换码")
+	require.NoError(t, dbstore.DB.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&redemptions).Error, "读回写入的兑换码")
 	return redemptions
 }
 

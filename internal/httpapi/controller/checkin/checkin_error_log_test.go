@@ -14,6 +14,7 @@ import (
 	checkinstore "github.com/NookMux/NookMux/internal/store/checkin"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // openCheckinControllerStore 用 SQLite 准备签到接口用到的表，打开签到并把奖励固定下来。
@@ -36,7 +37,7 @@ func insertCheckinUser(t *testing.T, username string) int {
 		t.Fatalf("写入用户 %s 失败: %v", username, err)
 	}
 	var id int
-	if err := dbstore.DB.Model(&userstore.User{}).Select("id").Where("username = ?", username).Row().Scan(&id); err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Select("id").Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Row().Scan(&id); err != nil {
 		t.Fatalf("读回用户主键失败: %v", err)
 	}
 	return id

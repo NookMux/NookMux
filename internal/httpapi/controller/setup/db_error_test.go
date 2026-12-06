@@ -12,6 +12,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	optionstore "github.com/NookMux/NookMux/internal/store/option"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // countSetupRows 数出 model 所指表的行数。
@@ -82,7 +83,7 @@ func assertSetupStopsOnRootCheckFailure(t *testing.T, wantDatabaseType string) {
 		t.Error("安装成功后系统仍是未初始化")
 	}
 	var roots int64
-	if err := dbstore.DB.Model(&userstore.User{}).Where("role = ?", common.RoleRootUser).Count(&roots).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "role"}, Value: common.RoleRootUser}).Count(&roots).Error; err != nil {
 		t.Fatalf("统计超级管理员失败: %v", err)
 	}
 	if roots != 1 {
