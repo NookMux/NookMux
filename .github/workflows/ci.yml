@@ -379,13 +379,15 @@ jobs:
         run: |
           og_container="${{ job.services.opengauss.id }}"
           gsql() {
-            docker exec -i "$og_container" su - omm -c "gsql -p 5432 -v ON_ERROR_STOP=1 $*"
+            docker exec -i "$og_container" su - omm -c "gsql -p 5432 -v ON_ERROR_STOP=1 -d $1"
           }
-          gsql -d postgres <<SQL
+          gsql postgres <<SQL
           CREATE ROLE nmlx LOGIN PASSWORD '${TEST_DB_PASSWORD}';
           CREATE DATABASE nmlx_test DBCOMPATIBILITY 'PG' OWNER nmlx;
           SQL
-          gsql -d nmlx_test -c "GRANT CREATE, USAGE ON SCHEMA public TO nmlx"
+          gsql nmlx_test <<SQL
+          GRANT CREATE, USAGE ON SCHEMA public TO nmlx;
+          SQL
 
       # scripts/live-db-test.sh 按 NOOKMUX_TEST_DSN_<KIND> 取连接串。两个都导出：「主库与日志库不同种类」
       # 的测试从其余库的连接串里挑日志库。专项夹具用的四个 MySQL 库各有自己的连接串，用到它们的用例按各自的环境变量取。
