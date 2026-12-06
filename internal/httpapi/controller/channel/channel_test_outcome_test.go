@@ -224,7 +224,7 @@ func channelTestFaults() testsupport.StatementMatcher {
 		if selectsOnly(tx, "group") {
 			return groupLookups.Add(1) == 1
 		}
-		if !hasCondition(tx, "role = ?") {
+		if !hasCondition(tx, "role") {
 			return false
 		}
 		return rootLookups.Add(1) > 1
@@ -250,14 +250,18 @@ func selectsOnly(tx *gorm.DB, column string) bool {
 	return ok && columns.Expression == nil && len(columns.Columns) == 1 && columns.Columns[0].Name == column
 }
 
-// hasCondition 报告即将执行的语句是否带有文本为 condition 的条件。
-func hasCondition(tx *gorm.DB, condition string) bool {
+// hasCondition 报告即将执行的语句是否带有按列 column 取等值的条件（clause.Eq，列不带表名）。
+func hasCondition(tx *gorm.DB, column string) bool {
 	where, ok := tx.Statement.Clauses["WHERE"].Expression.(clause.Where)
 	if !ok {
 		return false
 	}
 	for _, expr := range where.Exprs {
-		if comparison, ok := expr.(clause.Expr); ok && comparison.SQL == condition {
+		equality, ok := expr.(clause.Eq)
+		if !ok {
+			continue
+		}
+		if condition, ok := equality.Column.(clause.Column); ok && condition.Table == "" && condition.Name == column {
 			return true
 		}
 	}

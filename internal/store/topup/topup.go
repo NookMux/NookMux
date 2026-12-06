@@ -52,7 +52,7 @@ func (topUp *TopUp) Insert() error {
 
 // Update 按主键把充值订单的数据列写成 topUp 当前的取值，零值同样写入；订单不在库里时不写入任何行。
 func (topUp *TopUp) Update() error {
-	return dbstore.DB.Model(&TopUp{}).Where("id = ?", topUp.Id).
+	return dbstore.DB.Model(&TopUp{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: topUp.Id}).
 		Select("user_id", "amount", "money", "trade_no", "payment_method", "payment_provider", "complete_time", "status").
 		Updates(topUp).Error
 }
@@ -70,7 +70,7 @@ func GetTopUpById(id int) (*TopUp, error) {
 // 其余数据库错误原样上抛，由调用方区分处理。
 func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
 	var topUp *TopUp
-	err := dbstore.DB.Where("trade_no = ?", tradeNo).First(&topUp).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "trade_no"}, Value: tradeNo}).First(&topUp).Error
 	if errors.Is(err, dbstore.ErrNotFound) {
 		return nil, nil
 	}
@@ -84,7 +84,7 @@ func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
 // 其余数据库错误原样返回。
 func loadTopUpForUpdate(tx *dbstore.Handle, tradeNo string) (*TopUp, error) {
 	topUp := &TopUp{}
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("trade_no = ?", tradeNo).First(topUp).Error
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(clause.Eq{Column: clause.Column{Name: "trade_no"}, Value: tradeNo}).First(topUp).Error
 	if errors.Is(err, dbstore.ErrNotFound) {
 		return nil, ErrTopUpNotFound
 	}
@@ -134,7 +134,7 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 		// Atomic status flip guarded by the pending status. Prevents concurrent
 		// callbacks from both transitioning the same order.
 		result := tx.Model(&TopUp{}).
-			Where("id = ? AND status = ?", topUp.Id, common.TopUpStatusPending).
+			Where("? = ? AND ? = ?", clause.Column{Name: "id"}, topUp.Id, clause.Column{Name: "status"}, common.TopUpStatusPending).
 			Update("status", targetStatus)
 		if result.Error != nil {
 			return result.Error
@@ -182,7 +182,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		// This is the authoritative guard against concurrent callbacks
 		// double-crediting the same order.
 		result := tx.Model(&TopUp{}).
-			Where("id = ? AND status = ?", topUp.Id, common.TopUpStatusPending).
+			Where("? = ? AND ? = ?", clause.Column{Name: "id"}, topUp.Id, clause.Column{Name: "status"}, common.TopUpStatusPending).
 			Updates(map[string]interface{}{
 				"status":        common.TopUpStatusSuccess,
 				"complete_time": common.GetTimestamp(),
@@ -194,7 +194,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return ErrTopUpStatusInvalid
 		}
 
-		err = tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Updates(map[string]interface{}{"stripe_customer": customerId, "quota": dbstore.Expr("quota + ?", quotaToAdd)}).Error
+		err = tx.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: topUp.UserId}).Updates(map[string]interface{}{"stripe_customer": customerId, "quota": dbstore.Expr("? + ?", clause.Column{Name: "quota"}, quotaToAdd)}).Error
 		if err != nil {
 			return err
 		}
@@ -252,7 +252,7 @@ func CompleteEpayTopUp(tradeNo string, paymentMethod string, paidMoney string, c
 		// Atomic status flip: only succeed if the order is still pending,
 		// preventing concurrent callbacks from double-crediting.
 		result := tx.Model(&TopUp{}).
-			Where("id = ? AND status = ?", topUp.Id, common.TopUpStatusPending).
+			Where("? = ? AND ? = ?", clause.Column{Name: "id"}, topUp.Id, clause.Column{Name: "status"}, common.TopUpStatusPending).
 			Updates(map[string]interface{}{
 				"status":        common.TopUpStatusSuccess,
 				"complete_time": common.GetTimestamp(),
@@ -264,7 +264,7 @@ func CompleteEpayTopUp(tradeNo string, paymentMethod string, paidMoney string, c
 			return ErrTopUpStatusInvalid
 		}
 
-		if err := tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Update("quota", dbstore.Expr("quota + ?", quotaToAdd)).Error; err != nil {
+		if err := tx.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: topUp.UserId}).Update("quota", dbstore.Expr("? + ?", clause.Column{Name: "quota"}, quotaToAdd)).Error; err != nil {
 			return err
 		}
 
@@ -303,7 +303,7 @@ func GetUserTopUps(userId int, pageInfo *common.PageInfo) ([]*TopUp, int64, erro
 		return nil, 0, err
 	}
 
-	err := dbstore.DB.Where(userTopUpListWhere, userId, cutoff, common.TopUpStatusPending).Order("id desc").
+	err := dbstore.DB.Where(userTopUpListWhere, userId, cutoff, common.TopUpStatusPending).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).
 		Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error
 	if err != nil {
 		return nil, 0, err
@@ -322,7 +322,7 @@ func GetAllTopUps(pageInfo *common.PageInfo) ([]*TopUp, int64, error) {
 		return nil, 0, err
 	}
 
-	if err := dbstore.DB.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
+	if err := dbstore.DB.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -343,7 +343,7 @@ func SearchUserTopUps(userId int, keyword string, pageInfo *common.PageInfo) ([]
 		if err != nil {
 			return nil, 0, err
 		}
-		query = query.Where("trade_no LIKE ? ESCAPE '!'", pattern)
+		query = query.Where("? LIKE ? ESCAPE '!'", clause.Column{Name: "trade_no"}, pattern)
 	}
 
 	if err := query.Limit(searchTopUpCountHardLimit).Count(&total).Error; err != nil {
@@ -351,7 +351,7 @@ func SearchUserTopUps(userId int, keyword string, pageInfo *common.PageInfo) ([]
 		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
 
-	if err := query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
+	if err := query.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
 		common.SysError("failed to search topups: " + err.Error())
 		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
@@ -371,7 +371,7 @@ func SearchAllTopUps(keyword string, pageInfo *common.PageInfo) ([]*TopUp, int64
 		if err != nil {
 			return nil, 0, err
 		}
-		query = query.Where("trade_no LIKE ? ESCAPE '!'", pattern)
+		query = query.Where("? LIKE ? ESCAPE '!'", clause.Column{Name: "trade_no"}, pattern)
 	}
 
 	if err := query.Limit(searchTopUpCountHardLimit).Count(&total).Error; err != nil {
@@ -379,7 +379,7 @@ func SearchAllTopUps(keyword string, pageInfo *common.PageInfo) ([]*TopUp, int64
 		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
 
-	if err := query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
+	if err := query.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
 		common.SysError("failed to search topups: " + err.Error())
 		return nil, 0, fmt.Errorf("搜索充值记录失败: %w", err)
 	}
@@ -437,7 +437,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 
 		// 原子状态翻转：仅当订单仍为待支付时才标记完成，避免并发补单重复入账
 		result := tx.Model(&TopUp{}).
-			Where("id = ? AND status = ?", topUp.Id, common.TopUpStatusPending).
+			Where("? = ? AND ? = ?", clause.Column{Name: "id"}, topUp.Id, clause.Column{Name: "status"}, common.TopUpStatusPending).
 			Updates(map[string]interface{}{
 				"status":        common.TopUpStatusSuccess,
 				"complete_time": common.GetTimestamp(),
@@ -451,7 +451,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		}
 
 		// 增加用户额度（立即写库，保持一致性）
-		if err := tx.Model(&userstore.User{}).Where("id = ?", topUp.UserId).Update("quota", dbstore.Expr("quota + ?", quotaToAdd)).Error; err != nil {
+		if err := tx.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: topUp.UserId}).Update("quota", dbstore.Expr("? + ?", clause.Column{Name: "quota"}, quotaToAdd)).Error; err != nil {
 			return err
 		}
 

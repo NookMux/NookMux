@@ -20,13 +20,13 @@ const abilityModelColumn = "model"
 // abilityKey 是渠道能力行的全部主键列：只插入时按它判断能力行是否已经存在。
 var abilityKey = []string{"group", "model", "channel_id"}
 
-// enabledAbilityCondition 返回「分组 group 下模型 model 处于启用状态的能力」的条件。group、model
-// 都是保留字列，经 clause.Column 交给方言引用。
+// enabledAbilityCondition 返回「分组 group 下模型 model 处于启用状态的能力」的条件。条件里的列名都经 ?
+// 由 clause.Column 交给方言引用，group、model 是其中的保留字列。
 func enabledAbilityCondition(group string, model string) clause.Expression {
-	return dbstore.Expr("? = ? AND ? = ? AND enabled = ?",
+	return dbstore.Expr("? = ? AND ? = ? AND ? = ?",
 		clause.Column{Name: "group"}, group,
 		clause.Column{Name: abilityModelColumn}, model,
-		true,
+		clause.Column{Name: "enabled"}, true,
 	)
 }
 
@@ -59,7 +59,7 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 func GetGroupEnabledModels(group string) ([]string, error) {
 	var models []string
 	err := dbstore.DB.Model(&Ability{}).
-		Where(dbstore.Expr("? = ? AND enabled = ?", clause.Column{Name: "group"}, group, true)).
+		Where(dbstore.Expr("? = ? AND ? = ?", clause.Column{Name: "group"}, group, clause.Column{Name: "enabled"}, true)).
 		Distinct().
 		Select("?", clause.Column{Name: abilityModelColumn}).
 		Find(&models).Error
@@ -70,7 +70,7 @@ func GetGroupEnabledModels(group string) ([]string, error) {
 func GetEnabledModels() ([]string, error) {
 	var models []string
 	err := dbstore.DB.Model(&Ability{}).
-		Where("enabled = ?", true).
+		Where(clause.Eq{Column: clause.Column{Name: "enabled"}, Value: true}).
 		Distinct().
 		Select("?", clause.Column{Name: abilityModelColumn}).
 		Find(&models).Error
@@ -80,7 +80,7 @@ func GetEnabledModels() ([]string, error) {
 // GetAllEnableAbilities 返回全部处于启用状态的能力，读取失败时返回错误。
 func GetAllEnableAbilities() ([]Ability, error) {
 	var abilities []Ability
-	err := dbstore.DB.Find(&abilities, "enabled = ?", true).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "enabled"}, Value: true}).Find(&abilities).Error
 	return abilities, err
 }
 
@@ -88,10 +88,10 @@ func getPriority(group string, model string, retry int) (int, error) {
 
 	var priorities []int
 	err := dbstore.DB.Model(&Ability{}).
-		Select("DISTINCT(priority)").
+		Select("DISTINCT(?)", clause.Column{Name: "priority"}).
 		Where(enabledAbilityCondition(group, model)).
-		Order("priority DESC").              // 按优先级降序排序
-		Pluck("priority", &priorities).Error // Pluck用于将查询的结果直接扫描到一个切片中
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "priority"}, Desc: true}). // 按优先级降序排序
+		Pluck("priority", &priorities).Error                                              // Pluck用于将查询的结果直接扫描到一个切片中
 
 	if err != nil {
 		// 处理错误
@@ -125,7 +125,8 @@ func getPriorityCountDB(group string, model string) (int, error) {
 
 func getChannelQuery(group string, model string, priorityIndex int, excludeChannelId int) (*dbstore.Handle, error) {
 	condition := enabledAbilityCondition(group, model)
-	var priorityCondition clause.Expression = dbstore.Expr("priority = (?)", dbstore.DB.Model(&Ability{}).Select("MAX(priority)").Where(condition))
+	var priorityCondition clause.Expression = dbstore.Expr("? = (?)", clause.Column{Name: "priority"},
+		dbstore.DB.Model(&Ability{}).Select("MAX(?)", clause.Column{Name: "priority"}).Where(condition))
 	if priorityIndex != 0 {
 		priority, err := getPriority(group, model, priorityIndex)
 		if err != nil {
@@ -135,7 +136,7 @@ func getChannelQuery(group string, model string, priorityIndex int, excludeChann
 	}
 	channelQuery := dbstore.DB.Where(clause.And(condition, priorityCondition))
 	if excludeChannelId > 0 {
-		channelQuery = channelQuery.Where("channel_id != ?", excludeChannelId)
+		channelQuery = channelQuery.Where("? != ?", clause.Column{Name: "channel_id"}, excludeChannelId)
 	}
 	return channelQuery, nil
 }
@@ -175,7 +176,7 @@ func getChannelWithRelayFormat(group string, model string, priorityIndex int, pr
 	if err != nil {
 		return nil, err
 	}
-	err = channelQuery.Order("weight DESC").Find(&abilities).Error
+	err = channelQuery.Order(clause.OrderByColumn{Column: clause.Column{Name: "weight"}, Desc: true}).Find(&abilities).Error
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +194,7 @@ func getChannelWithRelayFormat(group string, model string, priorityIndex int, pr
 				if fallbackErr != nil {
 					return nil, fallbackErr
 				}
-				if fallbackErr = fallbackQuery.Order("weight DESC").Find(&abilities).Error; fallbackErr != nil {
+				if fallbackErr = fallbackQuery.Order(clause.OrderByColumn{Column: clause.Column{Name: "weight"}, Desc: true}).Find(&abilities).Error; fallbackErr != nil {
 					return nil, fallbackErr
 				}
 				channel.Id = chooseChannelIDFromAbilities(abilities, preferredAPIType, relayFormat)
@@ -207,7 +208,7 @@ func getChannelWithRelayFormat(group string, model string, priorityIndex int, pr
 				return nil, fallbackErr
 			}
 			abilities = nil
-			if fallbackErr = fallbackQuery.Order("weight DESC").Find(&abilities).Error; fallbackErr != nil {
+			if fallbackErr = fallbackQuery.Order(clause.OrderByColumn{Column: clause.Column{Name: "weight"}, Desc: true}).Find(&abilities).Error; fallbackErr != nil {
 				return nil, fallbackErr
 			}
 			channel.Id = chooseChannelIDFromAbilities(abilities, preferredAPIType, relayFormat)
@@ -261,7 +262,7 @@ func (channel *Channel) addAbilitiesTx(tx *dbstore.Handle) error {
 
 // DeleteAbilities 在事务 tx 里删除渠道的全部能力行。
 func (channel *Channel) DeleteAbilities(tx *dbstore.Handle) error {
-	return tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
+	return tx.Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: channel.Id}).Delete(&Ability{}).Error
 }
 
 // updateAbilitiesTx 在调用方的事务 tx 里按渠道的模型、分组、状态、优先级、权重与标签重建渠道能力：
@@ -276,12 +277,12 @@ func (channel *Channel) updateAbilitiesTx(tx *dbstore.Handle) error {
 
 // updateAbilityStatusTx 在调用方的事务 tx 里，让渠道 channelId 的能力行启用（enabled 为 true）或停用，与渠道状态保持一致。
 func updateAbilityStatusTx(tx *dbstore.Handle, channelId int, enabled bool) error {
-	return tx.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", enabled).Error
+	return tx.Model(&Ability{}).Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: channelId}).Select("enabled").Update("enabled", enabled).Error
 }
 
 // updateAbilityStatusByTagTx 在调用方的事务 tx 里，让标签 tag 下全部渠道的能力行启用或停用，与渠道状态保持一致。
 func updateAbilityStatusByTagTx(tx *dbstore.Handle, tag string, enabled bool) error {
-	return tx.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", enabled).Error
+	return tx.Model(&Ability{}).Where(clause.Eq{Column: clause.Column{Name: "tag"}, Value: tag}).Select("enabled").Update("enabled", enabled).Error
 }
 
 // updateAbilityByTagTx 在调用方的事务 tx 里，让标签 tag 下的能力行改挂到 newTag，与渠道的标签保持一致。
@@ -290,7 +291,7 @@ func updateAbilityByTagTx(tx *dbstore.Handle, tag string, newTag *string) error 
 	if newTag != nil {
 		ability.Tag = newTag
 	}
-	return tx.Model(&Ability{}).Where("tag = ?", tag).Updates(ability).Error
+	return tx.Model(&Ability{}).Where(clause.Eq{Column: clause.Column{Name: "tag"}, Value: tag}).Updates(ability).Error
 }
 
 var fixLock = sync.Mutex{}
@@ -329,7 +330,7 @@ func FixAbility() (int, int, error) {
 	for _, chunk := range lo.Chunk(channels, dbstore.MaxInListItems) {
 		ids := lo.Map(chunk, func(c *Channel, _ int) int { return c.Id })
 		// Delete all abilities of this channel
-		err = dbstore.DB.Where("channel_id IN ?", ids).Delete(&Ability{}).Error
+		err = dbstore.DB.Where("? IN ?", clause.Column{Name: "channel_id"}, ids).Delete(&Ability{}).Error
 		if err != nil {
 			common.SysError(fmt.Sprintf("Delete abilities of channels %v failed: %v", ids, err))
 			failCount += len(chunk)

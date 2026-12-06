@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,7 +79,10 @@ func parseDynamicRatioRules(rules []DynamicRatioRule) []parsedDynamicRatioRule {
 // 原因的错误，缓存保持不变。
 func InitDynamicRatioCache() error {
 	var rules []DynamicRatioRule
-	if err := dbstore.DB.Where("enable = ?", true).Order("priority ASC, id ASC").Find(&rules).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "enable"}, Value: true}).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "priority"}}).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
+		Find(&rules).Error; err != nil {
 		return fmt.Errorf("failed to load dynamic ratio rules: %w", err)
 	}
 

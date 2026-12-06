@@ -251,12 +251,12 @@ func TestHandleWithContextKeepsContext(t *testing.T) {
 }
 
 // TestHandleUnwrapsHandleUsedAsSubquery 句柄作子查询传给条件、表名与 Expr 时，生成的语句与
-// 直接传 GORM 连接相同。
+// 直接传 GORM 连接相同；GORM 连接上的子查询把列名经 ? 传入，与句柄给普通名字加引号的写法对应。
 func TestHandleUnwrapsHandleUsedAsSubquery(t *testing.T) {
 	for _, kind := range handleKinds {
 		session := openDryRun(t, kind).Session(&gorm.Session{DryRun: true})
 		handle := dbstore.NewHandle(session, kind)
-		bareSub := session.Table("dbstore_handle_rows").Select("id").Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"})
+		bareSub := session.Table("dbstore_handle_rows").Select("?", clause.Column{Name: "id"}).Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"})
 		handleSub := handle.Table("dbstore_handle_rows").Select("id").Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"})
 
 		cases := []struct {

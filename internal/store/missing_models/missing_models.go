@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/samber/lo"
+	"gorm.io/gorm/clause"
 )
 
 // GetMissingModels 返回启用能力引用、而模型元数据表里没有对应记录的模型名。
@@ -23,7 +24,7 @@ func GetMissingModels() ([]string, error) {
 	for _, chunk := range lo.Chunk(models, dbstore.MaxInListItems) {
 		// 每一段读进自己的切片：查询会把传入的切片重置成这一次的结果
 		var found []string
-		if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("model_name IN ?", chunk).Pluck("model_name", &found).Error; err != nil {
+		if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("? IN ?", clause.Column{Name: "model_name"}, chunk).Pluck("model_name", &found).Error; err != nil {
 			return nil, err
 		}
 		existing = append(existing, found...)

@@ -99,7 +99,7 @@ func enrichLogModelIcons(logs []*Log) {
 	}
 
 	var models []vendormetastore.Model
-	if err := dbstore.DB.Where("status = ?", 1).Find(&models).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "status"}, Value: 1}).Find(&models).Error; err != nil {
 		return
 	}
 
@@ -122,8 +122,8 @@ func enrichLogModelIcons(logs []*Log) {
 		}
 		var vendors []vendorRow
 		if err := dbstore.DB.Table("vendors").
-			Select("id, icon").
-			Where("id IN ? AND deleted_at IS NULL", ids).
+			Select("id", "icon").
+			Where("? IN ? AND ? IS NULL", clause.Column{Name: "id"}, ids, clause.Column{Name: "deleted_at"}).
 			Find(&vendors).Error; err == nil {
 			for _, v := range vendors {
 				if v.Icon != "" {
@@ -154,7 +154,8 @@ func enrichLogModelIcons(logs []*Log) {
 }
 
 func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
-	err = dbstore.LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order("created_at desc, id desc").Limit(common.MaxRecentItems).Find(&logs).Error
+	err = dbstore.LOG_DB.Model(&Log{}).Where(clause.Eq{Column: clause.Column{Name: "token_id"}, Value: tokenId}).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}, Desc: true}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(common.MaxRecentItems).Find(&logs).Error
 	FormatUserLogs(logs, 0)
 	enrichLogModelIcons(logs)
 	return logs, err
@@ -180,22 +181,22 @@ func GetLogsByTokenId(params GetLogsByTokenIdParams) (logs []*Log, total int64, 
 		return nil, 0, errors.New("token_id is required")
 	}
 
-	tx := dbstore.LOG_DB.Where("token_id = ?", params.TokenId)
+	tx := dbstore.LOG_DB.Where(clause.Eq{Column: clause.Column{Name: "token_id"}, Value: params.TokenId})
 	if params.LogType != LogTypeUnknown {
-		tx = tx.Where("type = ?", params.LogType)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: params.LogType})
 	}
 	if params.ModelName != "" {
 		modelNamePattern, patternErr := tokenstore.SanitizeLikePattern(params.ModelName)
 		if patternErr != nil {
 			return nil, 0, patternErr
 		}
-		tx = tx.Where("model_name LIKE ? ESCAPE '!'", modelNamePattern)
+		tx = tx.Where("? LIKE ? ESCAPE '!'", clause.Column{Name: "model_name"}, modelNamePattern)
 	}
 	if params.StartTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", params.StartTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Name: "created_at"}, params.StartTimestamp)
 	}
 	if params.EndTimestamp != 0 {
-		tx = tx.Where("created_at <= ?", params.EndTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Name: "created_at"}, params.EndTimestamp)
 	}
 
 	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
@@ -204,7 +205,7 @@ func GetLogsByTokenId(params GetLogsByTokenIdParams) (logs []*Log, total int64, 
 		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
 	}
 
-	err = tx.Order("created_at desc, id desc").Limit(params.Num).Offset(params.StartIdx).Find(&logs).Error
+	err = tx.Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}, Desc: true}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(params.Num).Offset(params.StartIdx).Find(&logs).Error
 	if err != nil {
 		common.SysError("failed to query logs by token id: " + err.Error())
 		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
@@ -404,23 +405,23 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 	if logType == LogTypeUnknown {
 		tx = dbstore.LOG_DB
 	} else {
-		tx = dbstore.LOG_DB.Where("logs.type = ?", logType)
+		tx = dbstore.LOG_DB.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "type"}, Value: logType})
 	}
 
 	if modelName != "" {
 		tx = tx.Where("? LIKE ? ESCAPE '!'", clause.Column{Table: "logs", Name: "model_name"}, dbstore.EscapeLike(modelName))
 	}
 	if username != "" {
-		tx = tx.Where("logs.username = ?", username)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "username"}, Value: username})
 	}
 	if tokenName != "" {
-		tx = tx.Where("logs.token_name = ?", tokenName)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "token_name"}, Value: tokenName})
 	}
 	if requestId != "" {
-		tx = tx.Where("logs.request_id = ?", requestId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "request_id"}, Value: requestId})
 	}
 	if upstreamRequestId != "" {
-		tx = tx.Where("logs.upstream_request_id = ?", upstreamRequestId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "upstream_request_id"}, Value: upstreamRequestId})
 	}
 	if ip != "" {
 		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ip"}, ip))
@@ -435,13 +436,13 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "http_referer"}, httpReferer))
 	}
 	if startTimestamp != 0 {
-		tx = tx.Where("logs.created_at >= ?", startTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Table: "logs", Name: "created_at"}, startTimestamp)
 	}
 	if endTimestamp != 0 {
-		tx = tx.Where("logs.created_at <= ?", endTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Table: "logs", Name: "created_at"}, endTimestamp)
 	}
 	if channel != 0 {
-		tx = tx.Where("logs.channel_id = ?", channel)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "channel_id"}, Value: channel})
 	}
 	if group != "" {
 		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "group"}, Value: group})
@@ -450,7 +451,7 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Order("logs.created_at desc, logs.id desc").Limit(num).Offset(startIdx).Find(&logs).Error
+	err = tx.Order(clause.OrderByColumn{Column: clause.Column{Table: "logs", Name: "created_at"}, Desc: true}).Order(clause.OrderByColumn{Column: clause.Column{Table: "logs", Name: "id"}, Desc: true}).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -465,9 +466,9 @@ const logSearchCountLimit = 10000
 func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string, ip string, ua string, xTitle string, httpReferer string) (logs []*Log, total int64, err error) {
 	var tx *dbstore.Handle
 	if logType == LogTypeUnknown {
-		tx = dbstore.LOG_DB.Where("logs.user_id = ?", userId)
+		tx = dbstore.LOG_DB.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "user_id"}, Value: userId})
 	} else {
-		tx = dbstore.LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
+		tx = dbstore.LOG_DB.Where("? = ? AND ? = ?", clause.Column{Table: "logs", Name: "user_id"}, userId, clause.Column{Table: "logs", Name: "type"}, logType)
 	}
 
 	if modelName != "" {
@@ -475,16 +476,16 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		if err != nil {
 			return nil, 0, err
 		}
-		tx = tx.Where("logs.model_name LIKE ? ESCAPE '!'", modelNamePattern)
+		tx = tx.Where("? LIKE ? ESCAPE '!'", clause.Column{Table: "logs", Name: "model_name"}, modelNamePattern)
 	}
 	if tokenName != "" {
-		tx = tx.Where("logs.token_name = ?", tokenName)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "token_name"}, Value: tokenName})
 	}
 	if requestId != "" {
-		tx = tx.Where("logs.request_id = ?", requestId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "request_id"}, Value: requestId})
 	}
 	if upstreamRequestId != "" {
-		tx = tx.Where("logs.upstream_request_id = ?", upstreamRequestId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "upstream_request_id"}, Value: upstreamRequestId})
 	}
 	if ip != "" {
 		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ip"}, ip))
@@ -499,10 +500,10 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "http_referer"}, httpReferer))
 	}
 	if startTimestamp != 0 {
-		tx = tx.Where("logs.created_at >= ?", startTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Table: "logs", Name: "created_at"}, startTimestamp)
 	}
 	if endTimestamp != 0 {
-		tx = tx.Where("logs.created_at <= ?", endTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Table: "logs", Name: "created_at"}, endTimestamp)
 	}
 	if group != "" {
 		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "group"}, Value: group})
@@ -512,7 +513,7 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		common.SysError("failed to count user logs: " + err.Error())
 		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
 	}
-	err = tx.Order("logs.created_at desc, logs.id desc").Limit(num).Offset(startIdx).Find(&logs).Error
+	err = tx.Order(clause.OrderByColumn{Column: clause.Column{Table: "logs", Name: "created_at"}, Desc: true}).Order(clause.OrderByColumn{Column: clause.Column{Table: "logs", Name: "id"}, Desc: true}).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
 		common.SysError("failed to search user logs: " + err.Error())
 		return nil, 0, fmt.Errorf("查询日志失败: %w", err)
@@ -554,35 +555,35 @@ func (filter LogStatFilter) HasLogOnlyFilters() bool {
 // buildStatConditions 构建统计查询的通用 WHERE 条件
 func buildStatConditions(tx *dbstore.Handle, filter LogStatFilter, startTimestamp int64, endTimestamp int64) (*dbstore.Handle, error) {
 	if filter.Username != "" {
-		tx = tx.Where("logs.username = ?", filter.Username)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "username"}, Value: filter.Username})
 	}
 	if filter.TokenName != "" {
-		tx = tx.Where("logs.token_name = ?", filter.TokenName)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "token_name"}, Value: filter.TokenName})
 	}
 	if startTimestamp != 0 {
-		tx = tx.Where("logs.created_at >= ?", startTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Table: "logs", Name: "created_at"}, startTimestamp)
 	}
 	if endTimestamp != 0 {
-		tx = tx.Where("logs.created_at <= ?", endTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Table: "logs", Name: "created_at"}, endTimestamp)
 	}
 	if filter.ModelName != "" {
 		modelNamePattern, err := tokenstore.SanitizeLikePattern(filter.ModelName)
 		if err != nil {
 			return nil, err
 		}
-		tx = tx.Where("logs.model_name LIKE ? ESCAPE '!'", modelNamePattern)
+		tx = tx.Where("? LIKE ? ESCAPE '!'", clause.Column{Table: "logs", Name: "model_name"}, modelNamePattern)
 	}
 	if filter.Channel != 0 {
-		tx = tx.Where("logs.channel_id = ?", filter.Channel)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "channel_id"}, Value: filter.Channel})
 	}
 	if filter.Group != "" {
 		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "group"}, Value: filter.Group})
 	}
 	if filter.RequestId != "" {
-		tx = tx.Where("logs.request_id = ?", filter.RequestId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "request_id"}, Value: filter.RequestId})
 	}
 	if filter.UpstreamRequestId != "" {
-		tx = tx.Where("logs.upstream_request_id = ?", filter.UpstreamRequestId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Table: "logs", Name: "upstream_request_id"}, Value: filter.UpstreamRequestId})
 	}
 	if filter.Ip != "" {
 		tx = tx.Where(dbstore.Contains(clause.Column{Table: "logs", Name: "ip"}, filter.Ip))
@@ -602,45 +603,45 @@ func buildStatConditions(tx *dbstore.Handle, filter LogStatFilter, startTimestam
 // SumUsedQuota returns quota, realtime RPM/TPM, and success/failure counts for logs matching the filter.
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, filter LogStatFilter) (stat Stat, err error) {
 	// 额度统计查询
-	tx := dbstore.LOG_DB.Table("logs").Select("sum(quota) quota")
+	tx := dbstore.LOG_DB.Table("logs").Select("sum(?) ?", clause.Column{Name: "quota"}, clause.Column{Name: "quota"})
 	tx, err = buildStatConditions(tx, filter, startTimestamp, endTimestamp)
 	if err != nil {
 		return stat, err
 	}
 	if logType != LogTypeUnknown {
-		tx = tx.Where("type = ?", logType)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: logType})
 	} else {
-		tx = tx.Where("type = ?", LogTypeConsume)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: LogTypeConsume})
 	}
 
 	// rpm和tpm查询（最近60秒）
-	rpmTpmQuery := dbstore.LOG_DB.Table("logs").Select("count(*) rpm, sum(prompt_tokens) + sum(completion_tokens) tpm")
+	rpmTpmQuery := dbstore.LOG_DB.Table("logs").Select("count(*) ?, sum(?) + sum(?) ?", clause.Column{Name: "rpm"}, clause.Column{Name: "prompt_tokens"}, clause.Column{Name: "completion_tokens"}, clause.Column{Name: "tpm"})
 	rpmTpmQuery, err = buildStatConditions(rpmTpmQuery, filter, 0, 0)
 	if err != nil {
 		return stat, err
 	}
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
-	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
+	rpmTpmQuery = rpmTpmQuery.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: LogTypeConsume})
+	rpmTpmQuery = rpmTpmQuery.Where("? >= ?", clause.Column{Name: "created_at"}, time.Now().Add(-60*time.Second).Unix())
 
 	// 成功次数查询
-	successQuery := dbstore.LOG_DB.Table("logs").Select("count(*) success_count")
+	successQuery := dbstore.LOG_DB.Table("logs").Select("count(*) ?", clause.Column{Name: "success_count"})
 	successQuery, err = buildStatConditions(successQuery, filter, startTimestamp, endTimestamp)
 	if err != nil {
 		return stat, err
 	}
 	if logType != LogTypeUnknown {
-		successQuery = successQuery.Where("type = ?", logType)
+		successQuery = successQuery.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: logType})
 	} else {
-		successQuery = successQuery.Where("type = ?", LogTypeConsume)
+		successQuery = successQuery.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: LogTypeConsume})
 	}
 
 	// 失败次数查询
-	failQuery := dbstore.LOG_DB.Table("logs").Select("count(*) fail_count")
+	failQuery := dbstore.LOG_DB.Table("logs").Select("count(*) ?", clause.Column{Name: "fail_count"})
 	failQuery, err = buildStatConditions(failQuery, filter, startTimestamp, endTimestamp)
 	if err != nil {
 		return stat, err
 	}
-	failQuery = failQuery.Where("type = ?", LogTypeError)
+	failQuery = failQuery.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: LogTypeError})
 
 	var quotaResult struct {
 		Quota int `json:"quota"`
@@ -685,13 +686,13 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, filter 
 
 // QueryRpmTpm 实时查询最近60秒的 RPM 和 TPM，供 DataExport 模式复用
 func QueryRpmTpm(filter LogStatFilter) (rpm int, tpm int, err error) {
-	q := dbstore.LOG_DB.Table("logs").Select("count(*) rpm, sum(prompt_tokens) + sum(completion_tokens) tpm")
+	q := dbstore.LOG_DB.Table("logs").Select("count(*) ?, sum(?) + sum(?) ?", clause.Column{Name: "rpm"}, clause.Column{Name: "prompt_tokens"}, clause.Column{Name: "completion_tokens"}, clause.Column{Name: "tpm"})
 	q, buildErr := buildStatConditions(q, filter, 0, 0)
 	if buildErr != nil {
 		return 0, 0, buildErr
 	}
-	q = q.Where("type = ?", LogTypeConsume)
-	q = q.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
+	q = q.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: LogTypeConsume})
+	q = q.Where("? >= ?", clause.Column{Name: "created_at"}, time.Now().Add(-60*time.Second).Unix())
 
 	var result struct {
 		Rpm int `json:"rpm"`
@@ -724,10 +725,10 @@ func DeleteLogsInRange(ctx context.Context, startTimestamp, endTimestamp int64, 
 	}
 	tx := dbstore.LOG_DB.WithContext(ctx).Model(&Log{})
 	if startTimestamp > 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Name: "created_at"}, startTimestamp)
 	}
 	if endTimestamp > 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Name: "created_at"}, endTimestamp)
 	}
 	return tx.DeleteInBatches(limit)
 }

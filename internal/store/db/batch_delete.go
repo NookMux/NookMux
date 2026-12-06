@@ -115,13 +115,13 @@ func newBatchDeleter(query *gorm.DB, batchSize int) (*batchDeleter, error) {
 	if stmt.Model == nil {
 		return nil, errors.New("按主键分批删除需要通过 Model 指定模型")
 	}
+	if len(stmt.Selects) > 0 || len(stmt.Omits) > 0 || stmt.Distinct || len(stmt.Preloads) > 0 || len(stmt.ColumnMapping) > 0 {
+		return nil, errors.New("按主键分批删除只取用 Model、Where 与 Order，查询里不能带 Select、Omit、Distinct、Preload 或 ColumnMapping")
+	}
 	for name := range stmt.Clauses {
 		if name != "WHERE" && name != "ORDER BY" {
 			return nil, fmt.Errorf("按主键分批删除只取用 Model、Where 与 Order，查询里出现了子句 %q", name)
 		}
-	}
-	if len(stmt.Selects) > 0 || len(stmt.Omits) > 0 || stmt.Distinct || len(stmt.Preloads) > 0 || len(stmt.ColumnMapping) > 0 {
-		return nil, errors.New("按主键分批删除只取用 Model、Where 与 Order，查询里不能带 Select、Omit、Distinct、Preload 或 ColumnMapping")
 	}
 	if stmt.Table != "" {
 		return nil, errors.New("按主键分批删除只删 Model 对应的表，查询里不能带 Table")
