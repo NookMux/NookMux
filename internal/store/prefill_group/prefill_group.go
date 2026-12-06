@@ -99,7 +99,7 @@ func IsPrefillGroupNameDuplicated(id int, name string) (bool, error) {
 		return false, nil
 	}
 	var cnt int64
-	err := dbstore.DB.Model(&PrefillGroup{}).Where("name = ? AND id <> ?", name, id).Count(&cnt).Error
+	err := dbstore.DB.Model(&PrefillGroup{}).Where("? = ? AND ? <> ?", clause.Column{Name: "name"}, name, clause.Column{Name: "id"}, id).Count(&cnt).Error
 	return cnt > 0, err
 }
 
@@ -107,7 +107,7 @@ func IsPrefillGroupNameDuplicated(id int, name string) (bool, error) {
 // 分组不在库里或已软删除时不写入任何行。
 func (g *PrefillGroup) Update() error {
 	g.UpdatedTime = common.GetTimestamp()
-	return dbstore.DB.Model(&PrefillGroup{}).Where("id = ?", g.Id).
+	return dbstore.DB.Model(&PrefillGroup{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: g.Id}).
 		Select("name", "type", "items", "description", "updated_time").
 		Updates(g).Error
 }
@@ -131,9 +131,9 @@ func GetAllPrefillGroups(groupType string) ([]*PrefillGroup, error) {
 	var groups []*PrefillGroup
 	query := dbstore.DB.Model(&PrefillGroup{})
 	if groupType != "" {
-		query = query.Where("type = ?", groupType)
+		query = query.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: groupType})
 	}
-	if err := query.Order("updated_time DESC").Find(&groups).Error; err != nil {
+	if err := query.Order(clause.OrderByColumn{Column: clause.Column{Name: "updated_time"}, Desc: true}).Find(&groups).Error; err != nil {
 		return nil, err
 	}
 	return groups, nil

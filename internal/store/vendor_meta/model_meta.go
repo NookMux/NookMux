@@ -65,7 +65,7 @@ func IsModelNameDuplicated(id int, name string) (bool, error) {
 		return false, nil
 	}
 	var cnt int64
-	err := dbstore.DB.Model(&Model{}).Where("model_name = ? AND id <> ?", name, id).Count(&cnt).Error
+	err := dbstore.DB.Model(&Model{}).Where("? = ? AND ? <> ?", clause.Column{Name: "model_name"}, name, clause.Column{Name: "id"}, id).Count(&cnt).Error
 	return cnt > 0, err
 }
 
@@ -73,7 +73,7 @@ func IsModelNameDuplicated(id int, name string) (bool, error) {
 // 模型不在库里或已软删除时不写入任何行。
 func (mi *Model) Update() error {
 	mi.UpdatedTime = common.GetTimestamp()
-	return dbstore.DB.Model(&Model{}).Where("id = ?", mi.Id).
+	return dbstore.DB.Model(&Model{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: mi.Id}).
 		Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "context_length", "max_output_tokens", "input_modalities", "output_modalities", "capabilities", "knowledge_cutoff", "release_date", "parameter_count", "status", "sync_official", "name_rule", "updated_time").
 		Updates(mi).Error
 }
@@ -89,7 +89,7 @@ func GetVendorModelCounts() (map[int64]int64, error) {
 		Count    int64
 	}
 	if err := dbstore.DB.Model(&Model{}).
-		Select("vendor_id as vendor_id, count(*) as count").
+		Select("? as ?, count(*) as ?", clause.Column{Name: "vendor_id"}, clause.Column{Name: "vendor_id"}, clause.Column{Name: "count"}).
 		Group("vendor_id").
 		Scan(&stats).Error; err != nil {
 		return nil, err
@@ -103,7 +103,7 @@ func GetVendorModelCounts() (map[int64]int64, error) {
 
 func GetAllModels(offset int, limit int) ([]*Model, error) {
 	var models []*Model
-	err := dbstore.DB.Order("id DESC").Offset(offset).Limit(limit).Find(&models).Error
+	err := dbstore.DB.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Offset(offset).Limit(limit).Find(&models).Error
 	return models, err
 }
 
@@ -119,7 +119,7 @@ func GetModelByID(id int) (*Model, error) {
 // GetModelByName 按模型名取出模型，没有这个名字的模型时返回 dbstore.ErrNotFound。
 func GetModelByName(name string) (*Model, error) {
 	var model Model
-	if err := dbstore.DB.Where("model_name = ?", name).First(&model).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: name}).First(&model).Error; err != nil {
 		return nil, err
 	}
 	return &model, nil
@@ -131,7 +131,7 @@ func GetSyncableModelsByNames(names []string) ([]Model, error) {
 	var models []Model
 	for _, chunk := range lo.Chunk(lo.Uniq(names), dbstore.MaxInListItems) {
 		var found []Model
-		if err := dbstore.DB.Where("model_name IN ? AND sync_official <> 0", chunk).Find(&found).Error; err != nil {
+		if err := dbstore.DB.Where("? IN ? AND ? <> ?", clause.Column{Name: "model_name"}, chunk, clause.Column{Name: "sync_official"}, 0).Find(&found).Error; err != nil {
 			return nil, err
 		}
 		models = append(models, found...)
@@ -142,7 +142,7 @@ func GetSyncableModelsByNames(names []string) ([]Model, error) {
 // ListEnabledModels 取出全部启用的模型（status 为 1）。
 func ListEnabledModels() ([]Model, error) {
 	var models []Model
-	err := dbstore.DB.Where("status = ?", 1).Find(&models).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "status"}, Value: 1}).Find(&models).Error
 	return models, err
 }
 
@@ -155,7 +155,7 @@ func CountAllModels() (int64, error) {
 
 // UpdateModelStatus 只把 id 所指模型的状态改成 status。
 func UpdateModelStatus(id int, status int) error {
-	return dbstore.DB.Model(&Model{}).Where("id = ?", id).Update("status", status).Error
+	return dbstore.DB.Model(&Model{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Update("status", status).Error
 }
 
 func MatchModelMeta(modelName string, models []Model) *Model {
@@ -201,11 +201,13 @@ func GetBoundChannelsByModelsMap(modelNames []string) (map[string][]BoundChannel
 		err := dbstore.DB.Table("channels").
 			// 去重标记在 Select 时写入子句，所以 Distinct 先于 Select。
 			Distinct().
-			Select("? as ?, channels.name as name, channels.type as type",
-				clause.Column{Table: "abilities", Name: "model"}, clause.Column{Name: "model"}).
-			Joins("JOIN abilities ON abilities.channel_id = channels.id").
-			Where("? IN ? AND abilities.enabled = ?",
-				clause.Column{Table: "abilities", Name: "model"}, chunk, true).
+			Select("? as ?, ? as ?, ? as ?",
+				clause.Column{Table: "abilities", Name: "model"}, clause.Column{Name: "model"},
+				clause.Column{Table: "channels", Name: "name"}, clause.Column{Name: "name"},
+				clause.Column{Table: "channels", Name: "type"}, clause.Column{Name: "type"}).
+			Joins("JOIN ? ON ? = ?", clause.Table{Name: "abilities"}, clause.Column{Table: "abilities", Name: "channel_id"}, clause.Column{Table: "channels", Name: "id"}).
+			Where("? IN ? AND ? = ?",
+				clause.Column{Table: "abilities", Name: "model"}, chunk, clause.Column{Table: "abilities", Name: "enabled"}, true).
 			Scan(&rows).Error
 		if err != nil {
 			return nil, err
@@ -222,20 +224,21 @@ func SearchModels(keyword string, vendor string, offset int, limit int) ([]*Mode
 	db := dbstore.DB.Model(&Model{})
 	if keyword != "" {
 		like := "%" + dbstore.EscapeLike(keyword) + "%"
-		db = db.Where("model_name LIKE ? ESCAPE '!' OR tags LIKE ? ESCAPE '!'", like, like)
+		db = db.Where("? LIKE ? ESCAPE '!' OR ? LIKE ? ESCAPE '!'", clause.Column{Name: "model_name"}, like, clause.Column{Name: "tags"}, like)
 	}
 	if vendor != "" {
 		if vid, err := strconv.Atoi(vendor); err == nil {
-			db = db.Where("models.vendor_id = ?", vid)
+			db = db.Where("? = ?", clause.Column{Table: "models", Name: "vendor_id"}, vid)
 		} else {
-			db = db.Joins("JOIN vendors ON vendors.id = models.vendor_id").Where("vendors.name LIKE ? ESCAPE '!'", "%"+dbstore.EscapeLike(vendor)+"%")
+			db = db.Joins("JOIN ? ON ? = ?", clause.Table{Name: "vendors"}, clause.Column{Table: "vendors", Name: "id"}, clause.Column{Table: "models", Name: "vendor_id"}).
+				Where("? LIKE ? ESCAPE '!'", clause.Column{Table: "vendors", Name: "name"}, "%"+dbstore.EscapeLike(vendor)+"%")
 		}
 	}
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	if err := db.Order("models.id DESC").Offset(offset).Limit(limit).Find(&models).Error; err != nil {
+	if err := db.Order(clause.OrderByColumn{Column: clause.Column{Table: "models", Name: "id"}, Desc: true}).Offset(offset).Limit(limit).Find(&models).Error; err != nil {
 		return nil, 0, err
 	}
 	return models, total, nil

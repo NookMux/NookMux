@@ -116,9 +116,9 @@ func CheckUserExistOrDeleted(username string, email string) (bool, error) {
 	// check email if empty
 	var err error
 	if email == "" {
-		err = dbstore.DB.Unscoped().First(&user, "username = ?", username).Error
+		err = dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).First(&user).Error
 	} else {
-		err = dbstore.DB.Unscoped().First(&user, "username = ? or email = ?", username, email).Error
+		err = dbstore.DB.Unscoped().Where("? = ? OR ? = ?", clause.Column{Name: "username"}, username, clause.Column{Name: "email"}, email).First(&user).Error
 	}
 	if err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
@@ -155,7 +155,7 @@ func GetAllUsers(pageInfo *common.PageInfo) ([]*User, int64, error) {
 		return nil, 0, err
 	}
 
-	err := dbstore.DB.Unscoped().Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).
+	err := dbstore.DB.Unscoped().Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).
 		Omit("password", "access_token").Find(&users).Error
 	if err != nil {
 		return nil, 0, err
@@ -195,16 +195,16 @@ func SearchUsersAdvanced(username, displayName, email, linuxDoId, githubId, stat
 
 	switch status {
 	case "1":
-		query = query.Where("status = ? AND deleted_at IS NULL", common.UserStatusEnabled)
+		query = query.Where("? = ? AND ? IS NULL", clause.Column{Name: "status"}, common.UserStatusEnabled, clause.Column{Name: "deleted_at"})
 	case "2":
-		query = query.Where("status = ? AND deleted_at IS NULL", common.UserStatusDisabled)
+		query = query.Where("? = ? AND ? IS NULL", clause.Column{Name: "status"}, common.UserStatusDisabled, clause.Column{Name: "deleted_at"})
 	case "3":
-		query = query.Where("deleted_at IS NOT NULL")
+		query = query.Where("? IS NOT NULL", clause.Column{Name: "deleted_at"})
 	}
 
 	if role != "" {
 		if roleInt, err := strconv.Atoi(role); err == nil {
-			query = query.Where("role = ?", roleInt)
+			query = query.Where(clause.Eq{Column: clause.Column{Name: "role"}, Value: roleInt})
 		}
 	}
 
@@ -216,7 +216,7 @@ func SearchUsersAdvanced(username, displayName, email, linuxDoId, githubId, stat
 		return nil, 0, err
 	}
 
-	if err := query.Omit("password", "access_token").Order("id desc").Limit(num).Offset(startIdx).Find(&users).Error; err != nil {
+	if err := query.Omit("password", "access_token").Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(num).Offset(startIdx).Find(&users).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -259,7 +259,7 @@ func GetUserIdByAffCode(affCode string) (int, error) {
 		return 0, errors.New("affCode 为空！")
 	}
 	var user User
-	err := dbstore.DB.Select("id").First(&user, "aff_code = ?", affCode).Error
+	err := dbstore.DB.Select("id").Where(clause.Eq{Column: clause.Column{Name: "aff_code"}, Value: affCode}).First(&user).Error
 	return user.Id, err
 }
 
@@ -279,11 +279,11 @@ func HardDeleteUserByIdTx(tx *dbstore.Handle, id int) error {
 // 邀请人不存在时返回 MsgUserInviterNotFound。
 func inviteUserTx(tx *dbstore.Handle, inviterId int, reward int) error {
 	updates := map[string]interface{}{
-		"aff_count":   dbstore.Expr("aff_count + 1"),
-		"aff_quota":   dbstore.Expr("aff_quota + ?", reward),
+		"aff_count":   dbstore.Expr("? + ?", clause.Column{Name: "aff_count"}, 1),
+		"aff_quota":   dbstore.Expr("? + ?", clause.Column{Name: "aff_quota"}, reward),
 		"aff_history": dbstore.Expr("aff_history + ?", reward),
 	}
-	result := tx.Model(&User{}).Where("id = ?", inviterId).Updates(updates)
+	result := tx.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: inviterId}).Updates(updates)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -312,7 +312,7 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 
 		user.AffQuota -= quota
 		user.Quota += quota
-		return tx.Model(&User{}).Where("id = ?", user.Id).
+		return tx.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: user.Id}).
 			Updates(map[string]interface{}{"aff_quota": user.AffQuota, "quota": user.Quota}).Error
 	})
 }
@@ -514,7 +514,7 @@ func (user *User) InsertBannedPlaceholder() error {
 // UpdateUserAccessToken 定向更新访问令牌列。令牌轮换只写令牌列，不携带
 // 用户快照，避免并发变动的配额/状态等敏感列被陈旧值覆盖。
 func UpdateUserAccessToken(id int, token string) error {
-	result := dbstore.DB.Model(&User{}).Where("id = ?", id).Update("access_token", token)
+	result := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Update("access_token", token)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -526,7 +526,7 @@ func UpdateUserAccessToken(id int, token string) error {
 
 // UpdateUserAffCode 定向更新邀请码列。
 func UpdateUserAffCode(id int, affCode string) error {
-	result := dbstore.DB.Model(&User{}).Where("id = ?", id).Update("aff_code", affCode)
+	result := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Update("aff_code", affCode)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -543,7 +543,7 @@ func UpdateUserBindColumn(userId int, column string, value string) error {
 	if !allowed[column] {
 		return errors.New("非法绑定列：" + column)
 	}
-	result := dbstore.DB.Model(&User{}).Where("id = ?", userId).Update(column, value)
+	result := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).Update(column, value)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -562,7 +562,7 @@ func UpdateUserSetting(userId int, setting shared.UserSetting) error {
 		return err
 	}
 	settingValue := string(settingBytes)
-	result := dbstore.DB.Model(&User{}).Where("id = ?", userId).Update("setting", settingValue)
+	result := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).Update("setting", settingValue)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -576,8 +576,8 @@ func UpdateUserSetting(userId int, setting shared.UserSetting) error {
 // 重置口令等凭证变更与它放进同一个事务，任一步失败整体回滚。携带旧版本的既有会话在下一请求即被
 // 拒绝（authHelper 每请求比对），实现全端强制下线；事务提交之后由调用方失效该用户的缓存。
 func BumpAuthVersionTx(tx *dbstore.Handle, userId int) error {
-	return tx.Model(&User{}).Where("id = ?", userId).
-		Update("auth_version", dbstore.Expr("auth_version + 1")).Error
+	return tx.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).
+		Update("auth_version", dbstore.Expr("? + ?", clause.Column{Name: "auth_version"}, 1)).Error
 }
 
 // UpdateTx 在 tx 内写入用户自己的资料，updatePassword 为 true 时先把新口令做 bcrypt 哈希并一同写入，
@@ -733,7 +733,7 @@ func (user *User) ValidateAndFill() (err error) {
 		return dbstore.ErrUserEmptyCredentials
 	}
 	// find buy username or email
-	err = dbstore.DB.Where("username = ? OR email = ?", username, username).First(user).Error
+	err = dbstore.DB.Where("? = ? OR ? = ?", clause.Column{Name: "username"}, username, clause.Column{Name: "email"}, username).First(user).Error
 	if err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			// 账号不存在分支执行一次与命中分支等 KDF 开销的口令比对，仅用于
@@ -805,7 +805,7 @@ func GetUniqueUserByEmail(email string) (*User, error) {
 		return nil, ErrEmailNotFound
 	}
 	var users []User
-	if err := dbstore.DB.Unscoped().Where("email = ?", normalized).Limit(2).Find(&users).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "email"}, Value: normalized}).Limit(2).Find(&users).Error; err != nil {
 		return nil, err
 	}
 	switch len(users) {
@@ -820,7 +820,7 @@ func GetUniqueUserByEmail(email string) (*User, error) {
 
 // UpdateUserEmailColumn 定向更新邮箱列，绑定操作不携带用户快照。
 func UpdateUserEmailColumn(userId int, email string) error {
-	result := dbstore.DB.Model(&User{}).Where("id = ?", userId).Update("email", email)
+	result := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).Update("email", email)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -850,7 +850,7 @@ func ResetUserPasswordByEmail(email string, password string) (int, error) {
 	// 写入新口令与递增凭证版本号在同一个事务里完成，任一步失败整体回滚；该账户的既有会话在
 	// 下一请求被拒绝。
 	err = dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
-		if err := tx.Model(&User{}).Where("id = ?", user.Id).Update("password", hashedPassword).Error; err != nil {
+		if err := tx.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: user.Id}).Update("password", hashedPassword).Error; err != nil {
 			return err
 		}
 		return BumpAuthVersionTx(tx, user.Id)
@@ -885,7 +885,7 @@ func normalizeAccessToken(authorization string) string {
 // IsAccessTokenTaken 报告访问令牌 token 是否已被某个未软删除的用户占用。查询出错时返回错误。
 func IsAccessTokenTaken(token string) (bool, error) {
 	var user User
-	return dbstore.RecordExist(dbstore.DB.Where("access_token = ?", token).First(&user).Error)
+	return dbstore.RecordExist(dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "access_token"}, Value: token}).First(&user).Error)
 }
 
 func ValidateAccessToken(authorization string) (user *User, err error) {
@@ -894,7 +894,7 @@ func ValidateAccessToken(authorization string) (user *User, err error) {
 		return nil, dbstore.ErrTokenInvalid
 	}
 	user = &User{}
-	result := dbstore.DB.Where("access_token = ? AND access_token <> ''", token).Limit(1).Find(user)
+	result := dbstore.DB.Where("? = ? AND ? <> ''", clause.Column{Name: "access_token"}, token, clause.Column{Name: "access_token"}, "").Limit(1).Find(user)
 	if result.Error != nil {
 		return nil, fmt.Errorf("%w: %v", dbstore.ErrDatabase, result.Error)
 	}
@@ -1030,7 +1030,7 @@ func IncreaseUserQuotaTx(tx *dbstore.Handle, id int, quota int) error {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
-	return tx.Model(&User{}).Where("id = ?", id).Update("quota", dbstore.Expr("quota + ?", quota)).Error
+	return tx.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Update("quota", dbstore.Expr("? + ?", clause.Column{Name: "quota"}, quota)).Error
 }
 
 // DecreaseUserQuotaTx 在 tx 内从用户 id 的余额扣减 quota，不触碰缓存。扣减是一条带余额条件的更新：余额不足时
@@ -1041,8 +1041,8 @@ func DecreaseUserQuotaTx(tx *dbstore.Handle, id int, quota int) error {
 		return errors.New("quota 不能为负数！")
 	}
 	result := tx.Model(&User{}).
-		Where("id = ? AND quota >= ?", id, quota).
-		Update("quota", dbstore.Expr("quota - ?", quota))
+		Where("? = ? AND ? >= ?", clause.Column{Name: "id"}, id, clause.Column{Name: "quota"}, quota).
+		Update("quota", dbstore.Expr("? - ?", clause.Column{Name: "quota"}, quota))
 	if result.Error != nil {
 		return result.Error
 	}
@@ -1081,7 +1081,7 @@ func SubtractUserQuota(id int, value int) error {
 // OverrideUserQuota 把用户 id 的余额写成 quota，只写库、不开事务、不触碰缓存：用户缓存与令牌缓存由调用方在
 // 操作日志与审计日志之后失效一次。
 func OverrideUserQuota(id int, quota int) error {
-	return dbstore.DB.Model(&User{}).Where("id = ?", id).Update("quota", quota).Error
+	return dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Update("quota", quota).Error
 }
 
 func DeltaUpdateUserQuota(id int, delta int) (err error) {
@@ -1103,7 +1103,7 @@ func DeltaUpdateUserQuota(id int, delta int) (err error) {
 // FindRootUser 返回主键最小的未软删除的超级管理员；没有时返回 dbstore.ErrNotFound，其余数据库错误原样返回。
 func FindRootUser() (*User, error) {
 	var user *User
-	if err := dbstore.DB.Where("role = ?", common.RoleRootUser).First(&user).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "role"}, Value: common.RoleRootUser}).First(&user).Error; err != nil {
 		return nil, err
 	}
 	return user, nil
@@ -1125,10 +1125,10 @@ func UpdateUserUsedQuotaAndRequestCount(id int, quota int) {
 }
 
 func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) {
-	err := dbstore.DB.Model(&User{}).Where("id = ?", id).Updates(
+	err := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(
 		map[string]interface{}{
-			"used_quota":    dbstore.Expr("used_quota + ?", quota),
-			"request_count": dbstore.Expr("request_count + ?", count),
+			"used_quota":    dbstore.Expr("? + ?", clause.Column{Name: "used_quota"}, quota),
+			"request_count": dbstore.Expr("? + ?", clause.Column{Name: "request_count"}, count),
 		},
 	).Error
 	if err != nil {
@@ -1147,11 +1147,11 @@ func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, r
 		return
 	}
 
-	err := dbstore.DB.Model(&User{}).Where("id = ?", id).Updates(
+	err := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(
 		map[string]interface{}{
-			"quota":         dbstore.Expr("quota + ?", quota),
-			"used_quota":    dbstore.Expr("used_quota + ?", usedQuota),
-			"request_count": dbstore.Expr("request_count + ?", requestCount),
+			"quota":         dbstore.Expr("? + ?", clause.Column{Name: "quota"}, quota),
+			"used_quota":    dbstore.Expr("? + ?", clause.Column{Name: "used_quota"}, usedQuota),
+			"request_count": dbstore.Expr("? + ?", clause.Column{Name: "request_count"}, requestCount),
 		},
 	).Error
 	if err != nil {
@@ -1166,12 +1166,12 @@ func IncrementMediaConvertedCount(id int, imageCount int, videoCount int) {
 	}
 	updates := map[string]interface{}{}
 	if imageCount > 0 {
-		updates["image_converted_count"] = dbstore.Expr("image_converted_count + ?", imageCount)
+		updates["image_converted_count"] = dbstore.Expr("? + ?", clause.Column{Name: "image_converted_count"}, imageCount)
 	}
 	if videoCount > 0 {
-		updates["video_converted_count"] = dbstore.Expr("video_converted_count + ?", videoCount)
+		updates["video_converted_count"] = dbstore.Expr("? + ?", clause.Column{Name: "video_converted_count"}, videoCount)
 	}
-	err := dbstore.DB.Model(&User{}).Where("id = ?", id).Updates(updates).Error
+	err := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(updates).Error
 	if err != nil {
 		common.SysError("failed to update user media converted count: " + err.Error())
 	}
@@ -1218,7 +1218,7 @@ func (user *User) FillUserByLinuxDOId() error {
 	if user.LinuxDOId == "" {
 		return errors.New("linux do id is empty")
 	}
-	return dbstore.DB.Where("linux_do_id = ?", user.LinuxDOId).First(user).Error
+	return dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "linux_do_id"}, Value: user.LinuxDOId}).First(user).Error
 }
 
 // userExistsUnscoped 报告含软删除用户在内是否有行满足 condition，查询出错时原样返回错误。
@@ -1235,26 +1235,26 @@ func userExistsUnscoped(condition clause.Expression) (bool, error) {
 // 供调用方区分 0 / 1 / N 命中并决定预创建、封禁还是返回候选清单。
 func GetUsersByEmailUnscoped(email string) ([]User, error) {
 	var users []User
-	err := dbstore.DB.Unscoped().Where("email = ?", email).Find(&users).Error
+	err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "email"}, Value: email}).Find(&users).Error
 	return users, err
 }
 
 // CountUsersByEmailUnscoped 统计占用邮箱 email 的用户数，软删除的用户计入。查询出错时原样返回错误。
 func CountUsersByEmailUnscoped(email string) (int64, error) {
 	var count int64
-	err := dbstore.DB.Unscoped().Model(&User{}).Where("email = ?", email).Count(&count).Error
+	err := dbstore.DB.Unscoped().Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "email"}, Value: email}).Count(&count).Error
 	return count, err
 }
 
 func GetUsersByGitHubIdUnscoped(githubId string) ([]User, error) {
 	var users []User
-	err := dbstore.DB.Unscoped().Where("github_id = ?", githubId).Find(&users).Error
+	err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "github_id"}, Value: githubId}).Find(&users).Error
 	return users, err
 }
 
 func GetUsersByLinuxDOIdUnscoped(linuxDOId string) ([]User, error) {
 	var users []User
-	err := dbstore.DB.Unscoped().Where("linux_do_id = ?", linuxDOId).Find(&users).Error
+	err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "linux_do_id"}, Value: linuxDOId}).Find(&users).Error
 	return users, err
 }
 
@@ -1266,13 +1266,13 @@ func IsUsernameTakenUnscoped(username string) (bool, error) {
 
 // UpdateLastLoginAt updates the user's last login timestamp
 func UpdateLastLoginAt(id int) error {
-	return dbstore.DB.Model(&User{}).Where("id = ?", id).Update("last_login_at", common.GetTimestamp()).Error
+	return dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Update("last_login_at", common.GetTimestamp()).Error
 }
 
 // RootUserExists 报告是否存在未软删除的超级管理员。查询出错时返回错误。
 func RootUserExists() (bool, error) {
 	var user User
-	err := dbstore.DB.Where("role = ?", common.RoleRootUser).First(&user).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "role"}, Value: common.RoleRootUser}).First(&user).Error
 	if errors.Is(err, dbstore.ErrNotFound) {
 		return false, nil
 	}
@@ -1285,7 +1285,7 @@ func RootUserExists() (bool, error) {
 // CleanupEmptyAccessTokens 清理历史上写入的空字符串 access_token（应为 NULL）。
 // 由 dbmigrate 在主库迁移完成后调用；空字符串会让"未设置"与"已设置为空"混淆。
 func CleanupEmptyAccessTokens() error {
-	if err := dbstore.DB.Model(&User{}).Where("access_token = ?", "").Update("access_token", nil).Error; err != nil {
+	if err := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "access_token"}, Value: ""}).Update("access_token", nil).Error; err != nil {
 		return fmt.Errorf("clean up empty access tokens: %w", err)
 	}
 	return nil

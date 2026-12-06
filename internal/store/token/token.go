@@ -136,7 +136,7 @@ func (token *Token) GetIpLimits() []string {
 
 func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
 	var tokens []*Token
-	err := dbstore.DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(num).Offset(startIdx).Find(&tokens).Error
 	return tokens, err
 }
 
@@ -201,7 +201,7 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 		}
 	}
 
-	baseQuery := dbstore.DB.Model(&Token{}).Where("user_id = ?", userId)
+	baseQuery := dbstore.DB.Model(&Token{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId})
 
 	// group 非空才加等值过滤，空字符串保留原有不过滤行为
 	if group != "" {
@@ -211,7 +211,7 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 	// status > 0 时按等值过滤（1=启用 2=禁用 3=过期 4=额度耗尽）；
 	// 0 或负值表示不过滤，保留原行为。等值条件三库（SQLite/MySQL/PostgreSQL）均兼容。
 	if status > 0 {
-		baseQuery = baseQuery.Where("status = ?", status)
+		baseQuery = baseQuery.Where(clause.Eq{Column: clause.Column{Name: "status"}, Value: status})
 	}
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）。all=true 时用于新 UI 的单框搜索，名称或密钥匹配其一即可。
@@ -232,7 +232,7 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 			if err != nil {
 				return nil, 0, err
 			}
-			baseQuery = baseQuery.Where("name LIKE ? ESCAPE '!'", keywordPattern)
+			baseQuery = baseQuery.Where("? LIKE ? ESCAPE '!'", clause.Column{Name: "name"}, keywordPattern)
 		}
 		if token != "" {
 			tokenPattern, err := SanitizeLikePattern(token)
@@ -251,7 +251,7 @@ func SearchUserTokens(userId int, keyword string, token string, group string, st
 	}
 
 	// 再分页查数据
-	err = baseQuery.Order("id desc").Offset(offset).Limit(limit).Find(&tokens).Error
+	err = baseQuery.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Offset(offset).Limit(limit).Find(&tokens).Error
 	if err != nil {
 		common.SysError("failed to search tokens: " + err.Error())
 		return nil, 0, fmt.Errorf("搜索令牌失败: %w", err)
@@ -390,7 +390,7 @@ func GetTokenByIds(id int, userId int) (*Token, error) {
 		return nil, errors.New("id 或 userId 为空！")
 	}
 	token := Token{Id: id, UserId: userId}
-	err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Where("user_id = ?", userId).First(&token).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).First(&token).Error
 	return &token, err
 }
 
@@ -511,7 +511,7 @@ func (token *Token) Delete() (err error) {
 // DeleteTokensByUserIdTx 在事务内硬删除用户全部 API 令牌，供用户硬删除
 // 流程编排调用。
 func DeleteTokensByUserIdTx(tx *dbstore.Handle, userId int) error {
-	return tx.Unscoped().Where("user_id = ?", userId).Delete(&Token{}).Error
+	return tx.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Delete(&Token{}).Error
 }
 
 func (token *Token) IsModelLimitsEnabled() bool {
@@ -608,10 +608,10 @@ func IncreaseTokenQuota(id int, key string, quota int) (err error) {
 }
 
 func increaseTokenQuota(id int, quota int) (err error) {
-	return dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(
+	return dbstore.DB.Model(&Token{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(
 		map[string]interface{}{
-			"remain_quota":  dbstore.Expr("remain_quota + ?", quota),
-			"used_quota":    dbstore.Expr("used_quota - ?", quota),
+			"remain_quota":  dbstore.Expr("? + ?", clause.Column{Name: "remain_quota"}, quota),
+			"used_quota":    dbstore.Expr("? - ?", clause.Column{Name: "used_quota"}, quota),
 			"accessed_time": common.GetTimestamp(),
 		},
 	).Error
@@ -642,11 +642,11 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 
 func decreaseTokenQuota(id int, quota int) (err error) {
 	result := dbstore.DB.Model(&Token{}).
-		Where("id = ? AND remain_quota >= ?", id, quota).
+		Where("? = ? AND ? >= ?", clause.Column{Name: "id"}, id, clause.Column{Name: "remain_quota"}, quota).
 		Updates(
 			map[string]interface{}{
-				"remain_quota":  dbstore.Expr("remain_quota - ?", quota),
-				"used_quota":    dbstore.Expr("used_quota + ?", quota),
+				"remain_quota":  dbstore.Expr("? - ?", clause.Column{Name: "remain_quota"}, quota),
+				"used_quota":    dbstore.Expr("? + ?", clause.Column{Name: "used_quota"}, quota),
 				"accessed_time": common.GetTimestamp(),
 			},
 		)
@@ -678,9 +678,9 @@ func UpdateTokenUsedQuota(id int, key string, delta int) error {
 }
 
 func updateTokenUsedQuota(id int, delta int) error {
-	return dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(
+	return dbstore.DB.Model(&Token{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(
 		map[string]interface{}{
-			"used_quota":    dbstore.Expr("used_quota + ?", delta),
+			"used_quota":    dbstore.Expr("? + ?", clause.Column{Name: "used_quota"}, delta),
 			"accessed_time": common.GetTimestamp(),
 		},
 	).Error
@@ -726,9 +726,9 @@ func DecreaseWindowQuota(id int, key string, quota int) (err error) {
 }
 
 func decreaseWindowQuota(id int, quota int) (err error) {
-	result := dbstore.DB.Model(&Token{}).Where("id = ? AND window_used_quota + ? <= window_quota", id, quota).Updates(
+	result := dbstore.DB.Model(&Token{}).Where("? = ? AND ? + ? <= ?", clause.Column{Name: "id"}, id, clause.Column{Name: "window_used_quota"}, quota, clause.Column{Name: "window_quota"}).Updates(
 		map[string]interface{}{
-			"window_used_quota": dbstore.Expr("window_used_quota + ?", quota),
+			"window_used_quota": dbstore.Expr("? + ?", clause.Column{Name: "window_used_quota"}, quota),
 			"accessed_time":     common.GetTimestamp(),
 		},
 	)
@@ -743,10 +743,10 @@ func decreaseWindowQuota(id int, quota int) (err error) {
 
 func increaseWindowQuota(id int, quota int) (err error) {
 	updates := map[string]interface{}{
-		"window_used_quota": dbstore.Expr("window_used_quota + ?", quota),
+		"window_used_quota": dbstore.Expr("? + ?", clause.Column{Name: "window_used_quota"}, quota),
 		"accessed_time":     common.GetTimestamp(),
 	}
-	err = dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(updates).Error
+	err = dbstore.DB.Model(&Token{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(updates).Error
 	return err
 }
 
@@ -790,9 +790,9 @@ func DecreaseCycleQuota(id int, key string, quota int) (err error) {
 }
 
 func decreaseCycleQuota(id int, quota int) (err error) {
-	result := dbstore.DB.Model(&Token{}).Where("id = ? AND cycle_used_quota + ? <= cycle_quota", id, quota).Updates(
+	result := dbstore.DB.Model(&Token{}).Where("? = ? AND ? + ? <= ?", clause.Column{Name: "id"}, id, clause.Column{Name: "cycle_used_quota"}, quota, clause.Column{Name: "cycle_quota"}).Updates(
 		map[string]interface{}{
-			"cycle_used_quota": dbstore.Expr("cycle_used_quota + ?", quota),
+			"cycle_used_quota": dbstore.Expr("? + ?", clause.Column{Name: "cycle_used_quota"}, quota),
 			"accessed_time":    common.GetTimestamp(),
 		},
 	)
@@ -806,9 +806,9 @@ func decreaseCycleQuota(id int, quota int) (err error) {
 }
 
 func increaseCycleQuota(id int, quota int) (err error) {
-	err = dbstore.DB.Model(&Token{}).Where("id = ?", id).Updates(
+	err = dbstore.DB.Model(&Token{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(
 		map[string]interface{}{
-			"cycle_used_quota": dbstore.Expr("cycle_used_quota + ?", quota),
+			"cycle_used_quota": dbstore.Expr("? + ?", clause.Column{Name: "cycle_used_quota"}, quota),
 			"accessed_time":    common.GetTimestamp(),
 		},
 	).Error
@@ -852,7 +852,7 @@ func ResetCycleQuota(id int, oldStart int64, newStart int64) (err error) {
 // CountUserTokens returns total number of tokens for the given user, used for pagination
 func CountUserTokens(userId int) (int64, error) {
 	var total int64
-	err := dbstore.DB.Model(&Token{}).Where("user_id = ?", userId).Count(&total).Error
+	err := dbstore.DB.Model(&Token{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Count(&total).Error
 	return total, err
 }
 
@@ -870,7 +870,7 @@ func ResetTokenKey(id int, userId int) (newKey string, err error) {
 
 	// 先通过 id+userId 查询，验证令牌归属
 	token := Token{Id: id, UserId: userId}
-	err = dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Where("user_id = ?", userId).First(&token).Error
+	err = dbstore.DB.Where(clause.Eq{Column: clause.PrimaryColumn, Value: id}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).First(&token).Error
 	if err != nil {
 		return "", err
 	}
@@ -910,10 +910,10 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	err := dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
 			var found []Token
-			if err := tx.Where("user_id = ? AND id IN (?)", userId, chunk).Find(&found).Error; err != nil {
+			if err := tx.Where("? = ? AND ? IN (?)", clause.Column{Name: "user_id"}, userId, clause.Column{Name: "id"}, chunk).Find(&found).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("user_id = ? AND id IN (?)", userId, chunk).Delete(&Token{}).Error; err != nil {
+			if err := tx.Where("? = ? AND ? IN (?)", clause.Column{Name: "user_id"}, userId, clause.Column{Name: "id"}, chunk).Delete(&Token{}).Error; err != nil {
 				return err
 			}
 			tokens = append(tokens, found...)
@@ -942,7 +942,7 @@ func InvalidateUserTokensCache(userId int) error {
 
 	var tokens []Token
 	if err := dbstore.DB.Clauses(clause.Select{Columns: []clause.Column{{Name: "key"}}}).
-		Where("user_id = ?", userId).Find(&tokens).Error; err != nil {
+		Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Find(&tokens).Error; err != nil {
 		return err
 	}
 	for _, token := range tokens {

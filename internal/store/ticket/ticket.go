@@ -128,7 +128,7 @@ func ListUserTickets(filter TicketListFilter) ([]*Ticket, int64, error) {
 	if filter.UserId <= 0 {
 		return nil, 0, i18n.NewError(i18n.MsgTicketInvalidUser)
 	}
-	query := buildTicketListQuery(dbstore.DB.Model(&Ticket{}).Where("user_id = ?", filter.UserId), filter)
+	query := buildTicketListQuery(dbstore.DB.Model(&Ticket{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: filter.UserId}), filter)
 	return listTickets(query, filter)
 }
 
@@ -139,16 +139,16 @@ func ListAdminTickets(filter TicketListFilter) ([]*Ticket, int64, error) {
 
 func buildTicketListQuery(query *dbstore.Handle, filter TicketListFilter) *dbstore.Handle {
 	if filter.Status > 0 {
-		query = query.Where("status = ?", filter.Status)
+		query = query.Where(clause.Eq{Column: clause.Column{Name: "status"}, Value: filter.Status})
 	}
 
 	keyword := strings.TrimSpace(filter.Keyword)
 	if keyword != "" {
 		pattern := "%" + dbstore.EscapeLike(keyword) + "%"
 		if id, err := strconv.Atoi(keyword); err == nil {
-			query = query.Where("(id = ? OR title LIKE ? ESCAPE '!')", id, pattern)
+			query = query.Where("(? = ? OR ? LIKE ? ESCAPE '!')", clause.Column{Name: "id"}, id, clause.Column{Name: "title"}, pattern)
 		} else {
-			query = query.Where("title LIKE ? ESCAPE '!'", pattern)
+			query = query.Where("? LIKE ? ESCAPE '!'", clause.Column{Name: "title"}, pattern)
 		}
 	}
 
@@ -162,7 +162,7 @@ func listTickets(query *dbstore.Handle, filter TicketListFilter) ([]*Ticket, int
 	}
 
 	var tickets []*Ticket
-	if err := query.Order("updated_at DESC, id DESC").Limit(filter.Limit).Offset(filter.Offset).Find(&tickets).Error; err != nil {
+	if err := query.Order(clause.OrderByColumn{Column: clause.Column{Name: "updated_at"}, Desc: true}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(filter.Limit).Offset(filter.Offset).Find(&tickets).Error; err != nil {
 		return nil, 0, errors.New("查询工单失败")
 	}
 	return tickets, total, nil
@@ -196,7 +196,7 @@ func getTicketByIDForUpdateTx(tx *dbstore.Handle, id int) (*Ticket, error) {
 
 func GetTicketEntries(ticketId int) ([]*TicketEntry, error) {
 	var entries []*TicketEntry
-	if err := dbstore.DB.Where("ticket_id = ?", ticketId).Order("id ASC").Find(&entries).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "ticket_id"}, Value: ticketId}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&entries).Error; err != nil {
 		return nil, errors.New("查询工单详情失败")
 	}
 	return entries, nil
@@ -290,12 +290,12 @@ func createTicketEntryTx(tx *dbstore.Handle, entry *TicketEntry) error {
 }
 
 func updateTicketFieldsTx(tx *dbstore.Handle, ticketId int, values map[string]any) error {
-	return tx.Model(&Ticket{}).Where("id = ?", ticketId).Updates(values).Error
+	return tx.Model(&Ticket{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: ticketId}).Updates(values).Error
 }
 
 // updateTicketStatusTx 以工单当前的状态是 fromStatus 为条件更新工单，返回是否命中了行。
 func updateTicketStatusTx(tx *dbstore.Handle, ticketId int, fromStatus int, values map[string]any) (bool, error) {
-	result := tx.Model(&Ticket{}).Where("id = ? AND status = ?", ticketId, fromStatus).Updates(values)
+	result := tx.Model(&Ticket{}).Where("? = ? AND ? = ?", clause.Column{Name: "id"}, ticketId, clause.Column{Name: "status"}, fromStatus).Updates(values)
 	if result.Error != nil {
 		return false, result.Error
 	}

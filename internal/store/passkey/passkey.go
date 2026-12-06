@@ -148,7 +148,7 @@ func GetPasskeyByUserID(userID int) (*PasskeyCredential, error) {
 		return nil, ErrPasskeyNotFound
 	}
 	var credential PasskeyCredential
-	if err := dbstore.DB.Where("user_id = ?", userID).First(&credential).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).First(&credential).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, ErrPasskeyNotFound
 		}
@@ -164,9 +164,9 @@ func GetPasskeysByUserID(userID int) ([]*PasskeyCredential, error) {
 		return nil, fmt.Errorf("无效的用户 ID")
 	}
 	var credentials []*PasskeyCredential
-	err := dbstore.DB.Where("user_id = ?", userID).
+	err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).
 		NullsLast(clause.Column{Name: "last_used_at"}, true).
-		Order("created_at DESC").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}, Desc: true}).
 		Find(&credentials).Error
 	if err != nil {
 		return nil, err
@@ -196,7 +196,7 @@ func CountPasskeysByUserID(userID int) (int64, error) {
 		return 0, fmt.Errorf("无效的用户 ID")
 	}
 	var count int64
-	if err := dbstore.DB.Model(&PasskeyCredential{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&PasskeyCredential{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Count(&count).Error; err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -212,7 +212,7 @@ func GetPasskeyByCredentialID(credentialID []byte) (*PasskeyCredential, error) {
 
 	credIDStr := base64.StdEncoding.EncodeToString(credentialID)
 	var credential PasskeyCredential
-	if err := dbstore.DB.Where("credential_id = ?", credIDStr).First(&credential).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "credential_id"}, Value: credIDStr}).First(&credential).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			common.SysLog(fmt.Sprintf("GetPasskeyByCredentialID: passkey not found for credential ID length %d", len(credentialID)))
 			return nil, ErrPasskeyNotFound
@@ -243,7 +243,7 @@ func UpdatePasskeyCredential(credential *PasskeyCredential) error {
 		return errors.New("无效的 Passkey ID")
 	}
 	// 按字段名挑出凭据数据的各列：登记时间不在其中，沿用库里已有的值。
-	result := dbstore.DB.Model(&PasskeyCredential{}).Where("id = ?", credential.ID).
+	result := dbstore.DB.Model(&PasskeyCredential{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: credential.ID}).
 		Select(
 			"UserID",
 			"CredentialID",
@@ -300,7 +300,7 @@ func DeletePasskeyByUserID(userID int) error {
 	if userID == 0 {
 		return errors.New("无效的用户 ID")
 	}
-	if err := dbstore.DB.Unscoped().Where("user_id = ?", userID).Delete(&PasskeyCredential{}).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Delete(&PasskeyCredential{}).Error; err != nil {
 		return fmt.Errorf("delete passkey credentials of user %d: %w", userID, err)
 	}
 	return nil
@@ -309,7 +309,7 @@ func DeletePasskeyByUserID(userID int) error {
 // DeletePasskeyByUserIDTx 在事务内硬删除用户全部 passkey 凭据，
 // 供用户硬删除流程编排调用；写入出错时返回带原因的数据库错误。
 func DeletePasskeyByUserIDTx(tx *dbstore.Handle, userID int) error {
-	if err := tx.Unscoped().Where("user_id = ?", userID).Delete(&PasskeyCredential{}).Error; err != nil {
+	if err := tx.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Delete(&PasskeyCredential{}).Error; err != nil {
 		return fmt.Errorf("delete passkey credentials of user %d: %w", userID, err)
 	}
 	return nil

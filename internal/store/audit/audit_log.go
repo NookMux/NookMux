@@ -2,6 +2,7 @@ package auditstore
 
 import (
 	"github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 )
 
 // AuditLog 审计日志，记录管理员对系统资源的增删改操作。
@@ -82,19 +83,19 @@ func GetAllAuditLogs(username, module, actionType string, startTime, endTime int
 
 	tx := dbstore.DB.Model(&AuditLog{})
 	if username != "" {
-		tx = tx.Where("username = ?", username)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username})
 	}
 	if module != "" {
-		tx = tx.Where("module = ?", module)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "module"}, Value: module})
 	}
 	if actionType != "" {
-		tx = tx.Where("action_type = ?", actionType)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "action_type"}, Value: actionType})
 	}
 	if startTime != 0 {
-		tx = tx.Where("created_at >= ?", startTime)
+		tx = tx.Where("? >= ?", clause.Column{Name: "created_at"}, startTime)
 	}
 	if endTime != 0 {
-		tx = tx.Where("created_at <= ?", endTime)
+		tx = tx.Where("? <= ?", clause.Column{Name: "created_at"}, endTime)
 	}
 
 	if err := tx.Count(&total).Error; err != nil {
@@ -102,7 +103,7 @@ func GetAllAuditLogs(username, module, actionType string, startTime, endTime int
 	}
 
 	offset := (page - 1) * pageSize
-	if err := tx.Order("id desc").Limit(pageSize).Offset(offset).Find(&logs).Error; err != nil {
+	if err := tx.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(pageSize).Offset(offset).Find(&logs).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -124,10 +125,10 @@ func DeleteOldAuditLogs(targetTimestamp int64) (int64, error) {
 func DeleteAuditLogsInRange(startTimestamp, endTimestamp int64) (int64, error) {
 	tx := dbstore.DB.Model(&AuditLog{})
 	if startTimestamp > 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Name: "created_at"}, startTimestamp)
 	}
 	if endTimestamp > 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Name: "created_at"}, endTimestamp)
 	}
 	return tx.DeleteInBatches(dbstore.DefaultDeleteBatchSize)
 }

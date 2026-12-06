@@ -225,7 +225,7 @@ func getChannelByAPITypeDBWithModelName(q channelByAPITypeDBQuery) (*Channel, er
 		Joins("JOIN channels ON channels.id = abilities.channel_id").
 		Where(clause.And(enabledAbilityOnEnabledChannelCondition(q.group, q.modelName, q.allowedTypes),
 			clause.Eq{Column: "abilities.priority", Value: priorityToUse})).
-		Order("weight DESC").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "weight"}, Desc: true}).
 		Find(&abilities).Error
 	if err != nil {
 		return nil, err
@@ -250,10 +250,10 @@ func getChannelByAPITypeDBWithModelName(q channelByAPITypeDBQuery) (*Channel, er
 func listPrioritiesByAPIType(group string, modelName string, allowedTypes []int) ([]int, error) {
 	var priorities []int
 	err := dbstore.DB.Model(&Ability{}).
-		Select("DISTINCT(abilities.priority)").
-		Joins("JOIN channels ON channels.id = abilities.channel_id").
+		Select("DISTINCT(?)", clause.Column{Table: "abilities", Name: "priority"}).
+		Joins("JOIN ? ON ? = ?", clause.Table{Name: "channels"}, clause.Column{Table: "channels", Name: "id"}, clause.Column{Table: "abilities", Name: "channel_id"}).
 		Where(enabledAbilityOnEnabledChannelCondition(group, modelName, allowedTypes)).
-		Order("abilities.priority DESC").
+		Order(clause.OrderByColumn{Column: clause.Column{Table: "abilities", Name: "priority"}, Desc: true}).
 		Pluck("abilities.priority", &priorities).Error
 	return priorities, err
 }

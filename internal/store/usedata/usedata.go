@@ -411,11 +411,11 @@ func saveQuotaData(quotaData *QuotaData) error {
 
 // increaseQuotaData 把一行缓存的计数累加到 id 对应的 quota_data 行上。
 func increaseQuotaData(id int, quotaData *QuotaData) error {
-	err := dbstore.DB.Table("quota_data").Where("id = ?", id).Updates(map[string]any{
+	err := dbstore.DB.Table("quota_data").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Updates(map[string]any{
 		"count":      dbstore.Expr("count + ?", quotaData.Count),
-		"quota":      dbstore.Expr("quota + ?", quotaData.Quota),
+		"quota":      dbstore.Expr("? + ?", clause.Column{Name: "quota"}, quotaData.Quota),
 		"token_used": dbstore.Expr("token_used + ?", quotaData.TokenUsed),
-		"fail_count": dbstore.Expr("fail_count + ?", quotaData.FailCount),
+		"fail_count": dbstore.Expr("? + ?", clause.Column{Name: "fail_count"}, quotaData.FailCount),
 	}).Error
 	if err != nil {
 		return fmt.Errorf("累加 quota_data 行 %d 失败: %w", id, err)
@@ -617,8 +617,13 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 	// 成功请求（type = 2）：按维度与小时桶聚合次数、额度与 token。
 	var successRows []quotaAggRow
 	err := dbstore.LOG_DB.Table("logs").
-		Select("user_id, username, model_name, platform, ? AS created_at, count(*) AS count, sum(quota) AS quota, sum(prompt_tokens + completion_tokens) AS token_used", hourBucket).
-		Where("type = 2 and created_at >= ? and created_at <= ?", startTime, endTime).
+		Select("?, ?, ?, ?, ? AS ?, count(*) AS ?, sum(?) AS ?, sum(? + ?) AS ?",
+			clause.Column{Name: "user_id"}, clause.Column{Name: "username"}, clause.Column{Name: "model_name"}, clause.Column{Name: "platform"},
+			hourBucket, clause.Column{Name: "created_at"},
+			clause.Column{Name: "count"}, clause.Column{Name: "quota"}, clause.Column{Name: "quota"},
+			clause.Column{Name: "prompt_tokens"}, clause.Column{Name: "completion_tokens"}, clause.Column{Name: "token_used"}).
+		Where("? = ? AND ? >= ? AND ? <= ?",
+			clause.Column{Name: "type"}, 2, clause.Column{Name: "created_at"}, startTime, clause.Column{Name: "created_at"}, endTime).
 		Group("user_id", "username", "model_name", "platform", hourBucket).
 		Find(&successRows).Error
 	if err != nil {
@@ -628,8 +633,11 @@ func RecalculateQuotaData(startTime int64, endTime int64) error {
 	// 失败请求（type = 5）：仅聚合次数。
 	var failRows []quotaAggRow
 	err = dbstore.LOG_DB.Table("logs").
-		Select("user_id, username, model_name, platform, ? AS created_at, count(*) AS count", hourBucket).
-		Where("type = 5 and created_at >= ? and created_at <= ?", startTime, endTime).
+		Select("?, ?, ?, ?, ? AS ?, count(*) AS ?",
+			clause.Column{Name: "user_id"}, clause.Column{Name: "username"}, clause.Column{Name: "model_name"}, clause.Column{Name: "platform"},
+			hourBucket, clause.Column{Name: "created_at"}, clause.Column{Name: "count"}).
+		Where("? = ? AND ? >= ? AND ? <= ?",
+			clause.Column{Name: "type"}, 5, clause.Column{Name: "created_at"}, startTime, clause.Column{Name: "created_at"}, endTime).
 		Group("user_id", "username", "model_name", "platform", hourBucket).
 		Find(&failRows).Error
 	if err != nil {
