@@ -5,6 +5,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/stored_media"
+	"gorm.io/gorm/clause"
 )
 
 // 旧版"图片/视频转 URL"分表存储：stored_images 与 stored_videos，已合并为
@@ -43,8 +44,8 @@ func mergeLegacyStoredMediaTable(legacyTable string, mediaType string) error {
 		var rows []storedmediastore.StoredMedia
 		if err := dbstore.DB.Table(legacyTable).
 			Select("id", "user_id", "channel_id", "created_at", "mime_type", "size_bytes", "sha256", "data").
-			Where("id > ?", cursor).
-			Order("id asc").
+			Where("? > ?", clause.Column{Name: "id"}, cursor).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 			Limit(mergeStoredMediaBatchSize).
 			Find(&rows).Error; err != nil {
 			return fmt.Errorf("读取旧表 %s 失败: %w", legacyTable, err)
@@ -80,12 +81,13 @@ func mergeLegacyStoredMediaTable(legacyTable string, mediaType string) error {
 	}
 
 	// 终态校验：旧表所有行都必须已存在于 stored_media，再删除旧表。
-	// 表名来自包内常量，不拼接外部输入。
 	var missing int64
-	if err := dbstore.DB.Raw(fmt.Sprintf(
-		"SELECT COUNT(1) FROM %s l WHERE NOT EXISTS (SELECT 1 FROM stored_media t WHERE t.id = l.id)",
-		legacyTable,
-	)).Scan(&missing).Error; err != nil {
+	if err := dbstore.DB.Raw(
+		"SELECT COUNT(1) FROM ? AS ? WHERE NOT EXISTS (SELECT 1 FROM ? AS ? WHERE ? = ?)",
+		clause.Table{Name: legacyTable}, clause.Table{Name: "l"},
+		clause.Table{Name: "stored_media"}, clause.Table{Name: "t"},
+		clause.Column{Table: "t", Name: "id"}, clause.Column{Table: "l", Name: "id"},
+	).Scan(&missing).Error; err != nil {
 		return fmt.Errorf("校验旧表 %s 合并结果失败: %w", legacyTable, err)
 	}
 	if missing > 0 {
@@ -102,7 +104,7 @@ func mergeLegacyStoredMediaTable(legacyTable string, mediaType string) error {
 func findExistingStoredMediaIds(ids []string) (map[string]struct{}, error) {
 	var existing []string
 	if err := dbstore.DB.Model(&storedmediastore.StoredMedia{}).
-		Where("id IN ?", ids).
+		Where("? IN ?", clause.Column{Name: "id"}, ids).
 		Pluck("id", &existing).Error; err != nil {
 		return nil, err
 	}

@@ -316,7 +316,7 @@ func TestAlterChannelColumnToTextIfJSONReturnsAlterError(t *testing.T) {
 // 写法不论）时都发出改列类型的 ALTER：PostgreSQL 系的 information_schema 对 jsonb 报出的
 // data_type 就是 jsonb，金仓把 json 也存成 jsonb。
 func TestAlterChannelColumnToTextIfJSONConvertsEveryJSONType(t *testing.T) {
-	const alter = "ALTER TABLE channels ALTER COLUMN setting TYPE text USING setting::text"
+	const alter = "ALTER TABLE `channels` ALTER COLUMN `setting` TYPE text USING `setting`::text"
 	for _, dataType := range []string{"json", "jsonb", "JSONB"} {
 		t.Run(dataType, func(t *testing.T) {
 			handle := openStartupFailureTestDB(t, false)

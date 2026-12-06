@@ -170,11 +170,11 @@ func TestNormalizeUserEmailsKeepsWrittenBatchesWhenLaterBatchFails(t *testing.T)
 			if !ok || len(where.Exprs) != 1 {
 				return
 			}
-			expr, ok := where.Exprs[0].(clause.Expr)
-			if !ok || len(expr.Vars) != 1 {
+			condition, ok := where.Exprs[0].(clause.Eq)
+			if !ok {
 				return
 			}
-			if id, ok := expr.Vars[0].(int); ok && id > emailNormalizeBatchSize {
+			if id, ok := condition.Value.(int); ok && id > emailNormalizeBatchSize {
 				_ = tx.AddError(injected)
 			}
 		}); err != nil {

@@ -6,6 +6,7 @@ import (
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
+	"gorm.io/gorm/clause"
 )
 
 // primaryKeyWindow 是数据版本按主键区间遍历一张表时每个区间的主键个数。区间里的语句带着主键区间的条件，一条语句
@@ -49,7 +50,7 @@ func forEachIDRange(ctx dbschema.Context, model any, fn func(low, high int) erro
 // nextIDAfter 读出 handle 上 model 对应的表（软删的行也在内）里主键大于 after 的最小主键，没有这样的行时是无效的
 // 空值。结果集读完即关闭，不在遍历期间占着连接。
 func nextIDAfter(handle *dbstore.Handle, model any, after int) (sql.NullInt64, error) {
-	query := handle.Unscoped().Model(model).Select("MIN(id)").Where("id > ?", after)
+	query := handle.Unscoped().Model(model).Select("MIN(?)", clause.Column{Name: "id"}).Where("? > ?", clause.Column{Name: "id"}, after)
 	rows, err := query.Rows()
 	if err != nil {
 		return sql.NullInt64{}, fmt.Errorf("读取表 %s 里主键大于 %d 的最小主键失败: %w", query.Statement.Table, after, err)
@@ -68,7 +69,7 @@ func nextIDAfter(handle *dbstore.Handle, model any, after int) (sql.NullInt64, e
 // tableIDBounds 读出 handle 上 model 对应的表（软删的行也在内）的最小与最大主键，表里没有行时两者都是无效的
 // 空值。结果集读完即关闭，不在遍历期间占着连接。
 func tableIDBounds(handle *dbstore.Handle, model any) (sql.NullInt64, sql.NullInt64, error) {
-	query := handle.Unscoped().Model(model).Select("MIN(id), MAX(id)")
+	query := handle.Unscoped().Model(model).Select("MIN(?), MAX(?)", clause.Column{Name: "id"}, clause.Column{Name: "id"})
 	bounds, err := query.Rows()
 	if err != nil {
 		return sql.NullInt64{}, sql.NullInt64{}, fmt.Errorf("读取表 %s 的最小与最大主键失败: %w", query.Statement.Table, err)

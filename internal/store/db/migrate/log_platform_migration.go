@@ -6,6 +6,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/log"
+	"gorm.io/gorm/clause"
 )
 
 // logPlatformBackfillMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 log_platforms 对应：存量库里
@@ -40,9 +41,11 @@ func migrateLogPlatforms(ctx dbschema.Context) error {
 		for {
 			var rows []logHeaderRow
 			err := ctx.DB().Model(&logstore.Log{}).
-				Select("id, ua, x_title, http_referer").
-				Where("id > ? AND id <= ? AND platform = '' AND (ua <> '-' OR x_title <> '-' OR http_referer <> '-')", maxId, high).
-				Order("id asc").
+				Select("id", "ua", "x_title", "http_referer").
+				Where("? > ? AND ? <= ? AND ? = '' AND (? <> '-' OR ? <> '-' OR ? <> '-')",
+					clause.Column{Name: "id"}, maxId, clause.Column{Name: "id"}, high, clause.Column{Name: "platform"},
+					clause.Column{Name: "ua"}, clause.Column{Name: "x_title"}, clause.Column{Name: "http_referer"}, "", "-", "-", "-").
+				Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 				Limit(logBackfillBatchSize).
 				Find(&rows).Error
 			if err != nil {
@@ -68,7 +71,7 @@ func migrateLogPlatforms(ctx dbschema.Context) error {
 						for start := 0; start < len(ids); start += logPlatformUpdateChunkSize {
 							end := min(start+logPlatformUpdateChunkSize, len(ids))
 							result := c.DB().Model(&logstore.Log{}).
-								Where("id IN ?", ids[start:end]).
+								Where("? IN ?", clause.Column{Name: "id"}, ids[start:end]).
 								Updates(map[string]interface{}{"platform": platform})
 							if result.Error != nil {
 								return fmt.Errorf("backfillLogPlatforms: update platform=%s ids[%d:%d) failed: %w", platform, start, end, result.Error)

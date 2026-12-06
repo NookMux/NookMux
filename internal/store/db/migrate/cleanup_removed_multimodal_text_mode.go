@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 )
 
 // removedThirdPartyMultimodalOptionKeys 是第三方多模态转文本留在 options 表里的配置键。
@@ -60,9 +61,11 @@ func removeMultimodalTextMode(ctx dbschema.Context) error {
 			// SQLite/MySQL/PostgreSQL.
 			if err := ctx.DB().Model(&channelstore.Channel{}).
 				Select("id", "settings").
-				Where("(id > ? AND id <= ?) AND (settings IS NOT NULL AND settings <> ?) AND (settings LIKE ? OR settings LIKE ?)",
-					lastID, high, "", "%image_auto_convert_to_url%", "%image_auto_convert_to_url_mode%").
-				Order("id").
+				Where("(? > ? AND ? <= ?) AND (? IS NOT NULL AND ? <> ?) AND (? LIKE ? OR ? LIKE ?)",
+					clause.Column{Name: "id"}, lastID, clause.Column{Name: "id"}, high,
+					clause.Column{Name: "settings"}, clause.Column{Name: "settings"}, "",
+					clause.Column{Name: "settings"}, "%image_auto_convert_to_url%", clause.Column{Name: "settings"}, "%image_auto_convert_to_url_mode%").
+				Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 				Limit(rowCleanupBatchSize).
 				Find(&channels).Error; err != nil {
 				return err
@@ -87,7 +90,7 @@ func removeMultimodalTextMode(ctx dbschema.Context) error {
 			if len(changed) > 0 {
 				if err := ctx.Batch(func(c dbschema.Context) error {
 					for _, ch := range changed {
-						if err := c.DB().Model(&channelstore.Channel{}).Where("id = ?", ch.Id).Update("settings", ch.OtherSettings).Error; err != nil {
+						if err := c.DB().Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: ch.Id}).Update("settings", ch.OtherSettings).Error; err != nil {
 							return fmt.Errorf("update channel %d settings failed: %w", ch.Id, err)
 						}
 					}
