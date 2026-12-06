@@ -12,6 +12,7 @@ import (
 	optionstore "github.com/NookMux/NookMux/internal/store/option"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // savedNotice 是启动用例写进配置表的公告，配置载入内存之后它出现在配置映射里。
@@ -100,7 +101,7 @@ func activeLoginKey(t *testing.T) *loginkeystore.LoginEncryptionKey {
 	t.Helper()
 
 	var key loginkeystore.LoginEncryptionKey
-	err := dbstore.DB.Where("slot = ?", activeLoginKeySlot).First(&key).Error
+	err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "slot"}, Value: activeLoginKeySlot}).First(&key).Error
 	if errors.Is(err, dbstore.ErrNotFound) {
 		return nil
 	}
@@ -176,7 +177,7 @@ func seedUnusableLoginKey(t *testing.T) func(t *testing.T) {
 	return func(t *testing.T) {
 		t.Helper()
 
-		if err := dbstore.DB.Where("slot = ?", activeLoginKeySlot).Delete(&loginkeystore.LoginEncryptionKey{}).Error; err != nil {
+		if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "slot"}, Value: activeLoginKeySlot}).Delete(&loginkeystore.LoginEncryptionKey{}).Error; err != nil {
 			t.Fatalf("删除登录密码加密密钥失败: %v", err)
 		}
 	}
