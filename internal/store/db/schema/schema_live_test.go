@@ -22,6 +22,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"gorm.io/gorm/clause"
 )
 
 // openLive 清空当前测试库并打开它的句柄，测试结束时关闭。
@@ -1037,7 +1038,7 @@ func TestLiveRunCancelledBeforeVersions(t *testing.T) {
 
 	addColumn := GoVersion{Track: TrackMain, Number: 3, Name: "add_column", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
 		Run: func(c Context) error {
-			return c.DB().Exec("ALTER TABLE sample_tokens ADD COLUMN cancelled_col INT").Error
+			return c.DB().Exec("ALTER TABLE ? ADD ? INT", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "cancelled_col"}).Error
 		}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1316,7 +1317,7 @@ func TestLiveRunAbortsWhenLockLost(t *testing.T) {
 		pool.SetMaxOpenConns(2)
 		seed := GoVersion{Track: TrackMain, Number: 3, Name: "seed", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes,
 			Run: func(c Context) error {
-				return c.DB().Exec("INSERT INTO sample_tokens (id, " + liveKeyColumn(kind) + ") VALUES (1, 'k')").Error
+				return c.DB().Exec("INSERT INTO ? (?, ?) VALUES (1, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}).Error
 			}}
 		if err := Run(context.Background(), samplePlan(t, seed), handle, liveOptions(handle)); err != nil {
 			t.Fatalf("准备一个有一行数据的库失败: %v", err)
@@ -1339,11 +1340,11 @@ func TestLiveRunAbortsWhenLockLost(t *testing.T) {
 		slow := GoVersion{Track: TrackMain, Number: 4, Name: "slow", Kind: KindDataTx, RollbackSafe: RollbackSafeYes,
 			Run: func(c Context) error {
 				// 这个版本的事务里先写入一行，再执行一条被挡住的语句：事务回滚时这一行也不留下。
-				if err := c.DB().Exec("INSERT INTO sample_tokens (id, " + liveKeyColumn(kind) + ") VALUES (2, 'k')").Error; err != nil {
+				if err := c.DB().Exec("INSERT INTO ? (?, ?) VALUES (2, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}).Error; err != nil {
 					return err
 				}
 				entered <- struct{}{}
-				if err := c.DB().Exec("UPDATE sample_tokens SET name = 'migrated' WHERE id = 1").Error; err != nil {
+				if err := c.DB().Exec("UPDATE ? SET ? = 'migrated' WHERE ? = 1", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "name"}, clause.Column{Name: "id"}).Error; err != nil {
 					aborted <- struct{}{}
 					return err
 				}
@@ -1463,7 +1464,7 @@ func TestLiveStatementBlocked(t *testing.T) {
 	blocker := liveConn(t, rival)
 	addColumn := GoVersion{Track: TrackMain, Number: 3, Name: "add_column", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
 		Run: func(c Context) error {
-			return c.DB().Exec("ALTER TABLE sample_tokens ADD COLUMN blocked_col INT").Error
+			return c.DB().Exec("ALTER TABLE ? ADD ? INT", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "blocked_col"}).Error
 		}}
 
 	// 挡住迁移语句的会话：一个没有结束的事务，在表上持有与 ALTER TABLE 冲突的锁。
@@ -1601,7 +1602,7 @@ func TestLiveOpenGaussCallerCancelsWaitingStatement(t *testing.T) {
 
 	addColumn := GoVersion{Track: TrackMain, Number: 3, Name: "add_column", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes,
 		Run: func(c Context) error {
-			return c.DB().Exec("ALTER TABLE sample_tokens ADD COLUMN cancelled_col INT").Error
+			return c.DB().Exec("ALTER TABLE ? ADD ? INT", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "cancelled_col"}).Error
 		}}
 	opts := liveOptions(handle)
 	opts.Tracks, opts.LockWait, opts.StatementWait = []Track{TrackMain}, 20*time.Second, 20*time.Second
@@ -1658,17 +1659,6 @@ func TestLiveOpenGaussCallerCancelsWaitingStatement(t *testing.T) {
 	}
 }
 
-// liveKeyColumn 给出 sample_tokens 里 key 列的写法：MySQL 与达梦上它要带引用符。
-func liveKeyColumn(kind dialect.Kind) string {
-	switch kind {
-	case dialect.MySQL:
-		return "`key`"
-	case dialect.Dameng:
-		return "\"key\""
-	}
-	return "key"
-}
-
 // liveTokenIDs 返回 sample_tokens 里全部行的 id，按从小到大。
 func liveTokenIDs(t *testing.T, conn *sql.Conn) []string {
 	t.Helper()
@@ -1701,7 +1691,7 @@ func TestLiveGoMigrationTransactions(t *testing.T) {
 	abort := errors.New("事务作废")
 	// insert 经句柄 h 往 sample_tokens 里插入一行。
 	insert := func(h *dbstore.Handle, id int) error {
-		return h.Exec("INSERT INTO sample_tokens (id, "+liveKeyColumn(kind)+") VALUES (?, 'k')", id).Error
+		return h.Exec("INSERT INTO ? (?, ?) VALUES (?, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}, id).Error
 	}
 	// failedTransaction 在句柄 h 上执行一个插入一行之后返回 abort 的 Transaction，核对它把 abort 返回给了调用方。
 	failedTransaction := func(h *dbstore.Handle, id int) error {
@@ -1862,7 +1852,7 @@ func TestLiveMySQLRowLockWait(t *testing.T) {
 				return fmt.Errorf("读取执行迁移语句的连接上的等锁上限失败: %w", err)
 			}
 			entered <- waits
-			return c.DB().Exec("UPDATE sample_tokens SET name = 'migrated' WHERE id = 1").Error
+			return c.DB().Exec("UPDATE ? SET ? = 'migrated' WHERE ? = 1", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "name"}, clause.Column{Name: "id"}).Error
 		}}
 	opts := liveOptions(handle)
 	opts.Tracks, opts.StatementWait = []Track{TrackMain}, time.Second
@@ -2090,7 +2080,7 @@ func TestLiveGoMigrationHandleTakesNoConnection(t *testing.T) {
 	abort := errors.New("事务作废")
 	// insert 经句柄 h 往 sample_tokens 里插入一行。
 	insert := func(h *dbstore.Handle, id int) error {
-		return h.Exec("INSERT INTO sample_tokens (id, "+liveKeyColumn(kind)+") VALUES (?, 'k')", id).Error
+		return h.Exec("INSERT INTO ? (?, ?) VALUES (?, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}, id).Error
 	}
 	schema := GoVersion{Track: TrackMain, Number: 3, Name: "schema_handle", Kind: KindSchemaGo, RollbackSafe: RollbackSafeNo,
 		Run: func(c Context) error {
@@ -2099,7 +2089,7 @@ func TestLiveGoMigrationHandleTakesNoConnection(t *testing.T) {
 				return err
 			}
 			// MySQL 上删表用句柄的 Exec：它落在执行迁移语句的连接上。
-			if err := c.DB().Exec("DROP TABLE IF EXISTS " + schemaTable).Error; err != nil {
+			if err := c.DB().Exec("DROP TABLE IF EXISTS ?", clause.Table{Name: schemaTable}).Error; err != nil {
 				return err
 			}
 			// 句柄上的 Transaction 的回调里的句柄同样不能另取连接。
@@ -2211,12 +2201,12 @@ func TestLiveGoMigrationMainDBOnSameDatabase(t *testing.T) {
 	// tokenIDs 经句柄 h 读出 sample_tokens 里全部行的 id，按从小到大。
 	tokenIDs := func(h *dbstore.Handle) ([]int, error) {
 		var ids []int
-		err := h.Raw("SELECT id FROM sample_tokens ORDER BY id").Scan(&ids).Error
+		err := h.Raw("SELECT ? FROM ? ORDER BY ?", clause.Column{Name: "id"}, clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}).Scan(&ids).Error
 		return ids, err
 	}
 	// insert 经句柄 h 往 sample_tokens 里插入一行。
 	insert := func(h *dbstore.Handle, id int) error {
-		return h.Exec("INSERT INTO sample_tokens (id, "+liveKeyColumn(kind)+") VALUES (?, 'k')", id).Error
+		return h.Exec("INSERT INTO ? (?, ?) VALUES (?, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}, id).Error
 	}
 	// reads 按先后记下日志库轨道的迁移里每一处经 MainDB 读到的行。
 	var reads []string

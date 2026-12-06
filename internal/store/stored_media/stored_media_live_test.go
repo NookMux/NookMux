@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // mediaRange 是媒体清理用例的时间区间；mediaBatchSize 是每条语句删除的行数上限；
@@ -71,7 +72,7 @@ func storedMediaIds(t *testing.T, mediaType string) []string {
 	t.Helper()
 	var ids []string
 	require.NoError(t, dbstore.DB.Model(&storedmediastore.StoredMedia{}).
-		Where("media_type = ?", mediaType).Order("created_at, id").Pluck("id", &ids).Error)
+		Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: mediaType}).Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("id", &ids).Error)
 	return ids
 }
 

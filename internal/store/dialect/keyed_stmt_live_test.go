@@ -124,18 +124,21 @@ func assertNothingApplied(t *testing.T, applied int, rows []contractRow) {
 func TestLiveDialectValueBinding(t *testing.T) {
 	e := openContract(t)
 	table := (&contractRow{}).TableName()
-	q := e.d.Quote
 	og, kb, lite := e.kind == dialect.OpenGauss, e.kind == dialect.Kingbase, e.kind == dialect.SQLite
 
 	nulls := func(key string) nullFlags {
 		t.Helper()
-		isNull := func(column string) string {
-			return "CASE WHEN " + q(column) + " IS NULL THEN 1 ELSE 0 END"
+		// isNull 给出一列是否为 NULL 的判断表达式：1 表示为 NULL，否则为 0。
+		isNull := func(column string) clause.Expression {
+			return dbstore.Expr("CASE WHEN ? IS NULL THEN 1 ELSE 0 END", clause.Column{Name: column})
+		}
+		aliased := func(column string) clause.Expression {
+			return dbstore.Expr("? AS ?", isNull(column), clause.Column{Name: column})
 		}
 		var got nullFlags
-		err := e.db.Raw("SELECT "+isNull("raw")+" AS raw, "+isNull("name")+" AS name, "+isNull("count")+" AS count, "+
-			isNull("active")+" AS active, "+isNull("seen_at")+" AS seen_at, "+isNull("tags")+" AS tags FROM "+q(table)+
-			" WHERE "+q("key")+" = ?", key).Scan(&got).Error
+		err := e.db.Raw("SELECT ?, ?, ?, ?, ?, ? FROM ? WHERE ? = ?",
+			aliased("raw"), aliased("name"), aliased("count"), aliased("active"), aliased("seen_at"), aliased("tags"),
+			clause.Table{Name: table}, clause.Column{Name: "key"}, key).Scan(&got).Error
 		if err != nil {
 			t.Fatalf("判 %s 的 NULL 失败: %v", key, err)
 		}

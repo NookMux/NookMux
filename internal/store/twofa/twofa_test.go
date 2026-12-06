@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // twoFATable 是 2FA 设置表名，故障注入按它识别语句。
@@ -87,7 +88,7 @@ func loadTwoFAStoreSettings(t *testing.T, userID int) *twofastore.TwoFA {
 	t.Helper()
 
 	var rows []twofastore.TwoFA
-	require.NoError(t, dbstore.DB.Where("user_id = ?", userID).Find(&rows).Error, "读回 2FA 设置")
+	require.NoError(t, dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Find(&rows).Error, "读回 2FA 设置")
 	require.Len(t, rows, 1, "用户 %d 的 2FA 设置条数", userID)
 	return &rows[0]
 }
@@ -97,7 +98,7 @@ func countTwoFAStoreSettings(t *testing.T, userID int) int64 {
 	t.Helper()
 
 	var count int64
-	require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where("user_id = ?", userID).Count(&count).Error, "统计 2FA 设置")
+	require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Count(&count).Error, "统计 2FA 设置")
 	return count
 }
 
@@ -115,7 +116,7 @@ func unusedTwoFAStoreBackupCodes(t *testing.T, userID int) int {
 func deleteTwoFAStoreSettings(t *testing.T, userID int) {
 	t.Helper()
 
-	require.NoError(t, dbstore.DB.Unscoped().Where("user_id = ?", userID).Delete(&twofastore.TwoFA{}).Error, "删除 2FA 设置")
+	require.NoError(t, dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Delete(&twofastore.TwoFA{}).Error, "删除 2FA 设置")
 }
 
 // validTwoFAStoreTOTP 返回用例密钥当前有效的 TOTP 验证码。

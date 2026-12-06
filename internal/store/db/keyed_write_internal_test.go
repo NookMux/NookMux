@@ -520,7 +520,7 @@ func TestPrivateSessionStartsWithoutError(t *testing.T) {
 	if err := private.Exec("SELECT 1").Error; err != nil {
 		t.Errorf("私有实例上发语句失败: %v", err)
 	}
-	if err := private.Exec("INSERT INTO no_such_table (id) VALUES (1)").Error; err == nil {
+	if err := private.Exec("INSERT INTO ? (?) VALUES (1)", clause.Table{Name: "no_such_table"}, clause.Column{Name: "id"}).Error; err == nil {
 		t.Fatal("写入不存在的表应报错")
 	}
 	if private.Error != nil {

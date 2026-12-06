@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"testing"
 )
 
@@ -78,13 +79,13 @@ func TestHardDeleteUserByIdTxDeletesUserRow(t *testing.T) {
 	}
 
 	var count int64
-	if err := dbstore.DB.Unscoped().Model(&User{}).Where("id = ?", user.Id).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: user.Id}).Count(&count).Error; err != nil {
 		t.Fatalf("count user: %v", err)
 	}
 	if count != 0 {
 		t.Fatalf("deleted user count = %d, want 0", count)
 	}
-	if err := dbstore.DB.Unscoped().Model(&tokenstore.Token{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Model(&tokenstore.Token{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: user.Id}).Count(&count).Error; err != nil {
 		t.Fatalf("count tokens: %v", err)
 	}
 	if count != 0 {
@@ -101,7 +102,7 @@ func TestSoftDeleteUserByIdTxSoftDeletesUserRow(t *testing.T) {
 	}
 
 	var count int64
-	if err := dbstore.DB.Model(&User{}).Where("id = ?", user.Id).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: user.Id}).Count(&count).Error; err != nil {
 		t.Fatalf("count user: %v", err)
 	}
 	if count != 0 {

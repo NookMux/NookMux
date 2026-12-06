@@ -35,6 +35,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -267,7 +268,7 @@ func TestCreateExactStackInputGCProbe(t *testing.T) {
 	read := func(id int64) escapeProbeRow {
 		t.Helper()
 		var row escapeProbeRow
-		if err := db.Where("id = ?", id).First(&row).Error; err != nil {
+		if err := db.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).First(&row).Error; err != nil {
 			t.Fatalf("读出 id=%d 的行失败: %v", id, err)
 		}
 		return row
@@ -333,7 +334,7 @@ func escapeProbeDelete(handle *Handle, i int) error {
 		return err
 	}
 	query := func() *Handle {
-		return handle.Model(&escapeProbeTextKeyRow{}).Where("seq = ?", i)
+		return handle.Model(&escapeProbeTextKeyRow{}).Where(clause.Eq{Column: clause.Column{Name: "seq"}, Value: i})
 	}
 	deleted, err := query().DeleteBatch(2)
 	if err != nil {

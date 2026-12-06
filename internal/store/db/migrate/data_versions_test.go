@@ -7,6 +7,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/log"
+	"gorm.io/gorm/clause"
 )
 
 // TestDataVersionsRegistration 数据版本的登记：七个数据版本的轨道、版本号、名称、种类、旧标记与
@@ -92,7 +93,7 @@ func TestDataVersionsRegistration(t *testing.T) {
 				Other    string `gorm:"column:other"`
 				Platform string `gorm:"column:platform"`
 			}
-			if err := ctx.DB().Model(&logstore.Log{}).Select("other, platform").Where("id = ?", 1).Scan(&row).Error; err != nil {
+			if err := ctx.DB().Model(&logstore.Log{}).Select("?, ?", clause.Column{Name: "other"}, clause.Column{Name: "platform"}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).Scan(&row).Error; err != nil {
 				t.Fatalf("读回日志失败: %v", err)
 			}
 			if row.Other != tc.wantOther || row.Platform != tc.wantPlatform {

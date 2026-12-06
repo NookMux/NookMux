@@ -12,6 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -87,7 +88,7 @@ func seedBatchDeleteRows(t *testing.T, db *Handle, first, count int) {
 func requireSeqs(t *testing.T, db *Handle, want []int, when string) {
 	t.Helper()
 	var seqs []int
-	if err := db.Model(&batchDeleteRow{}).Order("seq").Pluck("seq", &seqs).Error; err != nil {
+	if err := db.Model(&batchDeleteRow{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "seq"}}).Pluck("seq", &seqs).Error; err != nil {
 		t.Fatalf("读取剩余行失败: %v", err)
 	}
 	if !slices.Equal(seqs, want) {
@@ -100,7 +101,7 @@ func TestDeleteBatchRemovesOnlyOneBatch(t *testing.T) {
 	db := openBatchDeleteTestDB(t)
 	seedBatchDeleteRows(t, db, 1, 5)
 
-	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteBatch(2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteBatch(2)
 	if err != nil {
 		t.Fatalf("DeleteBatch: %v", err)
 	}
@@ -118,10 +119,10 @@ func TestDeleteBatchGroupsCallerCondition(t *testing.T) {
 		query func(db *Handle) *Handle
 	}{
 		{"或关系写在同一个表达式里", func(db *Handle) *Handle {
-			return db.Model(&batchDeleteRow{}).Where("seq IN (2,3) OR(seq = 1)")
+			return db.Model(&batchDeleteRow{}).Where("? IN ? OR (? = ?)", clause.Column{Name: "seq"}, []int{2, 3}, clause.Column{Name: "seq"}, 1)
 		}},
 		{"顶层用 Or 连接", func(db *Handle) *Handle {
-			return db.Model(&batchDeleteRow{}).Where("seq IN (2, 3)").Or("seq = 1")
+			return db.Model(&batchDeleteRow{}).Where("? IN ?", clause.Column{Name: "seq"}, []int{2, 3}).Or(clause.Eq{Column: clause.Column{Name: "seq"}, Value: 1})
 		}},
 	}
 	for _, c := range cases {
@@ -130,7 +131,7 @@ func TestDeleteBatchGroupsCallerCondition(t *testing.T) {
 			seedBatchDeleteRows(t, db, 1, 5)
 
 			// 条件命中 seq 1、2、3；按 seq 降序只取一批一行，即 seq 3。
-			deleted, err := c.query(db).Order("seq desc").DeleteBatch(1)
+			deleted, err := c.query(db).Order(clause.OrderByColumn{Column: clause.Column{Name: "seq"}, Desc: true}).DeleteBatch(1)
 			if err != nil {
 				t.Fatalf("DeleteBatch: %v", err)
 			}
@@ -148,7 +149,7 @@ func TestDeleteInBatchesClearsRangeAndKeepsOthers(t *testing.T) {
 	db := openBatchDeleteTestDB(t)
 	seedBatchDeleteRows(t, db, 1, 5)
 
-	deleted, err := db.Model(&batchDeleteRow{}).Where("seq <= ?", 3).DeleteInBatches(2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("? <= ?", clause.Column{Name: "seq"}, 3).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("DeleteInBatches: %v", err)
 	}
@@ -168,7 +169,7 @@ func TestDeleteInBatchesUsesCallerTransaction(t *testing.T) {
 	if tx.Error != nil {
 		t.Fatalf("开启事务失败: %v", tx.Error)
 	}
-	deleted, err := db.Bind(tx).Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
+	deleted, err := db.Bind(tx).Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("事务内 DeleteInBatches: %v", err)
 	}
@@ -197,7 +198,7 @@ func TestDeleteInBatchesReportsStalledRows(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteInBatches(2)
 	if !errors.Is(err, ErrDeleteStalled) {
 		t.Errorf("主键删不掉又反复被选中时错误 = (%T) %v, want ErrDeleteStalled", err, err)
 	}
@@ -227,7 +228,7 @@ func TestDeleteInBatchesStopsAtFirstFailedBatch(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteInBatches(2)
 	if err == nil || err.Error() != "按主键分批删除表 batch_delete_rows 失败: 第二条删除语句失败" {
 		t.Errorf("第二批出错时的错误 = %v", err)
 	}
@@ -249,21 +250,21 @@ func TestBatchDeleteRejectsInvalidQuery(t *testing.T) {
 		want  string
 	}{
 		{name: "空查询", query: nil, want: "按主键分批删除需要一个查询"},
-		{name: "没有指定模型", query: db.Table("batch_delete_rows").Where("seq >= ?", 1), want: "需要通过 Model 指定模型"},
+		{name: "没有指定模型", query: db.Table("batch_delete_rows").Where("? >= ?", clause.Column{Name: "seq"}, 1), want: "需要通过 Model 指定模型"},
 		{name: "没有条件", query: db.Model(&batchDeleteRow{}), want: gorm.ErrMissingWhereClause.Error()},
-		{name: "带 Limit", query: db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Limit(1), want: `查询里出现了子句 "LIMIT"`},
-		{name: "带 Table", query: db.Model(&batchDeleteRow{}).Table("batch_delete_soft_rows").Where("seq >= ?", 1), want: "按主键分批删除只删 Model 对应的表，查询里不能带 Table"},
-		{name: "带 Select", query: db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Select("seq"), want: "查询里不能带 Select、Omit、Distinct、Preload 或 ColumnMapping"},
-		{name: "带 Distinct", query: db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Distinct(), want: "查询里不能带 Select、Omit、Distinct、Preload 或 ColumnMapping"},
+		{name: "带 Limit", query: db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).Limit(1), want: `查询里出现了子句 "LIMIT"`},
+		{name: "带 Table", query: db.Model(&batchDeleteRow{}).Table("batch_delete_soft_rows").Where("? >= ?", clause.Column{Name: "seq"}, 1), want: "按主键分批删除只删 Model 对应的表，查询里不能带 Table"},
+		{name: "带 Select", query: db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).Select("seq"), want: "查询里不能带 Select、Omit、Distinct、Preload 或 ColumnMapping"},
+		{name: "带 Distinct", query: db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).Distinct(), want: "查询里不能带 Select、Omit、Distinct、Preload 或 ColumnMapping"},
 		{
 			name:  "带 Scope",
-			query: db.Bind(db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Scopes(func(tx *gorm.DB) *gorm.DB { return tx.Where("seq <= ?", 3) })),
+			query: db.Bind(db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).Scopes(func(tx *gorm.DB) *gorm.DB { return tx.Where("? <= ?", clause.Column{Name: "seq"}, 3) })),
 			want:  "查询里不能带 Scope",
 		},
-		{name: "模型不是结构体", query: db.Model(&[]batchDeleteRow{}).Where("seq >= ?", 1), want: "要求 Model 是结构体或结构体指针"},
-		{name: "没有主键", query: db.Model(&batchDeleteNoKeyRow{}).Where("seq >= ?", 1), want: "模型 batchDeleteNoKeyRow 的主键有 0 列"},
-		{name: "复合主键", query: db.Model(&batchDeleteCompositeRow{}).Where("seq >= ?", 1), want: "模型 batchDeleteCompositeRow 的主键有 2 列"},
-		{name: "模型带着主键值", query: db.Model(&batchDeleteRow{Id: 3}).Where("seq = ?", 3), want: "Model 不能携带主键值（得到 3）"},
+		{name: "模型不是结构体", query: db.Model(&[]batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1), want: "要求 Model 是结构体或结构体指针"},
+		{name: "没有主键", query: db.Model(&batchDeleteNoKeyRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1), want: "模型 batchDeleteNoKeyRow 的主键有 0 列"},
+		{name: "复合主键", query: db.Model(&batchDeleteCompositeRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1), want: "模型 batchDeleteCompositeRow 的主键有 2 列"},
+		{name: "模型带着主键值", query: db.Model(&batchDeleteRow{Id: 3}).Where(clause.Eq{Column: clause.Column{Name: "seq"}, Value: 3}), want: "Model 不能携带主键值（得到 3）"},
 	}
 
 	run := func(t *testing.T, delete func(query *Handle, batchSize int) (int64, error)) {
@@ -288,7 +289,7 @@ func TestBatchDeleteRejectsInvalidQuery(t *testing.T) {
 
 	t.Run("批大小不是正数", func(t *testing.T) {
 		for _, size := range []int{0, -1} {
-			deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteBatch(size)
+			deleted, err := db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteBatch(size)
 			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("批大小必须大于 0，得到 %d", size)) {
 				t.Errorf("批大小为 %d 时的错误 = %v", size, err)
 			}
@@ -306,7 +307,7 @@ func TestDeleteBatchAcceptsReusedQuery(t *testing.T) {
 	db := openBatchDeleteTestDB(t)
 	seedBatchDeleteRows(t, db, 1, 5)
 
-	query := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1)
+	query := db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1)
 	for i, want := range []int64{2, 2, 1} {
 		deleted, err := query.DeleteBatch(2)
 		if err != nil {
@@ -325,7 +326,7 @@ func TestDeleteBatchHonorsOrder(t *testing.T) {
 	db := openBatchDeleteTestDB(t)
 	seedBatchDeleteRows(t, db, 1, 5)
 
-	deleted, err := db.Model(&batchDeleteRow{}).Where("seq >= ?", 1).Order("seq desc").DeleteBatch(2)
+	deleted, err := db.Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).Order(clause.OrderByColumn{Column: clause.Column{Name: "seq"}, Desc: true}).DeleteBatch(2)
 	if err != nil {
 		t.Fatalf("DeleteBatch: %v", err)
 	}
@@ -352,7 +353,7 @@ func TestDeleteInBatchesStopsWhenContextCanceled(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	deleted, err := db.WithContext(ctx).Model(&batchDeleteRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
+	deleted, err := db.WithContext(ctx).Model(&batchDeleteRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteInBatches(2)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("上下文取消后的错误 = (%T) %v, want context.Canceled", err, err)
 	}
@@ -380,11 +381,11 @@ func TestDeleteInBatchesRespectsSoftDelete(t *testing.T) {
 		return n
 	}
 
-	if err := db.Where("seq IN ?", []int{1, 2}).Delete(&batchDeleteSoftRow{}).Error; err != nil {
+	if err := db.Where("? IN ?", clause.Column{Name: "seq"}, []int{1, 2}).Delete(&batchDeleteSoftRow{}).Error; err != nil {
 		t.Fatalf("预先软删除失败: %v", err)
 	}
 
-	deleted, err := db.Model(&batchDeleteSoftRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
+	deleted, err := db.Model(&batchDeleteSoftRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("软删除模型的 DeleteInBatches: %v", err)
 	}
@@ -398,7 +399,7 @@ func TestDeleteInBatchesRespectsSoftDelete(t *testing.T) {
 		t.Errorf("软删除之后表里的总行数 = %d, want 5（软删除不物理删除）", got)
 	}
 
-	deleted, err = db.Unscoped().Model(&batchDeleteSoftRow{}).Where("seq >= ?", 1).DeleteInBatches(2)
+	deleted, err = db.Unscoped().Model(&batchDeleteSoftRow{}).Where("? >= ?", clause.Column{Name: "seq"}, 1).DeleteInBatches(2)
 	if err != nil {
 		t.Fatalf("Unscoped 的 DeleteInBatches: %v", err)
 	}

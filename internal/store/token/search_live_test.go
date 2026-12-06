@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/NookMux/NookMux/internal/store/token"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // bootSearchTestStore 清空当前库并走生产启动路径建表，日志库与主库同库。
@@ -103,7 +104,7 @@ func TestLiveSearchUserTokens(t *testing.T) {
 	owned := []string{"a_b-c", "axb", "a_b", "生产环境-中文分组", "测试环境-默认", "生产环境-默认"}
 	// stranger 的令牌排在属主的令牌之后写入；属主的 id 倒序即写入顺序的逆序。
 	var stored []string
-	if err := dbstore.DB.Model(&tokenstore.Token{}).Where("user_id = ?", owner).Order("id desc").Pluck("name", &stored).Error; err != nil {
+	if err := dbstore.DB.Model(&tokenstore.Token{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: owner}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Pluck("name", &stored).Error; err != nil {
 		t.Fatalf("读回属主令牌失败: %v", err)
 	}
 	if !slices.Equal(stored, owned) {
@@ -357,7 +358,7 @@ func TestLiveTokenWritesReservedColumns(t *testing.T) {
 	seedSearchTokens(t, owner, []searchTokenRow{{"待更新", "default", common.TokenStatusEnabled}})
 
 	var stored []tokenstore.Token
-	if err := dbstore.DB.Where("user_id = ?", owner).Find(&stored).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: owner}).Find(&stored).Error; err != nil {
 		t.Fatalf("读回令牌失败: %v", err)
 	}
 	if len(stored) != 1 {
@@ -375,7 +376,7 @@ func TestLiveTokenWritesReservedColumns(t *testing.T) {
 	}
 
 	var after []tokenstore.Token
-	if err := dbstore.DB.Where("user_id = ?", owner).Find(&after).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: owner}).Find(&after).Error; err != nil {
 		t.Fatalf("读回令牌失败: %v", err)
 	}
 	if len(after) != 1 {

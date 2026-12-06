@@ -10,6 +10,7 @@ import (
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实库上验证日志库轨道的数据版本（三个日志回填）出错即停，共用 log_backfill_failure_test.go 的故障
@@ -60,7 +61,7 @@ func TestLiveStartupStopsWhenLogBackfillWriteFails(t *testing.T) {
 func deleteLogDataVersionRows(t *testing.T) {
 	t.Helper()
 
-	if err := dbstore.LOG_DB.Exec("DELETE FROM "+dbschema.MigrationsTable+" WHERE track = ? AND version >= 3", string(dbschema.TrackLog)).Error; err != nil {
+	if err := dbstore.LOG_DB.Exec("DELETE FROM ? WHERE ? = ? AND ? >= 3", clause.Table{Name: dbschema.MigrationsTable}, clause.Column{Name: "track"}, string(dbschema.TrackLog), clause.Column{Name: "version"}).Error; err != nil {
 		t.Fatalf("删除日志库轨道上数据版本的行失败: %v", err)
 	}
 }

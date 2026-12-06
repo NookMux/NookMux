@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件验证渠道的自愈写回出错时的行为。渠道的 setting、settings JSON 解析失败时，GetSetting
@@ -92,7 +93,7 @@ func storedChannelSetting(t *testing.T, id int) string {
 	var row struct {
 		Setting *string `gorm:"column:setting"`
 	}
-	if err := dbstore.DB.Model(&Channel{}).Select("setting", "settings").Where("id = ?", id).Find(&row).Error; err != nil {
+	if err := dbstore.DB.Model(&Channel{}).Select("setting", "settings").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Find(&row).Error; err != nil {
 		t.Fatalf("读回渠道 %d 的设置失败: %v", id, err)
 	}
 	if row.Setting == nil {
@@ -108,7 +109,7 @@ func storedChannelOtherSettings(t *testing.T, id int) string {
 	var row struct {
 		OtherSettings string `gorm:"column:settings"`
 	}
-	if err := dbstore.DB.Model(&Channel{}).Select("settings").Where("id = ?", id).Find(&row).Error; err != nil {
+	if err := dbstore.DB.Model(&Channel{}).Select("settings").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Find(&row).Error; err != nil {
 		t.Fatalf("读回渠道 %d 的其它设置失败: %v", id, err)
 	}
 	return row.OtherSettings

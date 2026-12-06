@@ -14,6 +14,7 @@ import (
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // accountAllUsers 表示统计某张表的全部行、不按用户筛选。
@@ -95,7 +96,7 @@ func accountUserID(t *testing.T, username string) int {
 	t.Helper()
 
 	var ids []int
-	require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where("username = ?", username).Pluck("id", &ids).Error,
+	require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Pluck("id", &ids).Error,
 		"读回用户 %s 的主键", username)
 	require.Len(t, ids, 1, "用户 %s 的主键", username)
 	return ids[0]
@@ -108,7 +109,7 @@ func accountRows(t *testing.T, model any, userID int) int64 {
 
 	query := dbstore.DB.Unscoped().Model(model)
 	if userID != accountAllUsers {
-		query = query.Where("user_id = ?", userID)
+		query = query.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID})
 	}
 	var count int64
 	require.NoError(t, query.Count(&count).Error, "统计 %T 里用户 %d 的行数", model, userID)
@@ -120,7 +121,7 @@ func accountUserRows(t *testing.T, id int) int64 {
 	t.Helper()
 
 	var count int64
-	require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where("id = ?", id).Count(&count).Error, "统计用户 %d 的行数", id)
+	require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Count(&count).Error, "统计用户 %d 的行数", id)
 	return count
 }
 

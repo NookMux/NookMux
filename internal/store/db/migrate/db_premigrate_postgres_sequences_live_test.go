@@ -10,6 +10,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/log"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实数据库上验证迁移作业末尾修复自增序列的范围是目标库连接的当前模式里属于本应用的表（见
@@ -130,7 +131,7 @@ func guardCreateSequenceSchema(t *testing.T, handle *dbstore.Handle) {
 	t.Helper()
 
 	drop := func() error {
-		return handle.Exec("DROP SCHEMA IF EXISTS " + guardSequenceSchema + " CASCADE").Error
+		return handle.Exec("DROP SCHEMA IF EXISTS ? CASCADE", clause.Column{Name: guardSequenceSchema}).Error
 	}
 	if err := drop(); err != nil {
 		t.Fatalf("删除模式 %s 失败: %v", guardSequenceSchema, err)
@@ -140,14 +141,14 @@ func guardCreateSequenceSchema(t *testing.T, handle *dbstore.Handle) {
 			t.Errorf("删除模式 %s 失败: %v", guardSequenceSchema, err)
 		}
 	})
-	if err := handle.Exec("CREATE SCHEMA " + guardSequenceSchema).Error; err != nil {
+	if err := handle.Exec("CREATE SCHEMA ?", clause.Column{Name: guardSequenceSchema}).Error; err != nil {
 		t.Fatalf("建模式 %s 失败: %v", guardSequenceSchema, err)
 	}
 	table := guardSequenceSchema + "." + guardSequenceTable
-	if err := handle.Exec("CREATE TABLE " + table + " (id serial PRIMARY KEY, note text)").Error; err != nil {
+	if err := handle.Exec("CREATE TABLE ? (? serial PRIMARY KEY, ? text)", clause.Table{Name: table}, clause.Column{Name: "id"}, clause.Column{Name: "note"}).Error; err != nil {
 		t.Fatalf("建表 %s 失败: %v", table, err)
 	}
-	if err := handle.Exec(fmt.Sprintf("INSERT INTO %s (id, note) VALUES (%d, 'kept')", table, guardSequenceRowID)).Error; err != nil {
+	if err := handle.Exec("INSERT INTO ? (?, ?) VALUES (?, 'kept')", clause.Table{Name: table}, clause.Column{Name: "id"}, clause.Column{Name: "note"}, guardSequenceRowID).Error; err != nil {
 		t.Fatalf("给表 %s 写入一行失败: %v", table, err)
 	}
 }
@@ -159,7 +160,7 @@ func guardRequireOtherSequenceUntouched(t *testing.T, handle *dbstore.Handle) {
 
 	table := guardSequenceSchema + "." + guardSequenceTable
 	var rows int64
-	if err := handle.DB.Raw("SELECT COUNT(*) FROM " + table).Row().Scan(&rows); err != nil {
+	if err := handle.DB.Raw("SELECT COUNT(*) FROM ?", clause.Table{Name: table}).Row().Scan(&rows); err != nil {
 		t.Fatalf("统计表 %s 的行数失败: %v", table, err)
 	}
 	if rows != 1 {
@@ -187,7 +188,7 @@ func guardSequenceState(t *testing.T, handle *dbstore.Handle, sequence string) s
 	t.Helper()
 
 	var state string
-	if err := handle.DB.Raw("SELECT last_value::text || '/' || is_called::text FROM " + sequence).Row().Scan(&state); err != nil {
+	if err := handle.DB.Raw("SELECT ?::text || '/' || ?::text FROM ?", clause.Column{Name: "last_value"}, clause.Column{Name: "is_called"}, clause.Table{Name: sequence}).Row().Scan(&state); err != nil {
 		t.Fatalf("读取序列 %s 的状态失败: %v", sequence, err)
 	}
 	return state
@@ -195,7 +196,7 @@ func guardSequenceState(t *testing.T, handle *dbstore.Handle, sequence string) s
 
 // guardForeignSequence 是表 guardForeignTable 的自增主键所用的序列：按 bigserial 的命名规则跟着表名走。
 func guardForeignSequence() string {
-	return quotePostgresIdentifier(guardForeignTable + "_id_seq")
+	return guardForeignTable + "_id_seq"
 }
 
 // guardCreateForeignTable 在 handle 所连连接的当前模式里建出不属于本应用的表 guardForeignTable（带自增主键），带着显式
@@ -204,28 +205,28 @@ func guardForeignSequence() string {
 func guardCreateForeignTable(t *testing.T, handle *dbstore.Handle) {
 	t.Helper()
 
-	table := quotePostgresIdentifier(guardForeignTable)
-	if err := handle.Exec("DROP TABLE IF EXISTS " + table).Error; err != nil {
+	table := clause.Table{Name: guardForeignTable}
+	if err := handle.Exec("DROP TABLE IF EXISTS ?", table).Error; err != nil {
 		t.Fatalf("删除当前模式里的表 %s 失败: %v", guardForeignTable, err)
 	}
-	if err := handle.Exec("CREATE TABLE " + table + " (id bigserial PRIMARY KEY, note text)").Error; err != nil {
+	if err := handle.Exec("CREATE TABLE ? (? bigserial PRIMARY KEY, ? text)", table, clause.Column{Name: "id"}, clause.Column{Name: "note"}).Error; err != nil {
 		t.Fatalf("在当前模式里建出表 %s 失败: %v", guardForeignTable, err)
 	}
-	if err := handle.Exec(fmt.Sprintf("INSERT INTO %s (id, note) VALUES (%d, 'kept')", table, guardForeignRowID)).Error; err != nil {
+	if err := handle.Exec("INSERT INTO ? (?, ?) VALUES (?, 'kept')", table, clause.Column{Name: "id"}, clause.Column{Name: "note"}, guardForeignRowID).Error; err != nil {
 		t.Fatalf("给表 %s 写入一行失败: %v", guardForeignTable, err)
 	}
 	user := guardCurrentUser(t, handle)
-	account := quotePostgresIdentifier(user)
+	account := clause.Column{Name: user}
 	t.Cleanup(func() {
-		if err := handle.Exec("GRANT SELECT ON TABLE " + table + " TO " + account).Error; err != nil {
+		if err := handle.Exec("GRANT SELECT ON TABLE ? TO ?", table, account).Error; err != nil {
 			t.Errorf("发还账号 %s 对表 %s 的 SELECT 权限失败: %v", user, guardForeignTable, err)
 		}
 	})
-	if err := handle.Exec("REVOKE SELECT ON TABLE " + table + " FROM " + account).Error; err != nil {
+	if err := handle.Exec("REVOKE SELECT ON TABLE ? FROM ?", table, account).Error; err != nil {
 		t.Fatalf("收回账号 %s 对表 %s 的 SELECT 权限失败: %v", user, guardForeignTable, err)
 	}
 	var rows int64
-	if err := handle.DB.Raw("SELECT COUNT(*) FROM " + table).Row().Scan(&rows); err == nil {
+	if err := handle.DB.Raw("SELECT COUNT(*) FROM ?", table).Row().Scan(&rows); err == nil {
 		t.Fatalf("用例前提不成立：收回 SELECT 权限之后账号 %s 仍读得到表 %s", user, guardForeignTable)
 	}
 }
@@ -235,12 +236,12 @@ func guardCreateForeignTable(t *testing.T, handle *dbstore.Handle) {
 func guardRequireForeignTableUntouched(t *testing.T, handle *dbstore.Handle) {
 	t.Helper()
 
-	table := quotePostgresIdentifier(guardForeignTable)
-	if err := handle.Exec("GRANT SELECT ON TABLE " + table + " TO " + quotePostgresIdentifier(guardCurrentUser(t, handle))).Error; err != nil {
+	table := clause.Table{Name: guardForeignTable}
+	if err := handle.Exec("GRANT SELECT ON TABLE ? TO ?", table, clause.Column{Name: guardCurrentUser(t, handle)}).Error; err != nil {
 		t.Fatalf("发还对表 %s 的 SELECT 权限失败: %v", guardForeignTable, err)
 	}
 	var rows int64
-	if err := handle.DB.Raw("SELECT COUNT(*) FROM " + table).Row().Scan(&rows); err != nil {
+	if err := handle.DB.Raw("SELECT COUNT(*) FROM ?", table).Row().Scan(&rows); err != nil {
 		t.Fatalf("统计表 %s 的行数失败: %v", guardForeignTable, err)
 	}
 	if rows != 1 {
@@ -348,7 +349,7 @@ func requireSequenceReset(t *testing.T, target *dbstore.Handle, seq pgOwnedSeque
 		return
 	}
 	var maxID int64
-	if err := target.Table(sch.Table).Unscoped().Select("MAX(" + target.Statement.Quote(pk.DBName) + ")").Row().Scan(&maxID); err != nil {
+	if err := target.Table(sch.Table).Unscoped().Select("MAX(?)", clause.Column{Name: pk.DBName}).Row().Scan(&maxID); err != nil {
 		t.Fatalf("读取表 %s 的最大主键失败: %v", sch.Table, err)
 	}
 	if maxID != want+1 {

@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strconv"
 	"testing"
 )
@@ -50,7 +51,7 @@ func seedLegacyHeaderLog(t *testing.T, handle *gorm.DB) int {
 		t.Fatalf("写入历史日志失败: %v", err)
 	}
 	var ids []int
-	if err := handle.Model(&logstore.Log{}).Where("other = ?", legacyHeaderLogOther).Pluck("id", &ids).Error; err != nil {
+	if err := handle.Model(&logstore.Log{}).Where(clause.Eq{Column: clause.Column{Name: "other"}, Value: legacyHeaderLogOther}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回历史日志的主键失败: %v", err)
 	}
 	if len(ids) != 1 {
@@ -66,7 +67,7 @@ func loadLogBackfillColumns(t *testing.T, handle *gorm.DB, id int) logBackfillCo
 	var row logBackfillColumns
 	if err := handle.Model(&logstore.Log{}).
 		Select("ua", "x_title", "http_referer", "other", "platform", "channel_name").
-		Where("id = ?", id).
+		Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).
 		Find(&row).Error; err != nil {
 		t.Fatalf("读回历史日志 %d 失败: %v", id, err)
 	}
@@ -140,7 +141,7 @@ func seedBackfillChannel(t *testing.T, main *gorm.DB, name string) int {
 		t.Fatalf("写入渠道 %s 失败: %v", name, err)
 	}
 	var ids []int
-	if err := main.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil {
+	if err := main.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回渠道 %s 的主键失败: %v", name, err)
 	}
 	if len(ids) != 1 {
@@ -167,7 +168,7 @@ func countChannelNameSnapshots(t *testing.T, handle *gorm.DB, channelID int, nam
 	t.Helper()
 
 	var count int64
-	if err := handle.Model(&logstore.Log{}).Where("channel_id = ?", channelID).Where("channel_name = ?", name).
+	if err := handle.Model(&logstore.Log{}).Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: channelID}).Where(clause.Eq{Column: clause.Column{Name: "channel_name"}, Value: name}).
 		Count(&count).Error; err != nil {
 		t.Fatalf("统计渠道名快照为 %q 的日志失败: %v", name, err)
 	}

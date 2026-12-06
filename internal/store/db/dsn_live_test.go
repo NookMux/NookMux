@@ -50,7 +50,7 @@ func insertUser(t *testing.T, username string, values map[string]any) int {
 	}
 	var id int
 	if err := dbstore.DB.Model(&userstore.User{}).Unscoped().Select("id").
-		Where("username = ?", username).Row().Scan(&id); err != nil {
+		Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Row().Scan(&id); err != nil {
 		t.Fatalf("读回用户 %s 的主键失败: %v", username, err)
 	}
 	return id
@@ -60,7 +60,7 @@ func insertUser(t *testing.T, username string, values map[string]any) int {
 func loadUser(t *testing.T, id int) userstore.User {
 	t.Helper()
 	var user userstore.User
-	if err := dbstore.DB.Unscoped().First(&user, "id = ?", id).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).First(&user).Error; err != nil {
 		t.Fatalf("读回用户 %d 失败: %v", id, err)
 	}
 	return user
@@ -73,7 +73,7 @@ func TestLiveUpdateToSameValueCountsMatchedRow(t *testing.T) {
 	id := insertUser(t, "same-value", map[string]any{"quota": 100})
 
 	result := dbstore.DB.Model(&userstore.User{}).
-		Where("id = ? AND quota >= ?", id, 0).
+		Where("? = ? AND ? >= ?", clause.Column{Name: "id"}, id, clause.Column{Name: "quota"}, 0).
 		Update("quota", 100)
 	if result.Error != nil {
 		t.Fatalf("条件 UPDATE 失败: %v", result.Error)
@@ -139,7 +139,7 @@ func TestLiveDecreaseTokenQuotaByZeroSucceeds(t *testing.T) {
 		t.Fatalf("令牌扣减 0 额度报错: %v", err)
 	}
 	var remain int
-	if err := dbstore.DB.Model(&tokenstore.Token{}).Select("remain_quota").Where("id = ?", id).
+	if err := dbstore.DB.Model(&tokenstore.Token{}).Select("remain_quota").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).
 		Row().Scan(&remain); err != nil {
 		t.Fatalf("读回令牌剩余额度失败: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestLiveSQLiteBusyTimeout(t *testing.T) {
 		committed <- lockTx.Commit()
 	}()
 	start := time.Now()
-	writeErr := dbstore.DB.WithContext(ctx).Exec("UPDATE users SET quota = ? WHERE id = ?", 2, id).Error
+	writeErr := dbstore.DB.WithContext(ctx).Exec("UPDATE ? SET ? = ? WHERE ? = ?", clause.Table{Name: "users"}, clause.Column{Name: "quota"}, 2, clause.Column{Name: "id"}, id).Error
 	elapsed := time.Since(start)
 	if err := <-committed; err != nil {
 		t.Fatalf("持锁事务提交失败: %v", err)
@@ -228,8 +228,8 @@ func TestLiveUpdateMatchingSeveralRowsCountsAllMatchedRows(t *testing.T) {
 	}
 
 	result := dbstore.DB.Model(&userstore.User{}).
-		Where("id IN ? AND quota >= 0", ids).
-		Update("quota", gorm.Expr("quota"))
+		Where("? IN ? AND ? >= ?", clause.Column{Name: "id"}, ids, clause.Column{Name: "quota"}, 0).
+		Update("quota", gorm.Expr("?", clause.Column{Name: "quota"}))
 	if result.Error != nil {
 		t.Fatalf("命中三行的同值 UPDATE 失败: %v", result.Error)
 	}
@@ -238,7 +238,7 @@ func TestLiveUpdateMatchingSeveralRowsCountsAllMatchedRows(t *testing.T) {
 	}
 
 	result = dbstore.DB.Model(&userstore.User{}).
-		Where("id IN ? AND display_name = ?", ids, "用户😀").
+		Where("? IN ? AND ? = ?", clause.Column{Name: "id"}, ids, clause.Column{Name: "display_name"}, "用户😀").
 		Update("display_name", "用户😀")
 	if result.Error != nil {
 		t.Fatalf("按中文与 emoji 的原值命中一行的同值 UPDATE 失败: %v", result.Error)
@@ -248,8 +248,8 @@ func TestLiveUpdateMatchingSeveralRowsCountsAllMatchedRows(t *testing.T) {
 	}
 
 	result = dbstore.DB.Model(&userstore.User{}).
-		Where("id IN ? AND quota > 1000", ids).
-		Update("quota", gorm.Expr("quota"))
+		Where("? IN ? AND ? > ?", clause.Column{Name: "id"}, ids, clause.Column{Name: "quota"}, 1000).
+		Update("quota", gorm.Expr("?", clause.Column{Name: "quota"}))
 	if result.Error != nil {
 		t.Fatalf("一行都不命中的 UPDATE 失败: %v", result.Error)
 	}
@@ -277,7 +277,7 @@ func TestLiveInsertIgnoringConflictsWithAllDuplicatesSucceeds(t *testing.T) {
 		t.Fatalf("主键已全部存在时忽略冲突的写入报错: %v", err)
 	}
 	var count int64
-	if err := dbstore.DB.Model(&channelstore.Ability{}).Where("channel_id = ?", channelId).
+	if err := dbstore.DB.Model(&channelstore.Ability{}).Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: channelId}).
 		Count(&count).Error; err != nil {
 		t.Fatalf("统计 ability 行数失败: %v", err)
 	}

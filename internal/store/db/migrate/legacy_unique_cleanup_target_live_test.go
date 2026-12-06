@@ -9,6 +9,7 @@ import (
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // seedLegacyIndexesOnDamengTarget 按达梦容得下的样子，在清理清单涉及的四列上各留一处旧版的痕迹，
@@ -29,7 +30,8 @@ func seedLegacyIndexesOnDamengTarget(t *testing.T, handle *gorm.DB) {
 	}
 	for _, legacy := range legacyUniqueIndexes {
 		if err := handle.Exec(
-			"ALTER TABLE " + legacy.table + " ADD CONSTRAINT " + legacy.uniqueIndex + " UNIQUE (" + legacy.column + ")",
+			"ALTER TABLE ? ADD CONSTRAINT ? UNIQUE (?)",
+			clause.Table{Name: legacy.table}, clause.Column{Name: legacy.uniqueIndex}, clause.Column{Name: legacy.column},
 		).Error; err != nil {
 			t.Fatalf("建旧版唯一约束 %s 失败: %v", legacy.uniqueIndex, err)
 		}

@@ -9,6 +9,7 @@ import (
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // legacyEmailNormalizeMarker 是上一版邮箱归一化回填留下的一次性标记：跑过旧回填的存量实例的 options 表里有它。
@@ -77,7 +78,7 @@ func TestLiveEmailNormalizationBackfill(t *testing.T) {
 		t.Fatalf("写入用户失败: %v", err)
 	}
 	// 软删的账户仍参与邮箱占用判断，邮箱同样归一。
-	if err := handle.Where("username = ?", "deleted").Delete(&userstore.User{}).Error; err != nil {
+	if err := handle.Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: "deleted"}).Delete(&userstore.User{}).Error; err != nil {
 		t.Fatalf("软删用户失败: %v", err)
 	}
 	createStartupOptionRow(t, handle, legacyEmailNormalizeMarker, "true")

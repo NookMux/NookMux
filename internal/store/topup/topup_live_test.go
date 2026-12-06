@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/NookMux/NookMux/internal/store/topup"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // topUpCallerIp 充值日志里调用方 IP 的测试取值（TEST-NET-2 保留网段）。
@@ -58,7 +59,7 @@ func seedTopUpUser(t *testing.T, username string) int {
 		t.Fatalf("写入用户 %s 失败: %v", username, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&userstore.User{}).Where("username = ?", username).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回用户 %s 的主键失败: %v", username, err)
 	}
 	if len(ids) != 1 {
@@ -102,7 +103,7 @@ func topUpStatus(t *testing.T, tradeNo string) string {
 func topUpUserQuota(t *testing.T, userId int) int {
 	t.Helper()
 	var quotas []int
-	if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", userId).Pluck("quota", &quotas).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).Pluck("quota", &quotas).Error; err != nil {
 		t.Fatalf("读回用户 %d 的额度失败: %v", userId, err)
 	}
 	if len(quotas) != 1 {
@@ -171,7 +172,7 @@ func TestLiveTopUpOrderByTradeNo(t *testing.T) {
 			t.Fatalf("用户额度 = %d, want 999", got)
 		}
 		var customers []string
-		if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", userId).Pluck("stripe_customer", &customers).Error; err != nil {
+		if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).Pluck("stripe_customer", &customers).Error; err != nil {
 			t.Fatalf("读回 stripe_customer 失败: %v", err)
 		}
 		if !slices.Equal(customers, []string{"cus_live"}) {
@@ -236,7 +237,7 @@ func TestLiveTopUpOrderByTradeNo(t *testing.T) {
 
 	t.Run("入账成功的三张订单各记一条充值日志", func(t *testing.T) {
 		var count int64
-		if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where("type = ?", logstore.LogTypeTopup).Count(&count).Error; err != nil {
+		if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: logstore.LogTypeTopup}).Count(&count).Error; err != nil {
 			t.Fatalf("统计充值日志失败: %v", err)
 		}
 		if count != 3 {

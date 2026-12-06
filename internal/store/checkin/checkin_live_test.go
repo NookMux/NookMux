@@ -12,6 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // bootCheckin 清空当前库、按生产启动路径建出全部主库表，打开签到并把奖励固定为
@@ -39,7 +40,7 @@ func insertUser(t *testing.T, username string) int {
 	}
 	var id int
 	if err := dbstore.DB.Model(&userstore.User{}).Select("id").
-		Where("username = ?", username).Row().Scan(&id); err != nil {
+		Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Row().Scan(&id); err != nil {
 		t.Fatalf("读回用户 %s 的主键失败: %v", username, err)
 	}
 	return id
@@ -49,7 +50,7 @@ func insertUser(t *testing.T, username string) int {
 func userQuota(t *testing.T, id int) int {
 	t.Helper()
 	var quota int
-	if err := dbstore.DB.Model(&userstore.User{}).Select("quota").Where("id = ?", id).
+	if err := dbstore.DB.Model(&userstore.User{}).Select("quota").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).
 		Row().Scan(&quota); err != nil {
 		t.Fatalf("读回用户 %d 的余额失败: %v", id, err)
 	}
@@ -61,7 +62,7 @@ func checkinCount(t *testing.T, id int) int64 {
 	t.Helper()
 	var count int64
 	if err := dbstore.DB.Model(&checkinstore.Checkin{}).
-		Where("user_id = ?", id).Count(&count).Error; err != nil {
+		Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: id}).Count(&count).Error; err != nil {
 		t.Fatalf("统计用户 %d 的签到记录失败: %v", id, err)
 	}
 	return count

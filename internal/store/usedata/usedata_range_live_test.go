@@ -8,6 +8,7 @@ import (
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // quotaUserIds 返回库里全部 quota_data 聚合行的 user_id，按 user_id 升序。开区间用例里
@@ -15,7 +16,7 @@ import (
 func quotaUserIds(t *testing.T) []int {
 	t.Helper()
 	var ids []int
-	require.NoError(t, dbstore.DB.Table("quota_data").Order("user_id").Pluck("user_id", &ids).Error)
+	require.NoError(t, dbstore.DB.Table("quota_data").Order(clause.OrderByColumn{Column: clause.Column{Name: "user_id"}}).Pluck("user_id", &ids).Error)
 	return ids
 }
 

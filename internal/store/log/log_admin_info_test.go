@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -68,7 +69,7 @@ func TestRecordLogWithAdminInfoIsStrippedFromUserLogs(t *testing.T) {
 	})
 
 	var logs []*logstore.Log
-	if err := dbstore.LOG_DB.Where("user_id = ?", user.Id).Find(&logs).Error; err != nil {
+	if err := dbstore.LOG_DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: user.Id}).Find(&logs).Error; err != nil {
 		t.Fatalf("query logs: %v", err)
 	}
 	if len(logs) != 1 {
@@ -106,7 +107,7 @@ func TestRecordTopupLogStoresAuditInfoAndStripsItFromUserLogs(t *testing.T) {
 	userstore.RecordTopupLog(user.Id, "管理员补单成功，充值金额: 1，支付金额：1.000000", "198.51.100.7", "alipay", "admin")
 
 	var logs []*logstore.Log
-	if err := dbstore.LOG_DB.Where("user_id = ?", user.Id).Find(&logs).Error; err != nil {
+	if err := dbstore.LOG_DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: user.Id}).Find(&logs).Error; err != nil {
 		t.Fatalf("query logs: %v", err)
 	}
 	if len(logs) != 1 {

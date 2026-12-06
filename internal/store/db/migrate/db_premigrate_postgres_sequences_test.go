@@ -12,6 +12,7 @@ import (
 	infradb "github.com/NookMux/NookMux/internal/infra/db"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -203,21 +204,30 @@ func requireListTables(t *testing.T, issued []issuedStatement, schema string, ta
 func seedSequenceCatalog(t *testing.T, db *gorm.DB, seqs ...pgOwnedSequence) {
 	t.Helper()
 
-	for _, stmt := range []string{
-		"CREATE TABLE pg_class (oid INTEGER PRIMARY KEY AUTOINCREMENT, relname TEXT NOT NULL, relnamespace INTEGER NOT NULL, relkind TEXT NOT NULL)",
-		"CREATE TABLE pg_namespace (oid INTEGER PRIMARY KEY AUTOINCREMENT, nspname TEXT NOT NULL)",
-		"CREATE TABLE pg_depend (objid INTEGER NOT NULL, refobjid INTEGER NOT NULL, refobjsubid INTEGER NOT NULL, deptype TEXT NOT NULL)",
-		"CREATE TABLE pg_attribute (attrelid INTEGER NOT NULL, attnum INTEGER NOT NULL, attname TEXT NOT NULL)",
+	col := func(name string) clause.Column { return clause.Column{Name: name} }
+	for _, stmt := range []struct {
+		sql  string
+		vars []any
+	}{
+		{"CREATE TABLE ? (? INTEGER PRIMARY KEY AUTOINCREMENT, ? TEXT NOT NULL, ? INTEGER NOT NULL, ? TEXT NOT NULL)",
+			[]any{clause.Table{Name: "pg_class"}, col("oid"), col("relname"), col("relnamespace"), col("relkind")}},
+		{"CREATE TABLE ? (? INTEGER PRIMARY KEY AUTOINCREMENT, ? TEXT NOT NULL)",
+			[]any{clause.Table{Name: "pg_namespace"}, col("oid"), col("nspname")}},
+		{"CREATE TABLE ? (? INTEGER NOT NULL, ? INTEGER NOT NULL, ? INTEGER NOT NULL, ? TEXT NOT NULL)",
+			[]any{clause.Table{Name: "pg_depend"}, col("objid"), col("refobjid"), col("refobjsubid"), col("deptype")}},
+		{"CREATE TABLE ? (? INTEGER NOT NULL, ? INTEGER NOT NULL, ? TEXT NOT NULL)",
+			[]any{clause.Table{Name: "pg_attribute"}, col("attrelid"), col("attnum"), col("attname")}},
 	} {
-		if err := db.Exec(stmt).Error; err != nil {
+		if err := db.Exec(stmt.sql, stmt.vars...).Error; err != nil {
 			t.Fatalf("建出序列的目录表失败: %v", err)
 		}
 	}
-	insert := func(table string, values string, args ...any) int64 {
+	// insert 执行一条给目录表写入一行的语句，返回这一行的编号。
+	insert := func(sql string, vars ...any) int64 {
 		t.Helper()
 
-		if err := db.Exec("INSERT INTO "+table+" "+values, args...).Error; err != nil {
-			t.Fatalf("写入序列的目录表 %s 失败: %v", table, err)
+		if err := db.Exec(sql, vars...).Error; err != nil {
+			t.Fatalf("写入序列的目录表失败: %v", err)
 		}
 		var oid int64
 		if err := db.Raw("SELECT last_insert_rowid()").Row().Scan(&oid); err != nil {
@@ -225,22 +235,23 @@ func seedSequenceCatalog(t *testing.T, db *gorm.DB, seqs ...pgOwnedSequence) {
 		}
 		return oid
 	}
+	class, namespace, depend, attribute := clause.Table{Name: "pg_class"}, clause.Table{Name: "pg_namespace"}, clause.Table{Name: "pg_depend"}, clause.Table{Name: "pg_attribute"}
 	for _, seq := range seqs {
-		schema := insert("pg_namespace", "(nspname) VALUES (?)", seq.SchemaName)
-		sequence := insert("pg_class", "(relname, relnamespace, relkind) VALUES (?, ?, 'S')", seq.SequenceName, schema)
-		table := insert("pg_class", "(relname, relnamespace, relkind) VALUES (?, ?, 'r')", seq.TableName, schema)
-		insert("pg_depend", "(objid, refobjid, refobjsubid, deptype) VALUES (?, ?, 1, 'a')", sequence, table)
-		insert("pg_attribute", "(attrelid, attnum, attname) VALUES (?, 1, ?)", table, seq.ColumnName)
+		schema := insert("INSERT INTO ? (?) VALUES (?)", namespace, col("nspname"), seq.SchemaName)
+		sequence := insert("INSERT INTO ? (?, ?, ?) VALUES (?, ?, 'S')", class, col("relname"), col("relnamespace"), col("relkind"), seq.SequenceName, schema)
+		table := insert("INSERT INTO ? (?, ?, ?) VALUES (?, ?, 'r')", class, col("relname"), col("relnamespace"), col("relkind"), seq.TableName, schema)
+		insert("INSERT INTO ? (?, ?, ?, ?) VALUES (?, ?, 1, 'a')", depend, col("objid"), col("refobjid"), col("refobjsubid"), col("deptype"), sequence, table)
+		insert("INSERT INTO ? (?, ?, ?) VALUES (?, 1, ?)", attribute, col("attrelid"), col("attnum"), col("attname"), table, seq.ColumnName)
 	}
 }
 
 // execSequenceTestDB 在 db 所连的库上依次执行 statements。
-func execSequenceTestDB(t *testing.T, db *gorm.DB, statements ...string) {
+func execSequenceTestDB(t *testing.T, db *gorm.DB, statements ...issuedStatement) {
 	t.Helper()
 
 	for _, stmt := range statements {
-		if err := db.Exec(stmt).Error; err != nil {
-			t.Fatalf("执行 %q 失败: %v", stmt, err)
+		if err := db.Exec(stmt.SQL, stmt.Vars...).Error; err != nil {
+			t.Fatalf("执行 %q 失败: %v", stmt.SQL, err)
 		}
 	}
 }
@@ -304,10 +315,11 @@ func TestListPostgresOwnedSequencesListsGivenTablesOfSchema(t *testing.T) {
 // 既不读取也不改动，它们在库里没有可读的表，读取会出错。
 func TestResetPostgresOwnedSequencesSetsSequencesToColumnMax(t *testing.T) {
 	db, issued := openSequenceTestDB(t, "main")
+	id, name := clause.Column{Name: "id"}, clause.Column{Name: "name"}
 	execSequenceTestDB(t, db,
-		"CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
-		"INSERT INTO users (id, name) VALUES (3, 'a'), (7, 'b'), (5, 'c')",
-		"CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
+		issuedStatement{SQL: "CREATE TABLE ? (? INTEGER PRIMARY KEY AUTOINCREMENT, ? TEXT)", Vars: []any{clause.Table{Name: "users"}, id, name}},
+		issuedStatement{SQL: "INSERT INTO ? (?, ?) VALUES (3, 'a'), (7, 'b'), (5, 'c')", Vars: []any{clause.Table{Name: "users"}, id, name}},
+		issuedStatement{SQL: "CREATE TABLE ? (? INTEGER PRIMARY KEY AUTOINCREMENT, ? TEXT)", Vars: []any{clause.Table{Name: "tokens"}, id, name}},
 	)
 	seedSequenceCatalog(t, db,
 		pgOwnedSequence{SchemaName: "main", SequenceName: "stranger_id_seq", TableName: "stranger_table", ColumnName: "id"},
@@ -345,10 +357,11 @@ func TestResetOnePostgresOwnedSequenceQuotesIdentifiers(t *testing.T) {
 		table  = `Mixed "Table`
 	)
 	db, issued := openSequenceTestDB(t, schema)
+	id, name := clause.Column{Name: "id"}, clause.Column{Name: "name"}
 	execSequenceTestDB(t, db,
-		`ATTACH DATABASE ':memory:' AS "Mixed ""Schema"`,
-		`CREATE TABLE "Mixed ""Schema"."Mixed ""Table" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)`,
-		`INSERT INTO "Mixed ""Schema"."Mixed ""Table" (id, name) VALUES (3, 'a'), (700, 'b')`,
+		issuedStatement{SQL: "ATTACH DATABASE ':memory:' AS ?", Vars: []any{clause.Table{Name: schema}}},
+		issuedStatement{SQL: "CREATE TABLE ? (? INTEGER PRIMARY KEY AUTOINCREMENT, ? TEXT)", Vars: []any{clause.Table{Name: schema + "." + table}, id, name}},
+		issuedStatement{SQL: "INSERT INTO ? (?, ?) VALUES (3, 'a'), (700, 'b')", Vars: []any{clause.Table{Name: schema + "." + table}, id, name}},
 	)
 	seedSequenceCatalog(t, db,
 		pgOwnedSequence{SchemaName: schema, SequenceName: `Mixed "Seq`, TableName: table, ColumnName: "id"},
@@ -444,10 +457,11 @@ func TestResetPGFamilyTargetSequencesReportsFailures(t *testing.T) {
 		t.Helper()
 
 		db, issued := openSequenceTestDB(t, "main")
+		id, name := clause.Column{Name: "id"}, clause.Column{Name: "name"}
 		execSequenceTestDB(t, db,
-			"CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
-			"INSERT INTO users (id, name) VALUES (3, 'a'), (7, 'b'), (5, 'c')",
-			"CREATE TABLE channels (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
+			issuedStatement{SQL: "CREATE TABLE ? (? INTEGER PRIMARY KEY AUTOINCREMENT, ? TEXT)", Vars: []any{clause.Table{Name: "users"}, id, name}},
+			issuedStatement{SQL: "INSERT INTO ? (?, ?) VALUES (3, 'a'), (7, 'b'), (5, 'c')", Vars: []any{clause.Table{Name: "users"}, id, name}},
+			issuedStatement{SQL: "CREATE TABLE ? (? INTEGER PRIMARY KEY AUTOINCREMENT, ? TEXT)", Vars: []any{clause.Table{Name: "channels"}, id, name}},
 		)
 		seedSequenceCatalog(t, db,
 			pgOwnedSequence{SchemaName: "main", SequenceName: "channels_id_seq", TableName: "channels", ColumnName: "id"},

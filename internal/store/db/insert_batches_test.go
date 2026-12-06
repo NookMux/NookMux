@@ -121,7 +121,7 @@ func (clauseConflictRow) TableName() string { return "dbstore_clause_conflict_ro
 func clauseConflictCodes(t *testing.T, handle *dbstore.Handle) []string {
 	t.Helper()
 	var codes []string
-	if err := handle.Model(&clauseConflictRow{}).Order("name").Pluck("code", &codes).Error; err != nil {
+	if err := handle.Model(&clauseConflictRow{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "name"}}).Pluck("code", &codes).Error; err != nil {
 		t.Fatalf("读 clauseConflictRow 的表失败: %v", err)
 	}
 	return codes

@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // uniqueRow 的 Code 上有唯一索引，用来制造批量写入中途失败。
@@ -78,7 +79,7 @@ func hookRows(count int) []hookRow {
 func assertHookRowsInserted(t *testing.T, handle *dbstore.Handle, count int) {
 	t.Helper()
 	var notes []string
-	if err := handle.Model(&hookRow{}).Order("id").Pluck("note", &notes).Error; err != nil {
+	if err := handle.Model(&hookRow{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("note", &notes).Error; err != nil {
 		t.Fatalf("读回失败: %v", err)
 	}
 	if len(notes) != count {

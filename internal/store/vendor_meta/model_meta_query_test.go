@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -62,7 +63,7 @@ func seedModelRow(t *testing.T, modelName string, overrides map[string]any) int 
 		t.Fatalf("写入模型 %s 失败: %v", modelName, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("model_name = ?", modelName).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: modelName}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回模型 %s 的主键失败: %v", modelName, err)
 	}
 	require.Len(t, ids, 1, "模型 %s 的主键", modelName)
@@ -284,7 +285,7 @@ func TestGetSyncableModelsByNamesQueriesInChunks(t *testing.T) {
 	for _, index := range []int{0, dbstore.MaxInListItems, count - 1} {
 		closed = append(closed, models[index].ModelName)
 	}
-	require.NoError(t, handle.Model(&vendormetastore.Model{}).Where("model_name IN ?", closed).Update("sync_official", 0).Error)
+	require.NoError(t, handle.Model(&vendormetastore.Model{}).Where("? IN ?", clause.Column{Name: "model_name"}, closed).Update("sync_official", 0).Error)
 	reads := countReadsOf(t, handle, "models")
 
 	found, err := vendormetastore.GetSyncableModelsByNames(names)
@@ -316,7 +317,7 @@ func TestDeleteByIDKeepsRowsWhenIDIsZero(t *testing.T) {
 		"name": "g-delete", "type": "t", "items": "[]",
 	}).Error)
 	var groupID int
-	require.NoError(t, dbstore.DB.Model(&prefillgroupstore.PrefillGroup{}).Select("id").Where("name = ?", "g-delete").Scan(&groupID).Error)
+	require.NoError(t, dbstore.DB.Model(&prefillgroupstore.PrefillGroup{}).Select("id").Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: "g-delete"}).Scan(&groupID).Error)
 
 	require.NoError(t, (&vendormetastore.Model{Id: 0}).Delete())
 	require.NoError(t, (&vendormetastore.Vendor{Id: 0}).Delete())

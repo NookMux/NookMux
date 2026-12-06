@@ -16,6 +16,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件验证渠道行与渠道能力的写入保持一致：改渠道的函数把渠道行与能力行放在同一个事务里，
@@ -130,7 +131,7 @@ func storedChannelRow(t *testing.T, channelID int) (models, group string) {
 		Models string
 		Group  string `gorm:"column:group"`
 	}
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("id = ?", channelID).Find(&row).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: channelID}).Find(&row).Error; err != nil {
 		t.Fatalf("读回渠道 %d 失败: %v", channelID, err)
 	}
 	return row.Models, row.Group
@@ -143,7 +144,7 @@ func storedChannelTag(t *testing.T, channelID int) string {
 	var row struct {
 		Tag *string
 	}
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("tag").Where("id = ?", channelID).Find(&row).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("tag").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: channelID}).Find(&row).Error; err != nil {
 		t.Fatalf("读回渠道 %d 的标签失败: %v", channelID, err)
 	}
 	if row.Tag == nil {
@@ -160,7 +161,7 @@ func storedChannelStatus(t *testing.T, channelID int) (status int, otherInfo str
 		Status    int
 		OtherInfo string
 	}
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("status", "other_info").Where("id = ?", channelID).Find(&row).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("status", "other_info").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: channelID}).Find(&row).Error; err != nil {
 		t.Fatalf("读回渠道 %d 的状态失败: %v", channelID, err)
 	}
 	return row.Status, row.OtherInfo
@@ -171,7 +172,7 @@ func channelExists(t *testing.T, channelID int) bool {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("id = ?", channelID).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: channelID}).Count(&count).Error; err != nil {
 		t.Fatalf("统计渠道 %d 失败: %v", channelID, err)
 	}
 	return count > 0
@@ -187,7 +188,7 @@ func storedAbilities(t *testing.T, channelID int) []string {
 		Enabled bool
 		Tag     *string
 	}
-	if err := dbstore.DB.Model(&channelstore.Ability{}).Where("channel_id = ?", channelID).Find(&rows).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Ability{}).Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: channelID}).Find(&rows).Error; err != nil {
 		t.Fatalf("读回渠道 %d 的能力失败: %v", channelID, err)
 	}
 	out := make([]string, 0, len(rows))
@@ -834,7 +835,7 @@ func TestLiveDeleteDisabledChannelRemovesAbilitiesTogether(t *testing.T) {
 	autoDisabled := seedAbilityChannel(t, abilityChannelRow{name: "delete-auto", groups: liveGroup, models: "delete-model", enabled: false})
 	manualDisabled := seedAbilityChannel(t, abilityChannelRow{name: "delete-manual", groups: liveGroup, models: "delete-model", enabled: false})
 	enabled := seedAbilityChannel(t, abilityChannelRow{name: "delete-enabled", groups: liveGroup, models: "delete-model", enabled: true})
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("id = ?", manualDisabled).Update("status", common.ChannelStatusManuallyDisabled).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: manualDisabled}).Update("status", common.ChannelStatusManuallyDisabled).Error; err != nil {
 		t.Fatalf("把渠道 %d 改为手动停用失败: %v", manualDisabled, err)
 	}
 	disabled := []int{autoDisabled, manualDisabled}

@@ -12,6 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/token"
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/go-redis/redis/v8"
+	"gorm.io/gorm/clause"
 )
 
 // useTokenCacheRedis 让令牌缓存走 Redis 模式并接入内嵌 Redis，测试结束后恢复
@@ -53,7 +54,7 @@ func cachedTokenKeyNames(t *testing.T) []string {
 func userTokenCacheKeyNames(t *testing.T, userId int) []string {
 	t.Helper()
 	var stored []tokenstore.Token
-	if err := dbstore.DB.Where("user_id = ?", userId).Order("id asc").Find(&stored).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&stored).Error; err != nil {
 		t.Fatalf("读回用户 %d 的令牌失败: %v", userId, err)
 	}
 	names := make([]string, 0, len(stored))

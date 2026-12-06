@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件验证按结构做清理的函数（Telegram / Discord / 自定义 OAuth 下线后的列与表、token_setting
@@ -209,7 +210,7 @@ func loadValue(t *testing.T, handle *gorm.DB, table, column, whereColumn string,
 	t.Helper()
 
 	var values []any
-	if err := handle.Table(table).Where(whereColumn+" = ?", matched).Pluck(column, &values).Error; err != nil {
+	if err := handle.Table(table).Where("? = ?", clause.Column{Name: whereColumn}, matched).Pluck(column, &values).Error; err != nil {
 		t.Fatalf("读回表 %s 的 %s 失败: %v", table, column, err)
 	}
 	if len(values) != 1 {

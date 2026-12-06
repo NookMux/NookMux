@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 并发累加用例的规模：20 个写入方各累加 incrementsPerWriter 次。
@@ -61,7 +62,7 @@ func perfMetricRows(start int64, count int) []map[string]any {
 func bucketStarts(t *testing.T) []int64 {
 	t.Helper()
 	var starts []int64
-	require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).Order("bucket_start").Pluck("bucket_start", &starts).Error)
+	require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "bucket_start"}}).Pluck("bucket_start", &starts).Error)
 	return starts
 }
 
@@ -79,7 +80,7 @@ func requestCountOf(t *testing.T, model string) int64 {
 	t.Helper()
 	var total int64
 	require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).
-		Where("model_name = ?", model).Select("coalesce(sum(request_count), 0)").Scan(&total).Error)
+		Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: model}).Select("coalesce(sum(?), 0)", clause.Column{Name: "request_count"}).Scan(&total).Error)
 	return total
 }
 
@@ -153,7 +154,7 @@ func TestLivePerfMetricsConcurrentFlushAccumulatesExactly(t *testing.T) {
 		t.Errorf("并发累加后 request_count = %d, want %d（%s）", got, want, sysErrors.head())
 	}
 	var rows int64
-	require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).Where("model_name = ?", concurrentModel).Count(&rows).Error)
+	require.NoError(t, dbstore.DB.Model(&perfmetricsstore.PerfMetric{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: concurrentModel}).Count(&rows).Error)
 	assert.Equal(t, int64(1), rows, "同一个桶只能有一行")
 
 	buckets, err := perfmetricsstore.GetPerfMetricBuckets(concurrentModel, []string{concurrentGroup}, concurrentBucket, concurrentBucket)

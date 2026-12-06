@@ -19,6 +19,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件是七个数据版本的函数（接收 dbschema.Context 的核心函数）的用例，用测试里实现的 Context 执行：待处理的
@@ -142,7 +143,7 @@ func columnOfTable(t *testing.T, handle *dbstore.Handle, table, column, orderCol
 	t.Helper()
 
 	var values []string
-	if err := handle.Table(table).Order(orderColumn).Pluck(column, &values).Error; err != nil {
+	if err := handle.Table(table).Order(clause.OrderByColumn{Column: clause.Column{Name: orderColumn}}).Pluck(column, &values).Error; err != nil {
 		t.Fatalf("读回表 %s 的 %s 失败: %v", table, column, err)
 	}
 	return values
@@ -518,7 +519,7 @@ func tokenKeys(t *testing.T, ctx *testContext) []string {
 	t.Helper()
 
 	var rows []tokenstore.Token
-	if err := ctx.DB().Model(&tokenstore.Token{}).Order("id").Find(&rows).Error; err != nil {
+	if err := ctx.DB().Model(&tokenstore.Token{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&rows).Error; err != nil {
 		t.Fatalf("读回令牌失败: %v", err)
 	}
 	keys := make([]string, 0, len(rows))
@@ -567,7 +568,7 @@ func TestMigrateLogClientHeadersDataVersion(t *testing.T) {
 			Ua    string `gorm:"column:ua"`
 			Other string `gorm:"column:other"`
 		}
-		if err := ctx.DB().Model(&logstore.Log{}).Select("ua, other").Order("id").Find(&rows).Error; err != nil {
+		if err := ctx.DB().Model(&logstore.Log{}).Select("?, ?", clause.Column{Name: "ua"}, clause.Column{Name: "other"}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&rows).Error; err != nil {
 			t.Fatalf("读回日志失败: %v", err)
 		}
 		for _, row := range rows {
@@ -744,7 +745,7 @@ func TestMigrateLogChannelNamesDataVersion(t *testing.T) {
 			ChannelId   int    `gorm:"column:channel_id"`
 			ChannelName string `gorm:"column:channel_name"`
 		}
-		if err := ctx.DB().Model(&logstore.Log{}).Select("id, channel_id, channel_name").Order("id").Find(&rows).Error; err != nil {
+		if err := ctx.DB().Model(&logstore.Log{}).Select("?, ?, ?", clause.Column{Name: "id"}, clause.Column{Name: "channel_id"}, clause.Column{Name: "channel_name"}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&rows).Error; err != nil {
 			t.Fatalf("读回日志失败: %v", err)
 		}
 		names := make(map[int]string, len(rows))
@@ -784,7 +785,7 @@ func TestMigrateLogChannelNamesDataVersion(t *testing.T) {
 				}
 			})
 			insertLogs(t, ctx.DB(), primaryKeyWindow+5, 2, func(id int) logstore.Log { return logOf(id, 7, "") })
-			if err := ctx.DB().Exec("UPDATE logs SET channel_name = NULL WHERE id = ?", primaryKeyWindow+6).Error; err != nil {
+			if err := ctx.DB().Exec("UPDATE ? SET ? = NULL WHERE ? = ?", clause.Table{Name: "logs"}, clause.Column{Name: "channel_name"}, clause.Column{Name: "id"}, primaryKeyWindow+6).Error; err != nil {
 				t.Fatalf("把快照置为 NULL 失败: %v", err)
 			}
 

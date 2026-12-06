@@ -6,6 +6,7 @@ import (
 
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实库上固定「被删掉的表不由启动重建」与它的运维办法：版本行齐全的库里删掉一张应用表之后，再次启动不执行
@@ -24,7 +25,7 @@ func TestLiveDroppedTableRebuiltAfterVersionRowsRemoved(t *testing.T) {
 	bootAsMaster(t)
 	handle := openBootHandle(t, target)
 	kind := handle.Kind()
-	if err := handle.Exec("DROP TABLE " + droppedTable).Error; err != nil {
+	if err := handle.Exec("DROP TABLE ?", clause.Table{Name: droppedTable}).Error; err != nil {
 		t.Fatalf("删除表 %s 失败: %v", droppedTable, err)
 	}
 	closeMainPool(t)
@@ -43,7 +44,7 @@ func TestLiveDroppedTableRebuiltAfterVersionRowsRemoved(t *testing.T) {
 
 	// 删掉两条轨道的全部版本行之后重启。
 	closeMainPool(t)
-	if err := handle.Exec("DELETE FROM " + dbschema.MigrationsTable).Error; err != nil {
+	if err := handle.Exec("DELETE FROM ?", clause.Table{Name: dbschema.MigrationsTable}).Error; err != nil {
 		t.Fatalf("删除版本表的全部版本行失败: %v", err)
 	}
 	rebuilt := bootAsMasterWithTrace(t)

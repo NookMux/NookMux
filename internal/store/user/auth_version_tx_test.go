@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // authVersionColumnWrite 判定一条语句是否为写入 users 表凭证版本号的更新。
@@ -38,7 +39,7 @@ func loadAuthVersionIncludingDeleted(t *testing.T, userID int) int {
 	t.Helper()
 
 	var versions []int
-	require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where("id = ?", userID).Pluck("auth_version", &versions).Error,
+	require.NoError(t, dbstore.DB.Unscoped().Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Pluck("auth_version", &versions).Error,
 		"读回用户 %d 的凭证版本号", userID)
 	require.Len(t, versions, 1, "用户 %d 的凭证版本号条数", userID)
 	return versions[0]

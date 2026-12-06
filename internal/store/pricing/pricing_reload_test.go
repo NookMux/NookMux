@@ -12,6 +12,7 @@ import (
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
+	"gorm.io/gorm/clause"
 )
 
 // openPricingStore 用 SQLite 准备定价缓存用到的表，并在测试结束时把定价相关的缓存复原为空。
@@ -54,7 +55,7 @@ func seedPricingStore(t *testing.T) (vendorID int) {
 		t.Fatalf("写入渠道失败: %v", err)
 	}
 	var channelID int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("id").Where("name = ?", "pricing-channel").Row().Scan(&channelID); err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("id").Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: "pricing-channel"}).Row().Scan(&channelID); err != nil {
 		t.Fatalf("读回渠道主键失败: %v", err)
 	}
 	for _, model := range []string{"meta-model", "hidden-model", "gpt-no-meta"} {
@@ -70,7 +71,7 @@ func seedPricingStore(t *testing.T) (vendorID int) {
 	}).Error; err != nil {
 		t.Fatalf("写入供应商失败: %v", err)
 	}
-	if err := dbstore.DB.Model(&vendormetastore.Vendor{}).Select("id").Where("name = ?", "MetaVendor").Row().Scan(&vendorID); err != nil {
+	if err := dbstore.DB.Model(&vendormetastore.Vendor{}).Select("id").Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: "MetaVendor"}).Row().Scan(&vendorID); err != nil {
 		t.Fatalf("读回供应商主键失败: %v", err)
 	}
 	for model, row := range map[string]map[string]any{
@@ -228,7 +229,7 @@ func TestRefreshPricingKeepsCacheWhenLoadFails(t *testing.T) {
 	}
 
 	// 数据库恢复之后，重新计算换上库里的新数据。
-	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("model_name = ?", "meta-model").
+	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: "meta-model"}).
 		Update("description", "更新后的描述").Error; err != nil {
 		t.Fatalf("更新模型描述失败: %v", err)
 	}

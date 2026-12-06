@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"testing"
 	"time"
 )
@@ -99,7 +100,7 @@ func paymentProviderGuardUserQuota(t *testing.T, userId int) int {
 	t.Helper()
 
 	var user userstore.User
-	if err := dbstore.DB.Select("quota").Where("id = ?", userId).First(&user).Error; err != nil {
+	if err := dbstore.DB.Select("quota").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).First(&user).Error; err != nil {
 		t.Fatalf("get user quota: %v", err)
 	}
 	return user.Quota

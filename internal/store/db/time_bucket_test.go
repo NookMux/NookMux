@@ -37,12 +37,12 @@ type statementCase struct {
 var statementCases = []statementCase{
 	// TimeBucket 的列表达式逐行进 SELECT：列名按本库方言引用，秒数与偏移写成整数字面量。
 	{"time_bucket_select", func(h *dbstore.Handle) *gorm.DB {
-		return h.Model(&handleRow{}).Select("?, ? AS bucket_start", clause.Column{Name: "key"}, hourBucket(h)).DB
+		return h.Model(&handleRow{}).Select("?, ? AS ?", clause.Column{Name: "key"}, hourBucket(h), clause.Column{Name: "bucket_start"}).DB
 	}, func() any { return &[]handleKeyedBucket{} }},
 	// TimeBucket 的列表达式进 GROUP BY 与 ORDER BY：带表名的列连同表名一起引用。
 	{"time_bucket_group", func(h *dbstore.Handle) *gorm.DB {
 		day := dayBucket(h)
-		return h.Model(&handleRow{}).Select("? AS bucket_start, COUNT(*) AS total", day).
+		return h.Model(&handleRow{}).Select("? AS ?, COUNT(*) AS ?", day, clause.Column{Name: "bucket_start"}, clause.Column{Name: "total"}).
 			Group(day).
 			Order(clause.OrderByColumn{Column: day}).
 			DB
@@ -50,7 +50,7 @@ var statementCases = []statementCase{
 	// Group 接受的三种形态：列名按方言引用，保留字列与带表名的列用 clause.Column，TimeBucket 的结果原样写出。
 	{"group_columns", func(h *dbstore.Handle) *gorm.DB {
 		return h.Model(&handleRow{}).
-			Select("COUNT(*) AS total").
+			Select("COUNT(*) AS ?", clause.Column{Name: "total"}).
 			Group("model", clause.Column{Name: "group"}, clause.Column{Table: "dbstore_handle_rows", Name: "key"}, h.TimeBucket(clause.Column{Name: "at"}, 86400, 0)).
 			DB
 	}, func() any { return &[]struct{ Total int64 }{} }},
@@ -61,7 +61,7 @@ var statementCases = []statementCase{
 	// NullsLast 追加在已有的排序项之后，升序。
 	{"nulls_last_asc", func(h *dbstore.Handle) *gorm.DB {
 		return h.Model(&handleRow{}).Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: "a"}).
-			Order("id").NullsLast(clause.Column{Name: "name"}, false).DB
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).NullsLast(clause.Column{Name: "name"}, false).DB
 	}, func() any { return &[]handleRow{} }},
 	// TimeBucket 的结果是原始列表达式：NullsLast 原样写出它，不再引用。
 	{"nulls_last_bucket", func(h *dbstore.Handle) *gorm.DB {
