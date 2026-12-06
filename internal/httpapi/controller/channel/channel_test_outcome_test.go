@@ -66,7 +66,7 @@ func seedOutcomeChannel(t *testing.T, name string, channelType int, status int, 
 		t.Fatalf("写入渠道 %s 失败: %v", name, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
 		t.Fatalf("读回渠道 %s 的主键: ids = %v, err = %v, want 恰好一个", name, ids, err)
 	}
 	return ids[0]
@@ -77,7 +77,7 @@ func loadOutcomeChannel(t *testing.T, channelID int) channelstore.Channel {
 	t.Helper()
 
 	var channels []channelstore.Channel
-	if err := dbstore.DB.Where("id = ?", channelID).Find(&channels).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: channelID}).Find(&channels).Error; err != nil {
 		t.Fatalf("读回渠道 %d 失败: %v", channelID, err)
 	}
 	if len(channels) != 1 {

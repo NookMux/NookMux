@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // withPasskeySetting 在 Passkey 设置的 field 取 value 期间执行 call，执行完复原这个字段。
@@ -44,7 +45,7 @@ func withPasskeySetting(t *testing.T, field string, value string, call func()) {
 func softDeleteUser(t *testing.T, userID int) {
 	t.Helper()
 
-	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where("id = ?", userID).Update("deleted_at", time.Now()).Error, "软删除用户")
+	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Update("deleted_at", time.Now()).Error, "软删除用户")
 }
 
 // callSignedIn 以登录用户 userID 的会话经带 cookie 会话存储的路由调用 handler；verified 为 true 时会话里带有「刚以

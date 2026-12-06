@@ -12,6 +12,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	pricingstore "github.com/NookMux/NookMux/internal/store/pricing"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 )
 
 // pricingAnonModel 是定价接口用例里渠道开放的模型，pricingAnonChannel 是开放它的渠道。
@@ -41,7 +42,7 @@ func seedPricingAnonAbility(t *testing.T) {
 		t.Fatalf("写入渠道失败: %v", err)
 	}
 	var channelIDs []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", pricingAnonChannel).
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: pricingAnonChannel}).
 		Pluck("id", &channelIDs).Error; err != nil || len(channelIDs) != 1 {
 		t.Fatalf("读回渠道主键: ids = %v, err = %v, want 恰好一个", channelIDs, err)
 	}

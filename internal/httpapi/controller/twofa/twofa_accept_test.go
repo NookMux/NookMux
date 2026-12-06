@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // twoFAHistory 是入口收到验证码之前账户 2FA 的状态。
@@ -35,7 +36,7 @@ var twoFAHistories = []twoFAHistory{
 		tag:  "almost",
 		seed: func(t *testing.T, userID int) {
 			seedBackupCode(t, userID)
-			require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where("user_id = ?", userID).
+			require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).
 				Updates(map[string]any{"failed_attempts": security.MaxFailAttempts - 1}).Error, "写入失败次数")
 		},
 	},
@@ -54,7 +55,7 @@ func countTwoFARows(t *testing.T, userID int) int64 {
 	t.Helper()
 
 	var count int64
-	require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where("user_id = ?", userID).Count(&count).Error, "统计 2FA 设置")
+	require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Count(&count).Error, "统计 2FA 设置")
 	return count
 }
 

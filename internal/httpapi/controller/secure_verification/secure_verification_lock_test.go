@@ -15,6 +15,7 @@ import (
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // twoFATable 是 2FA 设置表名，故障注入按它识别语句。
@@ -84,7 +85,7 @@ func loadTwoFARecord(t *testing.T, userID int) twofastore.TwoFA {
 	t.Helper()
 
 	var rows []twofastore.TwoFA
-	require.NoError(t, dbstore.DB.Where("user_id = ?", userID).Find(&rows).Error, "读回 2FA 设置")
+	require.NoError(t, dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Find(&rows).Error, "读回 2FA 设置")
 	require.Len(t, rows, 1, "用户 %d 的 2FA 设置条数", userID)
 	return rows[0]
 }

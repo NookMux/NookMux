@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/security"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
+	"gorm.io/gorm/clause"
 )
 
 // openUniversalVerifyTestDB 用 SQLite 准备本文件断言用到的表。
@@ -114,7 +115,7 @@ func assertLockedAccountIgnoresMalformedCodes(t *testing.T) {
 	}
 
 	var rows []twofastore.TwoFA
-	if err := dbstore.DB.Where("user_id = ?", userID).Find(&rows).Error; err != nil || len(rows) != 1 {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Find(&rows).Error; err != nil || len(rows) != 1 {
 		t.Fatalf("读回 2FA 设置: rows = %d, err = %v, want 恰好一条", len(rows), err)
 	}
 	if got, want := rows[0].FailedAttempts, security.MaxFailAttempts; got != want {

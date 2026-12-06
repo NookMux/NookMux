@@ -13,6 +13,7 @@ import (
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ticketActor 是发出工单请求的登录用户。
@@ -46,7 +47,7 @@ func seedTicket(t *testing.T, userId int, status int) int {
 		t.Fatalf("写入工单失败: %v", err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&ticketstore.Ticket{}).Where("user_id = ?", userId).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&ticketstore.Ticket{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回工单主键失败: %v", err)
 	}
 	if len(ids) != 1 {
@@ -64,7 +65,7 @@ func storedTicket(t *testing.T, ticketId int) (ticketstore.Ticket, []ticketstore
 		t.Fatalf("读回工单失败: %v", err)
 	}
 	var entries []ticketstore.TicketEntry
-	if err := dbstore.DB.Where("ticket_id = ?", ticketId).Order("id").Find(&entries).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "ticket_id"}, Value: ticketId}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&entries).Error; err != nil {
 		t.Fatalf("读回工单条目失败: %v", err)
 	}
 	return ticket, entries

@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // openUserAuthVersionTestDB 用 SQLite 准备用户、令牌、两步验证、Passkey、操作日志与审计日志各表，models
@@ -100,7 +101,7 @@ func authVersionIncludingDeleted(t *testing.T, userID int) int {
 	t.Helper()
 
 	var versions []int
-	if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where("id = ?", userID).Pluck("auth_version", &versions).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Pluck("auth_version", &versions).Error; err != nil {
 		t.Fatalf("读回用户 %d 的凭证版本号失败: %v", userID, err)
 	}
 	if len(versions) != 1 {

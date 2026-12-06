@@ -20,6 +20,7 @@ import (
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // openModelDBErrorTestDB 用 SQLite 准备本文件断言用到的表。
@@ -50,7 +51,7 @@ func seedModel(t *testing.T, modelName string, overrides map[string]any) int {
 	}
 
 	var ids []int
-	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("model_name = ?", modelName).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: modelName}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回模型 %s 的主键失败: %v", modelName, err)
 	}
 	if len(ids) != 1 {
@@ -64,7 +65,7 @@ func loadModel(t *testing.T, modelName string) (vendormetastore.Model, bool) {
 	t.Helper()
 
 	var models []vendormetastore.Model
-	if err := dbstore.DB.Where("model_name = ?", modelName).Find(&models).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: modelName}).Find(&models).Error; err != nil {
 		t.Fatalf("读回模型 %s 失败: %v", modelName, err)
 	}
 	if len(models) == 0 {
@@ -92,7 +93,7 @@ func seedChannel(t *testing.T, name string, models ...string) {
 	}
 
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回渠道 %s 的主键失败: %v", name, err)
 	}
 	if len(ids) != 1 {

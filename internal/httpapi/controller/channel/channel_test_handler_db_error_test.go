@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 )
 
 // probeModel 是渠道测试用的模型，它没有配置倍率或价格。
@@ -46,7 +47,7 @@ func seedChannelUnderTest(t *testing.T) int {
 		t.Fatalf("写入渠道失败: %v", err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
 		t.Fatalf("读回渠道的主键: ids = %v, err = %v, want 恰好一个", ids, err)
 	}
 	return ids[0]
