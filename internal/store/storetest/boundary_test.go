@@ -58,7 +58,9 @@ import (
 //   - B5 SQL 片段里不出现标识符：全模块里经 dbstore 句柄或 GORM 连接写出的 SQL 片段（字符串字面量与
 //     字符串常量，测试文件里的同样受检）去掉单引号字符串与 ? 之后，每个单词要么在关键字表里，要么是
 //     后面紧跟左括号的函数名；只收名字的方法（Table、Select、Distinct、Group、Pluck）接受单个普通
-//     名字。查询数据库自身信息的语句按文件登记在例外清单里，登记只豁免这一类语句。
+//     名字。片段里 ? 的个数与跟在它后面的参数个数一致。查询数据库自身信息的语句按文件登记在例外清单
+//     里，登记只豁免这一类语句；这类语句里直接写出的应用表名、索引名照样报出，语句经 ? 引用应用的表时
+//     直接写出的应用列名也报出。
 // 选择器一律按文件的导入表解析本地名，不按文本匹配：包名可以与目录名不一致（dbstore 的
 // 目录是 db），导入可以带别名，也可以点导入（此时标识符不带包名，按名字归属到点导入的包）。
 // 函数内有与包名同名的声明（接收者、形参、:= 或 var 声明）时，这个名字在声明的生效范围内指向
@@ -466,6 +468,11 @@ func loadRepoGate(withTests bool) (*gate, error) {
 	if err := g.indexHandleMethods(); err != nil {
 		return nil, err
 	}
+	names, err := repoAppNames()
+	if err != nil {
+		return nil, err
+	}
+	g.app = names
 	return g, nil
 }
 
@@ -494,6 +501,8 @@ type gate struct {
 	files                map[string]*sourceFile
 	// handleMethods 是 dbstore 包里 *Handle 上声明的方法，见 indexHandleMethods。
 	handleMethods []handleMethod
+	// app 是应用在数据库里的表名、列名与索引、约束的名字，见 repoAppNames。
+	app appNames
 }
 
 // handleMethod 是 dbstore 包里 *Handle 上声明的一个方法。
@@ -1009,6 +1018,8 @@ type varDecl struct {
 	index     int
 	scopeFrom token.Pos // 函数内的声明从这个位置起生效
 	scopeTo   token.Pos // 到这个位置止
+	// typeParam 说明这是泛型函数的类型参数，typ 是它的约束。
+	typeParam bool
 }
 
 // inScope 判断 pos 处的引用是否落在这条声明的生效范围里；包级声明对整个包生效。
@@ -1105,13 +1116,24 @@ func collectLocalDecls(file *ast.File) []*varDecl {
 	}
 	// addSignature 登记函数的接收者、类型参数、参数与结果里的名字，生效范围是函数体：签名里写在
 	// 这些名字之后的类型表达式按外层的含义解析（如形参 dbstore *dbstore.Handle 的类型是包里的）。
+	// 类型参数在签名里的参数与结果类型上就被引用，它的生效范围从函数类型起。
 	addSignature := func(ftype *ast.FuncType, recv *ast.FieldList, body *ast.BlockStmt) {
 		for _, list := range []*ast.FieldList{recv, ftype.TypeParams, ftype.Params, ftype.Results} {
 			if list == nil {
 				continue
 			}
+			from := body.Pos()
+			if list == ftype.TypeParams {
+				from = ftype.Pos()
+			}
 			for _, field := range list.List {
-				add(field.Names, field.Type, nil, false, body.Pos(), body.End())
+				before := len(decls)
+				add(field.Names, field.Type, nil, false, from, body.End())
+				if list == ftype.TypeParams {
+					for _, d := range decls[before:] {
+						d.typeParam = true
+					}
+				}
 			}
 		}
 	}
@@ -2238,13 +2260,15 @@ var b5StatementMethods = []string{"Order", "Raw", "Exec"}
 // Distinct、Group 的每个实参都是名字，Pluck 只有第一个实参是列名。
 var b5NameMethods = []string{"Table", "Select", "Distinct", "Group", "Pluck"}
 
-// B5 违规的小项。identifier 是片段里出现标识符；system-info 是查询数据库自身信息的语句（R6）里出现
-// 系统对象的名字，只在例外清单登记了这一小项的文件里豁免，这些文件里的其它语句照样报出；
-// dotted-placeholder 是两个 ? 之间用点号连接。
+// B5 违规的小项。identifier 是片段里出现标识符，查询数据库自身信息的语句（R6）里直接写出应用的名字
+// 也是这一小项；system-info 是这类语句里出现系统对象的名字，只在例外清单登记了这一小项的文件里豁免，
+// 这些文件里直接写出应用名字的语句与其它语句照样报出；dotted-placeholder 是两个 ? 之间用点号连接；
+// placeholder-count 是片段里 ? 的个数与跟在它后面的参数个数不一致。
 const (
 	kindB5Identifier        = "identifier"
 	kindB5SystemInfo        = "system-info"
 	kindB5DottedPlaceholder = "dotted-placeholder"
+	kindB5PlaceholderCount  = "placeholder-count"
 )
 
 // b5Keywords 是 B5 的关键字表：SQL 片段的文本里除 ?、单引号字符串与函数名之外，只能出现表里的词。
@@ -2281,7 +2305,8 @@ var systemInfoRes = []*regexp.Regexp{
 // b5DottedPlaceholderRe 匹配用点号连接的两个 ?。
 var b5DottedPlaceholderRe = regexp.MustCompile(`\?\s*\.\s*\?`)
 
-// isSystemInfoStatement 判断 SQL 文本是不是查询数据库自身信息的语句（R6）。
+// isSystemInfoStatement 判断 SQL 文本是不是查询数据库自身信息的语句（R6）。这类语句豁免的只是数据库自身对象的
+// 名字，语句里直接写出的应用名字另由 appNames.written 找出来。
 func isSystemInfoStatement(text string) bool {
 	return slices.ContainsFunc(systemInfoRes, func(re *regexp.Regexp) bool { return re.MatchString(text) })
 }
@@ -2325,7 +2350,8 @@ var b5FixedForms = []*regexp.Regexp{
 }
 
 // b5BareWords 列出 SQL 文本里的标识符：去掉单引号字符串、固定写法与 ? 之后按单词切分，不在关键字表里、后面
-// 也不紧跟左括号的单词都是标识符。数字不是单词；双引号与反引号只是分隔符，引号里的名字照样是标识符。
+// 也不紧跟左括号的单词都是标识符。数字不是单词，@ 后面的名字是参数或变量；双引号与反引号只是分隔符，
+// 引号里的名字照样是标识符。
 func b5BareWords(text string) []string {
 	text = b5WithoutStrings(text)
 	for _, form := range b5FixedForms {
@@ -2343,6 +2369,10 @@ func b5BareWords(text string) []string {
 			j++
 		}
 		word := string(run[i:j])
+		if i > 0 && run[i-1] == '@' {
+			i = j
+			continue
+		}
 		k := j
 		for k < len(run) && unicode.IsSpace(run[k]) {
 			k++
@@ -2359,7 +2389,8 @@ func b5BareWords(text string) []string {
 // Having、Joins、Table、Select、Group、Distinct 的实参，First、Take、Last、Find、FirstOrInit、
 // FirstOrCreate、Delete 的内联条件，Pluck 的列名，Order、Raw、Exec 的 SQL 实参，以及 dbstore.Expr、
 // gorm.Expr 的第一个参数和 clause.Expr、clause.NamedExpr 的 SQL 字段。方法的接收者按写法确认是句柄或
-// GORM 连接（见 isDBValue），路由分组、缓存管道等与数据库无关的同名方法不在其内。
+// GORM 连接（见 isDBValue），路由分组、缓存管道等与数据库无关的同名方法不在其内。查询数据库自身信息的
+// 语句（R6）只在例外清单登记的文件里豁免其中系统对象的名字，语句里应用的名字照样报出。
 func (c *ruleChecker) checkB5() {
 	for _, call := range c.src.calls {
 		if len(call.Args) == 0 {
@@ -2370,7 +2401,7 @@ func (c *ruleChecker) checkB5() {
 			if path, ok := c.src.packageOf(fun.X); ok {
 				// 包名限定的调用里只有 dbstore.Expr 与 gorm.Expr 的第一个参数是 SQL 文本。
 				if fun.Sel.Name == "Expr" && (path == pathDBStore || path == pathGorm) {
-					c.checkB5Fragment(call.Args[0], fun.Sel.Name+" 的第一个参数", "")
+					c.checkB5Fragment(call.Args[0], fun.Sel.Name+" 的第一个参数", "", bindCount(call, 1), c.bindsTable(call, 1))
 				}
 				continue
 			}
@@ -2380,21 +2411,35 @@ func (c *ruleChecker) checkB5() {
 			name := fun.Sel.Name
 			switch {
 			case slices.Contains(b5NameMethods, name) && name != "Pluck":
+				// 第一个实参带 ? 时它是片段，其余实参是它的参数；否则每个实参各自是一个名字。
+				if text, ok := c.fragmentText(call.Args[0]); ok && strings.Contains(text, "?") {
+					c.checkB5Fragment(call.Args[0], name+" 的实参", "", bindCount(call, 1), c.bindsTable(call, 1))
+					continue
+				}
 				for _, arg := range call.Args {
-					c.checkB5Fragment(arg, name+" 的实参", name)
+					c.checkB5Fragment(arg, name+" 的实参", name, 0, false)
 				}
 			case name == "Pluck":
-				c.checkB5Fragment(call.Args[0], "Pluck 的列名", name)
+				c.checkB5Fragment(call.Args[0], "Pluck 的列名", name, 0, false)
 			case slices.Contains(b3InlineConditionMethods, name):
 				if len(call.Args) > 1 {
-					c.checkB5Fragment(call.Args[1], name+" 的内联条件", "")
+					c.checkB5Fragment(call.Args[1], name+" 的内联条件", "", c.conditionBinds(call.Args[1], bindCount(call, 2)), c.bindsTable(call, 2))
 				}
-			case slices.Contains(b3ConditionMethods, name) || slices.Contains(b5StatementMethods, name):
-				c.checkB5Fragment(call.Args[0], name+" 的实参", "")
+			case name == "Joins":
+				binds := bindCount(call, 1)
+				if binds == 1 && c.isDBValue(call.Args[1]) {
+					// 只带一个连接作参数时它是关联查询的条件（Joins("Orders", tx.Where(…))），不对应 ?。
+					binds = -1
+				}
+				c.checkB5Fragment(call.Args[0], "Joins 的实参", "", c.namedBinds(call.Args[0], binds), c.bindsTable(call, 1))
+			case slices.Contains(b3ConditionMethods, name):
+				c.checkB5Fragment(call.Args[0], name+" 的实参", "", c.conditionBinds(call.Args[0], bindCount(call, 1)), c.bindsTable(call, 1))
+			case slices.Contains(b5StatementMethods, name):
+				c.checkB5Fragment(call.Args[0], name+" 的实参", "", c.namedBinds(call.Args[0], bindCount(call, 1)), c.bindsTable(call, 1))
 			}
 		case *ast.Ident:
 			if fun.Name == "Expr" && c.src.dots[pathDBStore] && c.src.isBareRef(fun) {
-				c.checkB5Fragment(call.Args[0], "dbstore.Expr 的第一个参数", "")
+				c.checkB5Fragment(call.Args[0], "dbstore.Expr 的第一个参数", "", bindCount(call, 1), c.bindsTable(call, 1))
 			}
 		}
 	}
@@ -2402,7 +2447,11 @@ func (c *ruleChecker) checkB5() {
 		switch name := c.src.clauseCompositeName(lit); name {
 		case "Expr", "NamedExpr":
 			if sql := compositeValue(lit, "SQL", 0); sql != nil {
-				c.checkB5Fragment(sql, "clause."+name+" 的 SQL", "")
+				binds := compositeBinds(lit)
+				if name == "NamedExpr" {
+					binds = c.namedBinds(sql, binds)
+				}
+				c.checkB5Fragment(sql, "clause."+name+" 的 SQL", "", binds, c.compositeBindsTable(lit))
 			}
 		}
 	}
@@ -2410,7 +2459,9 @@ func (c *ruleChecker) checkB5() {
 
 // checkB5Fragment 判定一处 SQL 片段。site 说出片段所在的位置，用在报错信息里；nameMethod 非空说明这是
 // 只收名字的方法的名字：片段是单个普通名字时合规（R3），普通名字的判定与句柄的 isPlainIdentifier 相同。
-func (c *ruleChecker) checkB5Fragment(arg ast.Expr, site, nameMethod string) {
+// binds 是跟在片段后面的参数个数（每个 ? 对应一个参数），个数在写法上确定不了时为 -1。tableBound 说明
+// 片段后面的参数里有 clause.Table 的字面量：片段经 ? 引用了一张表。
+func (c *ruleChecker) checkB5Fragment(arg ast.Expr, site, nameMethod string, binds int, tableBound bool) {
 	text, ok := c.fragmentText(arg)
 	if !ok {
 		return
@@ -2418,6 +2469,12 @@ func (c *ruleChecker) checkB5Fragment(arg ast.Expr, site, nameMethod string) {
 	quote := strconv.Quote(text)
 	if nameMethod != "" {
 		if isPlainIdentifier(text) {
+			return
+		}
+	}
+	if binds >= 0 {
+		if placeholders := strings.Count(text, "?"); placeholders != binds {
+			c.report(arg.Pos(), ruleB5, kindB5PlaceholderCount, "SQL 片段 %s（%s）里有 %d 个 ?，跟在它后面的参数有 %d 个：每个 ? 对应一个参数", quote, site, placeholders, binds)
 			return
 		}
 	}
@@ -2435,9 +2492,94 @@ func (c *ruleChecker) checkB5Fragment(arg ast.Expr, site, nameMethod string) {
 	}
 	kind, hint := kindB5Identifier, "表名、列名与别名写 ?，经 clause.Column、clause.Table 传入"
 	if isSystemInfoStatement(text) {
+		// R6 只放宽数据库自身对象的名字：语句里直接写出的应用名字按 identifier 报出，不被按文件登记的
+		// 例外豁免。
 		kind, hint = kindB5SystemInfo, "查询数据库自身信息的语句按文件登记在例外清单 gateExceptions 的 B5 条目里并写明理由"
+		if written := c.gate.app.written(words, tableBound); len(written) > 0 {
+			quoted = quoted[:0]
+			for _, word := range written {
+				quoted = append(quoted, strconv.Quote(word))
+			}
+			kind, hint = kindB5Identifier, "查询数据库自身信息的语句里，应用的表名、索引名与引用到的应用表的列名同样写 ?，经 clause.Table、clause.Column 传入"
+		}
 	}
 	c.report(arg.Pos(), ruleB5, kind, "SQL 片段 %s（%s）里出现标识符 %s：%s", quote, site, strings.Join(quoted, "、"), hint)
+}
+
+// bindsTable 判断调用里跟在 SQL 片段后面的参数中有没有 clause.Table 的字面量，片段在前 skip 个实参里。
+// 参数以省略号展开或是变量时表名在写法上确定不了，按没有处理。
+func (c *ruleChecker) bindsTable(call *ast.CallExpr, skip int) bool {
+	return slices.ContainsFunc(call.Args[skip:], c.isTableLiteral)
+}
+
+// compositeBindsTable 判断 clause.Expr、clause.NamedExpr 的字面量 lit 的 Vars 里有没有 clause.Table 的字面量。
+func (c *ruleChecker) compositeBindsTable(lit *ast.CompositeLit) bool {
+	vars, _ := compositeValue(lit, "Vars", 1).(*ast.CompositeLit)
+	return vars != nil && slices.ContainsFunc(vars.Elts, c.isTableLiteral)
+}
+
+// isTableLiteral 判断表达式是不是 clause.Table 的字面量。
+func (c *ruleChecker) isTableLiteral(arg ast.Expr) bool {
+	lit, ok := unparen(arg).(*ast.CompositeLit)
+	return ok && c.src.clauseCompositeName(lit) == "Table"
+}
+
+// bindCount 给出调用里跟在 SQL 片段后面的参数个数，片段在前 skip 个实参里。实参以省略号展开时个数在
+// 写法上确定不了，返回 -1。
+func bindCount(call *ast.CallExpr, skip int) int {
+	if call.Ellipsis.IsValid() {
+		return -1
+	}
+	return len(call.Args) - skip
+}
+
+// conditionBinds 修正条件片段（Where、Not、Or、Having 与内联条件）后面的参数个数。片段里没有 ? 时 GORM 不按
+// 占位符解释参数：片段里带 @ 时按名字绑定参数，后面只跟一个参数且片段是一个单词时写成「这一列等于参数」。
+// 这两种写法的参数不对应 ?，个数按确定不了处理。
+func (c *ruleChecker) conditionBinds(arg ast.Expr, binds int) int {
+	if binds <= 0 {
+		return binds
+	}
+	text, ok := c.fragmentText(arg)
+	if !ok || strings.Contains(text, "?") {
+		return binds
+	}
+	if strings.Contains(text, "@") || (binds == 1 && !strings.Contains(strings.TrimSpace(text), " ")) {
+		return -1
+	}
+	return binds
+}
+
+// namedBinds 修正按名字绑定参数的片段（Raw、Exec 的语句，Joins 的连接条件，clause.NamedExpr）后面的参数
+// 个数：片段里带 @ 时参数按名字对应，个数不按 ? 计。
+func (c *ruleChecker) namedBinds(arg ast.Expr, binds int) int {
+	if binds > 0 {
+		if text, ok := c.fragmentText(arg); ok && strings.Contains(text, "@") {
+			return -1
+		}
+	}
+	return binds
+}
+
+// compositeBinds 给出 clause.Expr、clause.NamedExpr 的字面量里 Vars 的元素个数；Vars 不是字面量的切片时
+// 个数在写法上确定不了，返回 -1。
+func compositeBinds(lit *ast.CompositeLit) int {
+	switch vars := compositeValue(lit, "Vars", 1).(type) {
+	case nil:
+		return -1
+	case *ast.CompositeLit:
+		if len(vars.Elts) > 0 {
+			if _, spread := vars.Elts[len(vars.Elts)-1].(*ast.Ellipsis); spread {
+				return -1
+			}
+		}
+		return len(vars.Elts)
+	case *ast.Ident:
+		if vars.Name == "nil" {
+			return 0
+		}
+	}
+	return -1
 }
 
 // fragmentText 取出 SQL 片段的文本：字符串字面量、字符串常量（包级与函数内的都算），以及它们用 + 连接的
@@ -2526,11 +2668,25 @@ func (c *ruleChecker) isDB(t typedExpr) bool {
 	return t.typ != nil && t.file != nil && t.file.isDBType(t.typ)
 }
 
-// isDBValue 判断表达式能否从写法上确认是句柄或 GORM 连接：类型是句柄或 GORM 连接，或者它的 struct
-// 嵌入了二者之一（方法提升之后同样经句柄或 GORM 连接写出 SQL）。
+// isDBValue 判断表达式能否从写法上确认是句柄或 GORM 连接：类型是句柄或 GORM 连接（类型别名与泛型函数的
+// 类型参数按声明展开之后是二者的也算），或者它的 struct 嵌入了二者之一（方法提升之后同样经句柄或 GORM
+// 连接写出 SQL）。
 func (c *ruleChecker) isDBValue(e ast.Expr) bool {
 	t := c.valueType(e, 0)
-	return c.isDB(t) || c.embedsDB(t, 0)
+	return c.isDBType(t, 0) || c.embedsDB(t, 0)
+}
+
+// isDBType 判断类型为 t 的值是不是句柄或 GORM 连接：类型表达式直接写的是二者之一，或者是二者的类型别名
+// 与类型参数（type H = *gorm.DB、func f[T *gorm.DB](tx T)），别名与类型参数的约束按声明展开之后再判定。
+func (c *ruleChecker) isDBType(t typedExpr, depth int) bool {
+	if c.isDB(t) {
+		return true
+	}
+	if depth > maxTypeDepth {
+		return false
+	}
+	typ, file := c.underlyingType(t, depth)
+	return typ != nil && file != nil && file.isDBType(typ)
 }
 
 // valueType 给出表达式在写法上确定的类型，确定不了时返回零值。
@@ -2629,8 +2785,8 @@ func (c *ruleChecker) declType(d *varDecl, depth int) typedExpr {
 }
 
 // callValueType 给出调用表达式第 index 个结果的类型。本模块的包里声明的函数与方法按声明里写明的结果
-// 类型；gorm.Open 打开的是 GORM 连接；在句柄或 GORM 连接上调用方法，结果照旧是句柄或 GORM 连接
-// （b5NonDBMethods 里的方法除外）。
+// 类型；接口上声明的方法按接口声明里写明的结果类型；gorm.Open 打开的是 GORM 连接；在句柄或 GORM 连接上
+// 调用方法，结果照旧是句柄或 GORM 连接（b5NonDBMethods 里的方法除外）。
 func (c *ruleChecker) callValueType(call *ast.CallExpr, index, depth int) typedExpr {
 	if depth > maxTypeDepth {
 		return typedExpr{}
@@ -2643,10 +2799,12 @@ func (c *ruleChecker) callValueType(call *ast.CallExpr, index, depth int) typedE
 			}
 			return c.gate.functionValueType(path, fun.Sel.Name, index, depth)
 		}
-		if !slices.Contains(b5NonDBMethods, fun.Sel.Name) {
-			if t := c.valueType(fun.X, depth+1); c.isDB(t) {
-				return t
-			}
+		t := c.valueType(fun.X, depth+1)
+		if !slices.Contains(b5NonDBMethods, fun.Sel.Name) && c.isDBType(t, depth) {
+			return t
+		}
+		if got, ok := c.interfaceMethodType(t, fun.Sel.Name, index, depth); ok {
+			return got
 		}
 		return c.declaredValueType(c.src.pkg.methods[fun.Sel.Name], index, depth)
 	case *ast.Ident:
@@ -2831,10 +2989,26 @@ func (c *ruleChecker) embedsDB(t typedExpr, depth int) bool {
 	return false
 }
 
-// structFields 给出类型为 t 的值的 struct 的字段列表和声明这个 struct 的文件（字段类型里的名字按这个文件
-// 的导入表解析）：匿名的 struct 直接可见；本模块的包里声明的具名类型按它的声明，指针跟到它指向的类型，
-// 带类型实参的写法取类型声明本身。t 确定不了、或它的类型不是本模块里声明的 struct 时 fields 为 nil。
-func (c *ruleChecker) structFields(t typedExpr, depth int) (fields *ast.FieldList, file *sourceFile) {
+// typeParamConstraint 给出在标识符 name 的位置生效的泛型函数类型参数 name 的约束类型表达式；name 不是这里的
+// 类型参数时为 nil。嵌套的函数里声明了同名的类型参数时取最内层的。
+func typeParamConstraint(g *gate, src *sourceFile, name *ast.Ident) ast.Expr {
+	src.bind(g)
+	var best *varDecl
+	for _, d := range src.decls {
+		if d.typeParam && d.name == name.Name && d.inScope(name.Pos()) && (best == nil || d.scopeFrom > best.scopeFrom) {
+			best = d
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return best.typ
+}
+
+// underlyingType 给出类型为 t 的值的底层类型表达式和声明它的文件（类型里的名字按这个文件的导入表解析）：
+// 匿名的类型（struct、接口等）直接可见；本模块的包里声明的具名类型按它的声明，指针跟到它指向的类型，
+// 带类型实参的写法取类型声明本身。t 确定不了时两个结果都是 nil。
+func (c *ruleChecker) underlyingType(t typedExpr, depth int) (ast.Expr, *sourceFile) {
 	for depth <= maxTypeDepth && t.typ != nil && t.file != nil {
 		depth++
 		typ := t.typ
@@ -2842,12 +3016,18 @@ func (c *ruleChecker) structFields(t typedExpr, depth int) (fields *ast.FieldLis
 			typ = star.X
 		}
 		switch name := unparen(typ).(type) {
-		case *ast.StructType:
-			return name.Fields, t.file
 		case *ast.Ident:
 			if f := t.file.pkg.typeFiles[name.Name]; f != nil {
 				f.bind(c.gate)
 				t = typedExpr{typ: f.pkg.types[name.Name], file: f}
+				continue
+			}
+			// 泛型函数的类型参数按它的约束展开，约束前面的 ~ 去掉。
+			if constraint := typeParamConstraint(c.gate, t.file, name); constraint != nil {
+				if unary, ok := unparen(constraint).(*ast.UnaryExpr); ok && unary.Op == token.TILDE {
+					constraint = unary.X
+				}
+				t = typedExpr{typ: constraint, file: t.file}
 				continue
 			}
 		case *ast.SelectorExpr:
@@ -2866,9 +3046,46 @@ func (c *ruleChecker) structFields(t typedExpr, depth int) (fields *ast.FieldLis
 			t = typedExpr{typ: name.X, file: t.file}
 			continue
 		}
-		break
+		return typ, t.file
 	}
 	return nil, nil
+}
+
+// structFields 给出类型为 t 的值的 struct 的字段列表和声明这个 struct 的文件（字段类型里的名字按这个文件
+// 的导入表解析）。t 确定不了、或它的类型不是本模块里声明的 struct 时 fields 为 nil。
+func (c *ruleChecker) structFields(t typedExpr, depth int) (fields *ast.FieldList, file *sourceFile) {
+	typ, file := c.underlyingType(t, depth)
+	if st, ok := unparen(typ).(*ast.StructType); ok {
+		return st.Fields, file
+	}
+	return nil, nil
+}
+
+// interfaceMethodType 给出在类型为 t 的值上调用的接口方法 name 的第 index 个结果的类型：方法在本模块里
+// 声明的接口里找，接口里嵌入的接口同样找。t 不是接口、接口里没有这个方法或没有这么多结果时 ok 为 false。
+func (c *ruleChecker) interfaceMethodType(t typedExpr, name string, index, depth int) (typedExpr, bool) {
+	typ, file := c.underlyingType(t, depth)
+	iface, ok := unparen(typ).(*ast.InterfaceType)
+	if !ok || depth > maxTypeDepth {
+		return typedExpr{}, false
+	}
+	for _, field := range iface.Methods.List {
+		if slices.ContainsFunc(field.Names, func(id *ast.Ident) bool { return id.Name == name }) {
+			ftype, ok := unparen(field.Type).(*ast.FuncType)
+			if !ok {
+				return typedExpr{}, false
+			}
+			return resultTypes(ftype, file, index)
+		}
+	}
+	for _, field := range iface.Methods.List {
+		if len(field.Names) == 0 {
+			if got, ok := c.interfaceMethodType(typedExpr{typ: field.Type, file: file}, name, index, depth+1); ok {
+				return got, true
+			}
+		}
+	}
+	return typedExpr{}, false
 }
 
 // fieldName 给出匿名字段的字段名：类型名去掉包名前缀与指针。
@@ -3119,6 +3336,73 @@ func TestBoundaryB5SystemInfo(t *testing.T) {
 			t.Errorf("isSystemInfoStatement(%q) = true, want false", text)
 		}
 	}
+
+	// 这类语句里直接写出的应用的表名与索引名总是报出；应用的列名只在语句经 ? 引用了应用的表时报出，
+	// 语句里没有应用的表时它可以是数据库自身对象的列（如 sqlite_master 的 name、type）。
+	names, err := repoAppNames()
+	if err != nil {
+		t.Fatalf("读取应用在数据库里的名字失败: %v", err)
+	}
+	for _, tt := range []struct {
+		words      []string
+		tableBound bool
+		want       []string
+	}{
+		{[]string{"name", "sqlite_master", "type"}, false, nil},
+		{[]string{"information_schema", "table_name", "users", "name"}, false, []string{"users"}},
+		{[]string{"tablename", "name"}, true, []string{"name"}},
+		{[]string{"pg_indexes", "indexname", "idx_users_username"}, false, []string{"idx_users_username"}},
+	} {
+		if got := names.written(tt.words, tt.tableBound); !slices.Equal(got, tt.want) {
+			t.Errorf("written(%q, tableBound = %t) = %q, want %q", tt.words, tt.tableBound, got, tt.want)
+		}
+	}
+}
+
+// TestBoundaryB5SystemInfoAppNames 固定查询数据库自身信息的语句（R6）在登记了例外的文件里的豁免范围：语句里
+// 只有数据库自身的对象时豁免，与应用的列名同名的词是数据库自身对象的列；直接写出应用的表名、索引名，或语句
+// 经 ? 由 clause.Table 引用应用的表时直接写出应用的列名，都按 identifier 报出。
+func TestBoundaryB5SystemInfoAppNames(t *testing.T) {
+	g := loadGate(t)
+	const source = "package sample\n\nimport (\n\t\"gorm.io/gorm\"\n\t\"gorm.io/gorm/clause\"\n)\n\nfunc systemInfo(tx *gorm.DB, table string) error {\n\tvar count int\n\tif err := tx.Raw(\"SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?\", table).Scan(&count).Error; err != nil { // want none\n\t\treturn err\n\t}\n\tif err := tx.Raw(\"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?\", table).Scan(&count).Error; err != nil { // want none\n\t\treturn err\n\t}\n\tif err := tx.Raw(\"SELECT COUNT(*) FROM information_schema.tables WHERE table_name = users.name\").Scan(&count).Error; err != nil { // want identifier\n\t\treturn err\n\t}\n\tif err := tx.Raw(\"SELECT COUNT(*) FROM pg_tables WHERE tablename = tokens.name OR users.id = 1\").Scan(&count).Error; err != nil { // want identifier\n\t\treturn err\n\t}\n\tif err := tx.Raw(\"SELECT indexname FROM pg_indexes WHERE indexname = idx_users_username\").Scan(&count).Error; err != nil { // want identifier\n\t\treturn err\n\t}\n\treturn tx.Raw(\"SELECT indexname FROM pg_indexes JOIN ? AS u ON pg_indexes.tablename = u.name\", clause.Table{Name: \"channels\"}).Scan(&count).Error // want identifier\n}\n"
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, "probe.go", source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "internal/store/db/identity.go"
+	pkg := &sourcePackage{dir: pathDir(path), name: "sample"}
+	src := newSourceFile(path, fset, parsed)
+	src.pkg = pkg
+	pkg.files = []*sourceFile{src}
+	pkg.index()
+	got := g.check(src, scopeOf(path), path, true)
+	byLine := map[int][]string{}
+	for _, v := range got {
+		if v.rule != ruleB5 {
+			t.Errorf("报出了 %s 以外的规则：%s", ruleB5, v)
+		}
+		byLine[v.line] = append(byLine[v.line], v.kind)
+	}
+	for n, line := range strings.Split(source, "\n") {
+		_, mark, ok := strings.Cut(line, "// want ")
+		if !ok {
+			continue
+		}
+		want := strings.Fields(mark)
+		if want[0] == "none" {
+			want = nil
+		}
+		if kinds := byLine[n+1]; !slices.Equal(kinds, want) {
+			var lines []violation
+			for _, v := range got {
+				if v.line == n+1 {
+					lines = append(lines, v)
+				}
+			}
+			t.Errorf("第 %d 行：want %v，实际报出 %s", n+1, want, describeViolations(lines))
+		}
+	}
 }
 
 // TestBoundaryB5Text 固定片段文本的几项判定：单引号字符串里的内容不算单词，两个 ? 之间用点号连接是
@@ -3324,6 +3608,145 @@ func TestBoundarySamples(t *testing.T) {
 	boundarySamples(t)
 }
 
+// TestBoundaryB5PlaceholderCount 固定 ? 的个数与参数个数的判定：每个 ? 对应跟在片段后面的一个参数，单引号
+// 里的 ? 也占一个参数；GORM 不按 ? 对应参数的写法不按个数报出——参数以省略号展开，片段里带 @ 时按名字
+// 绑定参数，条件是一个单词而后面只跟一个参数时写成「这一列等于参数」，Joins 只带一个连接作参数。
+func TestBoundaryB5PlaceholderCount(t *testing.T) {
+	g := loadGate(t)
+	const source = `package sample
+
+import (
+	"database/sql"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+func counts(tx *gorm.DB, ids []int) {
+	tx.Where("? IN ?", clause.Column{Name: "id"}, ids...) // want none
+	tx.Where("? = '?'", 1, 2) // want none
+	tx.Where("? = ?", clause.Column{Name: "id"}, 1, 2) // want placeholder-count
+	tx.Where("? = ?", clause.Column{Name: "id"}) // want placeholder-count
+	tx.Where("id = 1", 1) // want placeholder-count
+	tx.Raw("SELECT ? WHERE @rank = @rank + 1", clause.Column{Name: "id"}, 1) // want none
+	tx.Exec("UPDATE ? SET ? = @v", clause.Table{Name: "tokens"}, clause.Column{Name: "name"}, sql.Named("v", 1)) // want none
+	_ = clause.NamedExpr{SQL: "? = @v", Vars: []any{clause.Column{Name: "id"}, sql.Named("v", 1)}} // want none
+	_ = clause.NamedExpr{SQL: "? = ?", Vars: []any{1}} // want placeholder-count
+	_ = clause.Expr{SQL: "? = ?", Vars: []any{1}} // want placeholder-count
+	tx.Where("name", 1) // want identifier
+	tx.Joins("Orders", tx.Where("? = ?", clause.Column{Name: "user_id"}, 1)) // want identifier
+	tx.Find(&ids, "? = ?", clause.Column{Name: "id"}, 1, 2) // want placeholder-count
+	tx.Select("?", clause.Column{Name: "id"}, clause.Column{Name: "name"}) // want placeholder-count
+}
+`
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, "probe.go", source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := &sourcePackage{dir: "internal/zzprobe", name: "sample"}
+	src := newSourceFile("internal/zzprobe/probe.go", fset, parsed)
+	src.pkg = pkg
+	pkg.files = []*sourceFile{src}
+	pkg.index()
+	got := g.check(src, ruleScope{}, "internal/zzprobe/probe.go", true)
+	byLine := map[int][]string{}
+	for _, v := range got {
+		if v.rule != ruleB5 {
+			t.Errorf("报出了 %s 以外的规则：%s", ruleB5, v)
+		}
+		byLine[v.line] = append(byLine[v.line], v.kind)
+	}
+	for n, line := range strings.Split(source, "\n") {
+		_, mark, ok := strings.Cut(line, "// want ")
+		if !ok {
+			continue
+		}
+		want := strings.Fields(mark)
+		slices.Sort(want)
+		if want[0] == "none" {
+			want = nil
+		}
+		kinds := byLine[n+1]
+		slices.Sort(kinds)
+		if !slices.Equal(kinds, want) {
+			var lines []violation
+			for _, v := range got {
+				if v.line == n+1 {
+					lines = append(lines, v)
+				}
+			}
+			t.Errorf("第 %d 行：want %v，实际报出 %s", n+1, want, describeViolations(lines))
+		}
+	}
+}
+
+// TestBoundaryB5InterfaceMethod 固定经接口上声明的方法拿到的句柄同样受检：方法在另一个包的接口里声明，
+// 结果类型按接口声明所在文件的导入表解析，接口里嵌入的接口同样找。
+func TestBoundaryB5InterfaceMethod(t *testing.T) {
+	const declared = `package sample
+
+import (
+	dbstore "github.com/NookMux/NookMux/internal/store/db"
+)
+
+type HandleSource interface {
+	MainDB() *dbstore.Handle
+}
+
+type Context interface {
+	HandleSource
+	DB() *dbstore.Handle
+	Kind() string
+}
+`
+	const used = `package sample
+
+import (
+	schema "github.com/NookMux/NookMux/internal/zzschema"
+)
+
+func run(ctx schema.Context, id int) error {
+	var rows []int
+	if err := ctx.DB().Model(&rows).Where("id = ?", id).Find(&rows).Error; err != nil {
+		return err
+	}
+	return ctx.MainDB().Model(&rows).Where("? = ?", id, 1, 2).Limit(1).Find(&rows).Error
+}
+`
+	fset := token.NewFileSet()
+	g := &gate{fset: fset, byDir: map[string]*sourcePackage{}}
+	var use *sourceFile
+	for path, text := range map[string]string{"internal/zzschema/schema.go": declared, "internal/zzprobe/used.go": used} {
+		parsed, err := parser.ParseFile(fset, path, text, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := newSourceFile(path, fset, parsed)
+		pkg := &sourcePackage{dir: pathDir(path), name: parsed.Name.Name, files: []*sourceFile{src}}
+		src.pkg = pkg
+		pkg.index()
+		g.byDir[pkg.dir] = pkg
+		if strings.HasSuffix(path, "used.go") {
+			use = src
+		}
+	}
+	line := func(fragment string) int { return 1 + strings.Count(used[:strings.Index(used, fragment)], "\n") }
+	want := []violation{
+		{file: "internal/zzprobe/used.go", line: line(`Where("id = ?", id)`), rule: ruleB5, kind: kindB5Identifier},
+		{file: "internal/zzprobe/used.go", line: line(`ctx.MainDB()`), rule: ruleB5, kind: kindB5PlaceholderCount},
+	}
+	got := g.check(use, ruleScope{}, "internal/zzprobe/used.go", true)
+	if len(got) != len(want) {
+		t.Fatalf("want %d 处违规，实际报出 %s", len(want), describeViolations(got))
+	}
+	for i, v := range got {
+		if v.file != want[i].file || v.line != want[i].line || v.rule != want[i].rule || v.kind != want[i].kind {
+			t.Errorf("第 %d 处：want %s:%d 的 %s（%s），实际报出 %s", i+1, want[i].file, want[i].line, want[i].rule, want[i].kind, v)
+		}
+	}
+}
+
 // TestBoundaryPackageCalls 固定 B3 对本包函数与方法调用的判定在声明与调用分属同包的不同文件时的
 // 结果：结果类型按声明所在文件的导入表解析，方法按方法名在本包的声明里找。
 func TestBoundaryPackageCalls(t *testing.T) {
@@ -3513,8 +3936,13 @@ func TestBoundaryRepo(t *testing.T) {
 	}
 
 	present := map[allowEntry][]violation{}
+	// ? 的个数与参数个数不一致的片段执行时必然出错，不登记在 boundary_allow.txt 里，报出即失败。
 	record := func(violations []violation) {
 		for _, v := range violations {
+			if v.kind == kindB5PlaceholderCount {
+				t.Errorf("%s", v)
+				continue
+			}
 			entry := allowEntry{file: v.file, rule: v.rule}
 			present[entry] = append(present[entry], v)
 		}

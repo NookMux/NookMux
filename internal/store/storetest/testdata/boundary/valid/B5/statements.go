@@ -19,7 +19,7 @@ func statements(tx *gorm.DB, table, column string) error {
 		return err
 	}
 	_ = dbstore.Expr("? LIKE ? ESCAPE '!'", clause.Column{Name: "name"}, "a!")
-	_ = clause.Expr{SQL: "? = ?", Vars: []any{1}}
-	_ = clause.NamedExpr{SQL: "? = ?", Vars: []any{1}}
+	_ = clause.Expr{SQL: "? = ?", Vars: []any{clause.Column{Name: "id"}, 1}}
+	_ = clause.NamedExpr{SQL: "? = ?", Vars: []any{clause.Column{Name: "id"}, 1}}
 	return tx.Raw("SELECT ? FROM ? ORDER BY ?", clause.Column{Name: "id"}, clause.Table{Name: table}, clause.Column{Name: column}).Error
 }

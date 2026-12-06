@@ -5,8 +5,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// 只收名字的方法接受单个普通名字，由句柄按方言引用；Select 与 Distinct 的实参也可以是模型字段的
-// Go 名字。文本里只有 ?、关键字与数字的条件同样合规。
+// 只收名字的方法接受单个普通名字（列名），由句柄按方言引用；Select 与 Distinct 的实参也可以是模型字段的
+// Go 名字，语句带模型时由 GORM 按字段取列名。文本里只有 ?、关键字与数字的条件同样合规。
 func names(h *dbstore.Handle, ids []int) error {
 	var rows []row
 	var priorities []int
