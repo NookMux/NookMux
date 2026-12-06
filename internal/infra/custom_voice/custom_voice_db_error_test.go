@@ -21,6 +21,7 @@ import (
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 )
 
 // customVoiceDBErrorSequence 给每次准备的流程分配一个序号：同一次运行里先后准备的流程，它们的
@@ -393,7 +394,7 @@ func assertCustomVoicePreviewSaveFailureIsReported(t *testing.T) {
 		t.Errorf("数据库恢复之后试听的系统错误日志 = %q, want 为空", text)
 	}
 	var records int64
-	if err := dbstore.DB.Model(&voicestore.Voice{}).Where("voice_id = ?", voiceId).Count(&records).Error; err != nil {
+	if err := dbstore.DB.Model(&voicestore.Voice{}).Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: voiceId}).Count(&records).Error; err != nil {
 		t.Fatalf("统计试听中的音色记录失败: %v", err)
 	}
 	if records != 1 {
