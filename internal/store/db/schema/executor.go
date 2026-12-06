@@ -325,9 +325,12 @@ func (r *migrationRun) releaseWorkConn() error {
 }
 
 // runSQLite 在 SQLite 上执行一次迁移。没有咨询锁，写事务本身就是锁：取出专用连接之后先设 busy_timeout，
-// 再显式执行 BEGIN IMMEDIATE；从建版本表起的全部步骤都在这个写事务里执行，事务提交即释放写锁。执行器
-// 在这条连接上构造本次迁移专用的句柄，脚本语句、守卫查询与 Go 迁移拿到的都是它。提交或回滚之后、归还
-// 连接之前，把 busy_timeout 设回迁移开始之前的值（连接串里配置的值）。
+// 记住迁移连接上外键检查的取值并关闭它，再显式执行 BEGIN IMMEDIATE；从建版本表起的全部步骤都在这个写事务里
+// 执行，事务提交即释放写锁。执行器在这条连接上构造本次迁移专用的句柄，脚本语句、守卫查询与 Go 迁移拿到的
+// 都是它。外键检查必须在事务开始之前关闭（PRAGMA foreign_keys 在事务里是空操作）：重建表的过程里有删除父表的
+// 步骤，外键检查开着时删除父表相当于对旧表执行一遍删除，其它表里指向它的外键动作随之执行，已经搬进临时表的
+// 自引用列被置空、带着外键子句的子表的行被连带删除，全程不报错。按连接生效的设置只在迁移连接上改变，业务连接
+// 不受影响。提交或回滚之后、归还连接之前，把 busy_timeout 与 foreign_keys 设回迁移开始之前的值。
 func (r *migrationRun) runSQLite(ctx context.Context) (err error) {
 	if r.pool, err = r.target.SQLDB(); err != nil {
 		return fmt.Errorf("取出 SQLite 库的连接池失败: %w", err)
@@ -336,17 +339,31 @@ func (r *migrationRun) runSQLite(ctx context.Context) (err error) {
 	if err != nil {
 		return stepError(ctx, "取出持有 SQLite 写锁的连接", err)
 	}
-	var previous int64
+	var previous, previousForeignKeys int64
 	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&previous); err != nil {
 		_ = conn.Close()
 		return stepError(ctx, "读取 SQLite 连接的 busy_timeout", err)
+	}
+	if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&previousForeignKeys); err != nil {
+		_ = conn.Close()
+		return stepError(ctx, "读取 SQLite 连接的 foreign_keys", err)
 	}
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", r.opts.LockWait.Milliseconds())); err != nil {
 		_ = conn.Close()
 		return stepError(ctx, "设置 SQLite 连接的 busy_timeout", err)
 	}
-	// 连接已经关闭时（执行迁移语句时驱动报告它不可再用）busy_timeout 随连接一起消失，不需要复原。
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+		_ = conn.Close()
+		return stepError(ctx, "设置 SQLite 连接的 foreign_keys", err)
+	}
+	// 连接已经关闭时（执行迁移语句时驱动报告它不可再用）这些设置随连接一起消失，不需要复原。
 	restore := func() {
+		// foreign_keys 只在事务结束之后才能恢复：它在事务里是空操作。
+		if _, resetErr := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA foreign_keys = %d", previousForeignKeys)); resetErr != nil && !errors.Is(resetErr, sql.ErrConnDone) {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, fmt.Errorf("复原 SQLite 连接的 foreign_keys 失败: %w", resetErr))
+			return
+		}
 		if _, resetErr := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout = %d", previous)); resetErr != nil && !errors.Is(resetErr, sql.ErrConnDone) {
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 			err = errors.Join(err, fmt.Errorf("复原 SQLite 连接的 busy_timeout 失败: %w", resetErr))
@@ -475,6 +492,11 @@ func (r *migrationRun) processTrack(track Track) error {
 			if err := r.recordApplied(track, v, "它只对存量库执行"); err != nil {
 				return err
 			}
+		case v.Kind == KindSchemaSQL && !v.Script.appliesTo(r.kind):
+			// 脚本声明了 -- @only 而这个数据库不在其中：不执行脚本，照常写入版本行。
+			if err := r.recordApplied(track, v, "脚本声明了 -- @only，不对 "+string(r.kind)+" 数据库执行"); err != nil {
+				return err
+			}
 		case track == TrackLog && r.sameDatabase && !legacy && v.Number == 1:
 			// 主库轨道的版本 1 已经建了 logs 表，日志库轨道的版本 1 不执行。
 			if err := r.recordApplied(track, v, "日志库与主库同库，表已经由主库轨道的版本 1 建出"); err != nil {
@@ -559,7 +581,7 @@ func (r *migrationRun) inRecordUnit(fn func(execer) error, what string) error {
 	if r.kind == dialect.SQLite {
 		return fn(r.work)
 	}
-	u, err := r.beginTx()
+	u, err := r.beginTx(false)
 	if err != nil {
 		if ended := r.stepEnded("写入"+what, err); ended != nil {
 			return ended
@@ -575,7 +597,7 @@ func (r *migrationRun) inRecordUnit(fn func(execer) error, what string) error {
 	return nil
 }
 
-// recordApplied 把一个没有执行、直接记为已应用的版本写入版本表；reason 写进进度日志。
+// recordApplied 把一个没有执行、直接记为已应用的版本写入版本表，execution_ms 记 0；reason 写进进度日志。
 func (r *migrationRun) recordApplied(track Track, v Version, reason string) error {
 	row := rowValue{version: v.Number, name: v.Name, checksum: v.Checksum, rollbackSafe: v.RollbackSafe, appliedAt: time.Now().Unix()}
 	if err := insertVersionRow(r.runCtx, r.work, r.kind, track, row); err != nil {
@@ -621,12 +643,25 @@ func versionRow(v Version, started time.Time) rowValue {
 // 上是外层写事务），出错即回滚。MySQL 与达梦的 DDL 不随事务回滚，所以逐条执行，版本行在这个版本全部
 // 执行完之后写入。守卫在每条语句执行之前求值，渲染之后只剩空白或注释的语句不下发。求值守卫的查询与语句本身
 // 出错时按同一个规则归类：迁移锁丢失、调用方结束了这次迁移时先按这两种情形归类，其余出错写明求值守卫失败。
-func (r *migrationRun) applyScript(track Track, v Version, started time.Time) error {
+//
+// 脚本的 -- @statement_timeout 与 -- @foreign_key_checks 声明在开始执行之前落到执行迁移语句的连接上，这个版本
+// 结束之后恢复（见 declareStatementTimeout 与 declareForeignKeyChecks）。
+func (r *migrationRun) applyScript(track Track, v Version, started time.Time) (err error) {
 	transactional := isPostgresFamily(r.kind)
+	// openGauss 上带 -- @statement_timeout 的版本：语句的时限是会话级设置，在开始这个版本的事务之前设到执行
+	// 迁移语句的连接上（见 declareStatementTimeout）。
+	relaxedTimeout := r.kind == dialect.OpenGauss && v.Script.StatementTimeout > 0
+	var restoreTimeout func() error
+	if relaxedTimeout {
+		if restoreTimeout, err = r.declareStatementTimeout(track, v); err != nil {
+			return err
+		}
+		// 连接上的设置在事务结束之后恢复：下面登记的收尾先结束事务。
+		defer func() { err = errors.Join(err, restoreTimeout()) }()
+	}
 	u := r.autocommitUnit()
 	if transactional {
-		var err error
-		if u, err = r.beginTx(); err != nil {
+		if u, err = r.beginTx(relaxedTimeout); err != nil {
 			return r.statementFailure(track, v, 0, "", err, "")
 		}
 	}
@@ -636,6 +671,12 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) er
 			_ = u.finish(false)
 		}
 	}()
+	var restoreChecks func() error
+	if restoreChecks, err = r.declareForeignKeyChecks(u, track, v); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, restoreChecks()) }()
+
 	guards := &guardQueries{kind: r.kind, q: u.q, ctx: r.runCtx, schema: r.schema}
 	stop := r.watchBlockers()
 	defer stop()
@@ -668,6 +709,61 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time) er
 	return nil
 }
 
+// declareStatementTimeout 按脚本的 -- @statement_timeout 声明放宽 openGauss 上每条语句的时限：在执行迁移语句的
+// 连接上执行 SET statement_timeout，写一条启动日志，返回在这个版本结束之后把时限恢复成 StatementWait 的函数。
+// 设置是会话级的，在版本的事务开始之前执行；这个版本的事务里不再设置事务级的时限（见 beginTx）。设置出错时
+// 按迁移锁丢失、调用方取消归类，其余情况写明步骤。
+func (r *migrationRun) declareStatementTimeout(track Track, v Version) (func() error, error) {
+	step := fmt.Sprintf("执行%s 轨道的版本 %d（%s）之前按脚本的声明放宽语句时限", track, v.Number, v.Name)
+	if _, err := r.work.ExecContext(r.runCtx, fmt.Sprintf("SET statement_timeout = %d", v.Script.StatementTimeout.Milliseconds())); err != nil {
+		if ended := r.stepEnded(step, err); ended != nil {
+			return nil, ended
+		}
+		return nil, fmt.Errorf("%s失败: %w", step, err)
+	}
+	r.logf("迁移：%s 轨道的版本 %d（%s）按脚本的声明把每条语句的时限放宽为 %s", track, v.Number, v.Name, v.Script.StatementTimeout)
+	restore := fmt.Sprintf("SET statement_timeout = %d", r.opts.StatementWait.Milliseconds())
+	return func() error { return r.restoreSetting("语句时限", restore) }, nil
+}
+
+// declareForeignKeyChecks 按脚本的 -- @foreign_key_checks off 声明关闭 MySQL 上版本 u 所在连接的外键检查：先读出并
+// 记住 foreign_key_checks 的当前值，再把它关闭，返回在这个版本结束之后把外键检查恢复成记住的值的函数。MySQL 的
+// 结构 SQL 版本逐条自动提交，u 的连接就是执行迁移语句的连接。没有这个声明的脚本返回不做事的函数。设置出错时
+// 按迁移锁丢失、调用方取消归类，其余情况写明步骤。
+func (r *migrationRun) declareForeignKeyChecks(u *unit, track Track, v Version) (func() error, error) {
+	if r.kind != dialect.MySQL || !v.Script.ForeignKeyChecksOff {
+		return func() error { return nil }, nil
+	}
+	step := fmt.Sprintf("执行%s 轨道的版本 %d（%s）之前按脚本的声明关闭外键检查", track, v.Number, v.Name)
+	var previous int64
+	if err := u.q.QueryRowContext(r.runCtx, "SELECT @@session.foreign_key_checks").Scan(&previous); err != nil {
+		if ended := r.stepEnded(step, err); ended != nil {
+			return nil, ended
+		}
+		return nil, fmt.Errorf("%s失败: %w", step, err)
+	}
+	if _, err := u.ex.ExecContext(r.runCtx, "SET SESSION foreign_key_checks = 0"); err != nil {
+		if ended := r.stepEnded(step, err); ended != nil {
+			return nil, ended
+		}
+		return nil, fmt.Errorf("%s失败: %w", step, err)
+	}
+	restore := fmt.Sprintf("SET SESSION foreign_key_checks = %d", previous)
+	return func() error { return r.restoreSetting("外键检查", restore) }, nil
+}
+
+// restoreSetting 在执行迁移语句的连接上执行复原设置的语句 statement，what 说明这项设置。连接已经关闭时设置随连接
+// 一起消失，不需要复原；复原不了时丢弃这条连接，不让带着没有复原的设置的连接回到连接池。
+func (r *migrationRun) restoreSetting(what, statement string) error {
+	_, err := r.work.ExecContext(context.Background(), statement)
+	switch {
+	case err == nil, errors.Is(err, sql.ErrConnDone), errors.Is(err, driver.ErrBadConn):
+		return nil
+	}
+	r.discardWork()
+	return fmt.Errorf("按脚本的声明改变的%s在版本结束之后没有恢复成执行之前的取值（%s）失败: %w", what, statement, err)
+}
+
 // applyGo 执行一个结构 Go 版本或者分批提交的数据版本：函数在提交单元之外拿到的句柄逐条自动提交，它经
 // Context 的 Batch 提交的每个单元在 Batch 返回时都已经提交。版本行在函数返回之后单独写入。
 func (r *migrationRun) applyGo(track Track, v Version, started time.Time) error {
@@ -695,7 +791,7 @@ func (r *migrationRun) applyDataTx(track Track, v Version, started time.Time) er
 		}
 	} else {
 		var err error
-		if u, err = r.beginTx(); err != nil {
+		if u, err = r.beginTx(false); err != nil {
 			return r.statementFailure(track, v, 0, "", err, "")
 		}
 	}
@@ -750,7 +846,12 @@ func (r *migrationRun) statementFailure(track Track, v Version, index int, text 
 		what := fmt.Sprintf("语句在 %s 的等锁上限之内没有拿到锁", r.opts.StatementWait)
 		switch r.kind {
 		case dialect.OpenGauss:
-			what = fmt.Sprintf("语句超过 %s 没有完成（可能被其它会话的锁挡住）", r.opts.StatementWait)
+			// 带语句时限声明的版本里，语句的时限是声明的值。
+			limit := r.opts.StatementWait
+			if v.Script != nil && v.Script.StatementTimeout > 0 {
+				limit = v.Script.StatementTimeout
+			}
+			what = fmt.Sprintf("语句超过 %s 没有完成（可能被其它会话的锁挡住）", limit)
 		case dialect.MySQL:
 			// 等元数据锁与等行锁到期的错误码相同，两个上限都写出来。
 			what = fmt.Sprintf("语句在等锁上限之内没有拿到锁（等元数据锁 %s，等行锁 %s）", r.opts.StatementWait, mysqlRowLockWait)

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"text/template"
 	"text/template/parse"
+	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/NookMux/NookMux/internal/store/dialect"
@@ -69,10 +71,24 @@ type Script struct {
 	Checksum string
 	// RollbackSafe 是脚本里 -- @rollback_safe 声明的值。
 	RollbackSafe bool
+	// Only 是 -- @only 声明的只对它执行这个脚本的数据库种类；没有声明时为 nil，对全部数据库执行。
+	Only []dialect.Kind
+	// StatementTimeout 是 -- @statement_timeout 声明的这个版本里每条语句的执行时限，只在 openGauss 上生效；没有声明
+	// 时为 0，语句受执行器设置的时限约束。
+	StatementTimeout time.Duration
+	// ForeignKeyChecksOff 表示脚本声明了 -- @foreign_key_checks off：执行这个脚本期间关闭执行迁移语句的连接上的
+	// 外键检查，只在 MySQL 上生效。
+	ForeignKeyChecksOff bool
 
 	// blocks 是按标记行切分出的语句块原文，templates 是各个语句块解析成的模板。
 	blocks    []string
 	templates []*template.Template
+}
+
+// appliesTo 报告这个脚本对 kind 这个数据库执行：声明了 -- @only 时只对列出的数据库种类执行，其余数据库不执行
+// 脚本、直接把这个版本记为已应用。
+func (s *Script) appliesTo(kind dialect.Kind) bool {
+	return s.Only == nil || slices.Contains(s.Only, kind)
 }
 
 // Statements 返回脚本里的语句块个数。
@@ -135,10 +151,11 @@ func splitScriptPath(p string) (string, string, string) {
 	return parts[0], parts[1], parts[2]
 }
 
-// LoadScripts 从 fsys 读取全部脚本并做加载时的核对：回车字符、文件名、rollback_safe 声明、按标记行
-// 切分、模板写法的白名单（按语法树核对，对全部版本执行），以及版本 2 起的语句块的可重复执行核对。读取之后
-// 为六个数据库种类各解析出实际执行的脚本序列（种类目录里没有的脚本取方言家族目录里的那一份），并核对同一个
-// 版本号在各个目录里的名称相同。任何一项不成立都返回错误，错误里写明脚本与位置。
+// LoadScripts 从 fsys 读取全部脚本并做加载时的核对：回车字符、文件名、文件头的声明、按标记行切分、模板写法的
+// 白名单（按语法树核对，对全部版本执行），以及版本 2 起的语句块的可重复执行核对与破坏性语句和 rollback_safe
+// 声明的核对。读取之后为六个数据库种类各解析出实际执行的脚本序列（种类目录里没有的脚本取方言家族目录里的那
+// 一份），并核对同一个版本号在各个目录里的名称相同，opengauss、kingbase 目录里的每个脚本在 postgres 目录里都有
+// 同一个版本的脚本且 rollback_safe 与 -- @only 的声明相同。任何一项不成立都返回错误，错误里写明脚本与位置。
 func LoadScripts(fsys fs.FS) (*Scripts, error) {
 	paths, err := listScriptFiles(fsys)
 	if err != nil {
@@ -194,12 +211,55 @@ func LoadScripts(fsys fs.FS) (*Scripts, error) {
 				names[s.Version] = s.Name
 			}
 		}
+		if err := checkFamilyOverrides(byDirTrack, track); err != nil {
+			return nil, err
+		}
 	}
 	return loaded, nil
 }
 
-// parseScript 读取并核对一个脚本文件。模板写法的白名单对全部版本核对；可重复执行的核对只对版本 2 起的脚本
-// 执行，版本 1 的语句保持启动迁移发出的原文。
+// checkFamilyOverrides 核对 opengauss、kingbase 目录里的脚本：它们是 postgres 目录里同一个版本的脚本在该数据库上的
+// 替代，postgres 目录里必须有同一个版本的脚本，两者声明的 rollback_safe 与 -- @only 相同。statement_timeout 的声明
+// 可以不同：它只在 openGauss 上生效。
+func checkFamilyOverrides(byDirTrack map[string][]*Script, track Track) error {
+	base := byDirTrack[kindDirs[dialect.PostgreSQL]+"/"+string(track)]
+	for _, dir := range []string{kindDirs[dialect.OpenGauss], kindDirs[dialect.Kingbase]} {
+		for _, s := range byDirTrack[dir+"/"+string(track)] {
+			var replaced *Script
+			for _, b := range base {
+				if b.Version == s.Version {
+					replaced = b
+				}
+			}
+			switch {
+			case replaced == nil:
+				return fmt.Errorf("脚本 %s 在 postgres 目录里没有同一个版本的脚本：opengauss、kingbase 目录里的脚本代替 postgres 目录里同一个版本的脚本，postgres 目录里必须先有它", s.Path)
+			case replaced.RollbackSafe != s.RollbackSafe:
+				return fmt.Errorf("脚本 %s 与它代替的脚本 %s 声明的 rollback_safe 不同（%v 与 %v）：同一个版本在三个数据库上实际生效的脚本必须做相同的声明", s.Path, replaced.Path, s.RollbackSafe, replaced.RollbackSafe)
+			case !sameKinds(replaced.Only, s.Only):
+				return fmt.Errorf("脚本 %s 与它代替的脚本 %s 声明的 -- @only 不同：同一个版本在三个数据库上实际生效的脚本必须对相同的数据库种类执行", s.Path, replaced.Path)
+			}
+		}
+	}
+	return nil
+}
+
+// sameKinds 报告两个数据库种类清单是否包含相同的种类（不计先后）。清单里的种类没有重复，长度相同时逐个核对。
+func sameKinds(a, b []dialect.Kind) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, kind := range a {
+		if !slices.Contains(b, kind) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseScript 读取并核对一个脚本文件。文件头的声明与模板写法的白名单对全部版本核对；可重复执行的核对与破坏性
+// 语句对 rollback_safe 声明的核对只对版本 2 起的脚本执行，版本 1 的语句保持启动迁移发出的原文。只有文件头的脚本
+// 没有语句，执行它时只写入版本行。
 func parseScript(fsys fs.FS, p string) (*Script, error) {
 	data, err := fs.ReadFile(fsys, p)
 	if err != nil {
@@ -225,13 +285,15 @@ func parseScript(fsys fs.FS, p string) (*Script, error) {
 	if err != nil {
 		return nil, err
 	}
-	script.RollbackSafe, err = parseScriptHeader(p, header)
+	decl, err := parseScriptHeader(p, header)
 	if err != nil {
 		return nil, err
 	}
-	if len(blocks) == 0 {
-		return nil, fmt.Errorf("脚本 %s 没有语句块：每条语句以单独一行的 -- @statement 开始", p)
+	if err := decl.check(p, script); err != nil {
+		return nil, err
 	}
+	script.RollbackSafe = decl.rollbackSafe == RollbackSafeYes
+	script.Only, script.StatementTimeout, script.ForeignKeyChecksOff = decl.only, decl.statementTimeout, decl.foreignKeyChecksOff
 	script.blocks = blocks
 	script.templates = make([]*template.Template, len(blocks))
 	for i, block := range blocks {
@@ -250,9 +312,17 @@ func parseScript(fsys fs.FS, p string) (*Script, error) {
 		}
 	}
 	if number >= 2 {
+		var statements []checkedStatement
 		for i, tpl := range script.templates {
-			if err := checkStatementBlock(tpl, dir); err != nil {
+			found, err := checkBlock(tpl, dir)
+			if err != nil {
 				return nil, fmt.Errorf("脚本 %s 的第 %d 个语句块：%v", p, i+1, err)
+			}
+			statements = append(statements, found...)
+		}
+		if len(statements) > 0 {
+			if err := checkRollbackSafeDeclaration(script, statements); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -298,46 +368,147 @@ func splitScript(text string, p string) (header []string, blocks []string, err e
 	return header, blocks, nil
 }
 
-// parseScriptHeader 核对脚本第一个标记行之前的文本：只允许空行、行注释与 -- @rollback_safe 声明，并且
-// rollback_safe 必须恰好声明一次。行注释的写法与语句块里的相同，由 dashCommentTouchesText 在裁剪空白之前的行上
-// 判断（与语句块里的判断完全一致）：-- 的后面是空白（空格、制表符都算）或者行尾。
-func parseScriptHeader(p string, header []string) (bool, error) {
-	rollbackSafe := RollbackSafeUnset
+// scriptDeclarations 是脚本文件头里的声明。
+type scriptDeclarations struct {
+	// rollbackSafe 是 -- @rollback_safe 的取值。
+	rollbackSafe RollbackSafe
+	// only 是 -- @only 列出的数据库种类；没有声明时为 nil。
+	only []dialect.Kind
+	// statementTimeout 是 -- @statement_timeout 的取值；没有声明时为 0。
+	statementTimeout time.Duration
+	// foreignKeyChecksOff 表示声明了 -- @foreign_key_checks off。
+	foreignKeyChecksOff bool
+}
+
+// declarationNames 是文件头里可以声明的四项。
+var declarationNames = []string{"@rollback_safe", "@only", "@statement_timeout", "@foreign_key_checks"}
+
+// maxStatementTimeout 是 -- @statement_timeout 可以声明的最大时限。
+const maxStatementTimeout = 60 * time.Minute
+
+// parseScriptHeader 核对脚本第一个标记行之前的文本：只允许空行、行注释与四项声明（-- @rollback_safe、-- @only、
+// -- @statement_timeout、-- @foreign_key_checks），每一项最多声明一次，rollback_safe 必须声明一次，取值由各自的
+// 解析函数核对。行注释的写法与语句块里的相同，由 dashCommentTouchesText 在裁剪空白之前的行上判断（与语句块里的
+// 判断完全一致）：-- 的后面是空白（空格、制表符都算）或者行尾。
+func parseScriptHeader(p string, header []string) (scriptDeclarations, error) {
+	var decl scriptDeclarations
+	seen := map[string]bool{}
 	for _, line := range header {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
 		if !strings.HasPrefix(trimmed, "--") {
-			return false, fmt.Errorf("脚本 %s 的第一个标记行之前只能有注释与声明，这里是 %q", p, trimmed)
+			return decl, fmt.Errorf("脚本 %s 的第一个标记行之前只能有注释与声明，这里是 %q", p, trimmed)
 		}
 		if dashCommentTouchesText(line, strings.Index(line, "--")) {
-			return false, fmt.Errorf("脚本 %s 的第一个标记行之前的注释 %q：%w", p, trimmed, errDashComment)
+			return decl, fmt.Errorf("脚本 %s 的第一个标记行之前的注释 %q：%w", p, trimmed, errDashComment)
 		}
 		body := strings.TrimSpace(strings.TrimPrefix(trimmed, "--"))
 		if !strings.HasPrefix(body, "@") {
 			continue
 		}
-		fields := strings.Fields(body)
-		if len(fields) != 2 || fields[0] != "@rollback_safe" {
-			return false, fmt.Errorf("脚本 %s 的声明 %q 无法识别：只认识 -- @rollback_safe true 与 -- @rollback_safe false", p, trimmed)
+		// 声明的名字与取值之间隔着空白：空格、制表符都可以，取值前后的空白不算取值的一部分。
+		name, value := body, ""
+		if at := strings.IndexFunc(body, unicode.IsSpace); at >= 0 {
+			name, value = body[:at], strings.TrimSpace(body[at:])
 		}
-		if rollbackSafe != RollbackSafeUnset {
-			return false, fmt.Errorf("脚本 %s 重复声明了 rollback_safe", p)
+		if !slices.Contains(declarationNames, name) {
+			return decl, fmt.Errorf("脚本 %s 的声明 %q 无法识别：文件头只认识 -- @rollback_safe、-- @only、-- @statement_timeout 与 -- @foreign_key_checks", p, trimmed)
 		}
-		switch fields[1] {
-		case "true":
-			rollbackSafe = RollbackSafeYes
-		case "false":
-			rollbackSafe = RollbackSafeNo
-		default:
-			return false, fmt.Errorf("脚本 %s 的 rollback_safe 声明 %q 无法识别：取 true 或 false", p, fields[1])
+		if seen[name] {
+			return decl, fmt.Errorf("脚本 %s 重复声明了 %s", p, name[1:])
+		}
+		seen[name] = true
+		var err error
+		switch name {
+		case "@rollback_safe":
+			err = parseRollbackSafe(p, trimmed, value, &decl)
+		case "@only":
+			err = parseOnly(p, trimmed, value, &decl)
+		case "@statement_timeout":
+			err = parseStatementTimeout(p, trimmed, value, &decl)
+		case "@foreign_key_checks":
+			err = parseForeignKeyChecks(p, trimmed, value, &decl)
+		}
+		if err != nil {
+			return decl, err
 		}
 	}
-	if rollbackSafe == RollbackSafeUnset {
-		return false, fmt.Errorf("脚本 %s 没有声明 rollback_safe：在第一个标记行之前写一行 -- @rollback_safe true 或 -- @rollback_safe false", p)
+	if !seen["@rollback_safe"] {
+		return decl, fmt.Errorf("脚本 %s 没有声明 rollback_safe：在第一个标记行之前写一行 -- @rollback_safe true 或 -- @rollback_safe false", p)
 	}
-	return rollbackSafe == RollbackSafeYes, nil
+	return decl, nil
+}
+
+// parseRollbackSafe 读出 -- @rollback_safe 的取值：true 或 false。
+func parseRollbackSafe(p, line, value string, decl *scriptDeclarations) error {
+	switch value {
+	case "true":
+		decl.rollbackSafe = RollbackSafeYes
+	case "false":
+		decl.rollbackSafe = RollbackSafeNo
+	default:
+		return fmt.Errorf("脚本 %s 的 rollback_safe 声明 %q 无法识别：取 true 或 false", p, line)
+	}
+	return nil
+}
+
+// parseOnly 读出 -- @only 的取值：一个或几个数据库种类，用逗号分隔，种类取六个脚本目录的名字。
+func parseOnly(p, line, value string, decl *scriptDeclarations) error {
+	invalid := fmt.Errorf("脚本 %s 的 -- @only 声明 %q 无法识别：写出一个或几个数据库种类，用逗号分隔，种类取 postgres、opengauss、kingbase、mysql、sqlite、dameng", p, line)
+	if value == "" {
+		return invalid
+	}
+	for _, item := range strings.Split(value, ",") {
+		kind, known := dirKinds[strings.TrimSpace(item)]
+		if !known || slices.Contains(decl.only, kind) {
+			return invalid
+		}
+		decl.only = append(decl.only, kind)
+	}
+	return nil
+}
+
+// parseStatementTimeout 读出 -- @statement_timeout 的取值：用 Go 的写法给出的时长（例如 30m），不超过
+// maxStatementTimeout。
+func parseStatementTimeout(p, line, value string, decl *scriptDeclarations) error {
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration <= 0 {
+		return fmt.Errorf("脚本 %s 的 statement_timeout 声明 %q 无法识别：时长用 Go 的写法，例如 30m", p, line)
+	}
+	if duration > maxStatementTimeout {
+		return fmt.Errorf("脚本 %s 的 statement_timeout 声明 %q 超过上限 %s", p, line, maxStatementTimeout)
+	}
+	decl.statementTimeout = duration
+	return nil
+}
+
+// parseForeignKeyChecks 读出 -- @foreign_key_checks 的取值：只有 off。
+func parseForeignKeyChecks(p, line, value string, decl *scriptDeclarations) error {
+	if value != "off" {
+		return fmt.Errorf("脚本 %s 的 foreign_key_checks 声明 %q 无法识别：只认识 -- @foreign_key_checks off", p, line)
+	}
+	decl.foreignKeyChecksOff = true
+	return nil
+}
+
+// check 核对声明之间以及声明与脚本身份的关系：statement_timeout 与 foreign_key_checks 只允许出现在声明为
+// rollback_safe false 的脚本里。statement_timeout 的唯一例外是 opengauss 目录里主库轨道版本 8 的 add_structure：
+// 它新建的索引在行数多的存量库上会超过默认的语句时限，而它的语句都处在守卫之内或带 IF NOT EXISTS，中断之后
+// 重新执行时跳过已经生效的部分。
+func (d scriptDeclarations) check(p string, s *Script) error {
+	if d.rollbackSafe == RollbackSafeNo {
+		return nil
+	}
+	exception := s.Dir == kindDirs[dialect.OpenGauss] && s.Track == TrackMain && s.Version == 8 && s.Name == "add_structure"
+	switch {
+	case d.statementTimeout > 0 && !exception:
+		return fmt.Errorf("脚本 %s 声明了 -- @rollback_safe true，又声明了 -- @statement_timeout：放宽语句时限只用于不向后兼容的脚本，它必须声明 -- @rollback_safe false（主库轨道版本 8 add_structure 在 opengauss 目录里的脚本除外）", p)
+	case d.foreignKeyChecksOff:
+		return fmt.Errorf("脚本 %s 声明了 -- @rollback_safe true，又声明了 -- @foreign_key_checks off：关闭外键检查只用于不向后兼容的脚本，它必须声明 -- @rollback_safe false", p)
+	}
+	return nil
 }
 
 // checkBlockActions 按语句块的原文核对每一处模板写法：只能是 if、else 与 end。语句正文里出现两个左花括号
@@ -358,19 +529,26 @@ func checkBlockActions(block string) error {
 		action = strings.TrimSpace(strings.TrimPrefix(action, "-"))
 		action = strings.TrimSpace(strings.TrimSuffix(action, "-"))
 		if action != "end" && action != "else" && !strings.HasPrefix(action, "if ") && !strings.HasPrefix(action, "else if ") {
-			return fmt.Errorf("模板写法 %q 不被允许：语句块里只能用 if、else、end 与守卫函数 hasTable、hasColumn、hasIndex、columnType", preview(block[start:end+2]))
+			return fmt.Errorf("模板写法 %q 不被允许：语句块里只能用 if、else、end 与守卫函数 %s", preview(block[start:end+2]), guardFuncNames)
 		}
 		i = end + 2
 	}
 }
 
+// guardFuncNames 是十个守卫函数的名字，用在错误信息里。
+const guardFuncNames = "hasTable、hasColumn、hasIndex、columnType、hasConstraint、columnNullable、columnDefault、columnCollation、primaryKeyName、hasSequence"
+
 // guardCond 是包住一段语句的一个守卫条件。
 type guardCond struct {
-	// fn 是守卫函数的名字：hasTable、hasColumn、hasIndex 或 columnType。
+	// fn 是守卫函数的名字：hasTable、hasColumn、hasIndex、hasConstraint、columnNullable、hasSequence 之一，或者
+	// eq、ne 比较里的 columnType、columnDefault、columnCollation、primaryKeyName。
 	fn string
-	// args 是守卫函数的实参：表名，以及列名或索引名。
+	// args 是守卫函数的实参：表名，以及列名、索引名或约束名；hasSequence 只有序列名，primaryKeyName 与 hasTable
+	// 只有表名。
 	args []string
-	// negated 表示条件取反：not 形式，或者语句处在 if 的 else 分支里。
+	// literal 是 eq、ne 比较另一侧的字符串字面量，其余条件上为空串。
+	literal string
+	// negated 表示条件取反：not 形式、ne 比较，或者语句处在 if 的 else 分支里。
 	negated bool
 }
 
@@ -380,7 +558,8 @@ type branchStep struct {
 	inElse bool
 }
 
-// textPiece 是语句块模板里的一段文本：conds 是包住它的守卫条件（由外到内），branch 是包住它的分支（由外到内）。
+// textPiece 是语句块模板里的一段文本：conds 是包住它的守卫条件（由外到内，用 and 连接的条件拆成几个条件），branch
+// 是包住它的分支（由外到内）。
 type textPiece struct {
 	text   string
 	conds  []guardCond
@@ -402,9 +581,11 @@ func exclusiveBranches(a, b []branchStep) bool {
 	return false
 }
 
-// inspectBlock 按模板的语法树核对一个语句块，并取出其中的全部文本节点：只允许 if、else、end 与四个
-// 守卫函数，if 的条件必须是 hasTable、hasColumn、hasIndex 的调用（可以带 not）、columnType 与字符串
-// 字面量的相等或不等比较（可以带 not），实参都必须是字符串字面量；条件外面可以带括号。
+// inspectBlock 按模板的语法树核对一个语句块，并取出其中的全部文本节点：只允许 if、else、end 与十个守卫函数。if 的
+// 条件是下面三种写法之一，外面可以带括号、带 not：hasTable、hasColumn、hasIndex、hasConstraint、columnNullable、
+// hasSequence 的调用；columnType、columnDefault、columnCollation、primaryKeyName 与字符串字面量的相等或不等比较；
+// 用 and 连接的两个以上这样的条件（见 parseGuardConds）。实参都必须是字符串字面量。and 连接的条件只能用在没有
+// else 分支的 if 上：else 分支里的语句在 and 的任何一个条件不成立时执行，不能按逐个条件核对方向。
 func inspectBlock(tpl *template.Template) ([]textPiece, error) {
 	if tpl.Tree == nil || tpl.Tree.Root == nil {
 		return nil, nil
@@ -420,23 +601,29 @@ func inspectBlock(tpl *template.Template) ([]textPiece, error) {
 			case *parse.TextNode:
 				pieces = append(pieces, textPiece{text: string(n.Text), conds: conds, branch: branch})
 			case *parse.IfNode:
-				cond, err := parseGuardCond(n.Pipe)
+				conditions, err := parseGuardConds(n.Pipe)
 				if err != nil {
 					return fmt.Errorf("位于语句块第 %d 个字符的 if 条件：%v", int(n.Pipe.Position()), err)
 				}
+				if len(conditions) > 1 && n.ElseList != nil {
+					return fmt.Errorf("位于语句块第 %d 个字符的 if 条件：用 and 连接的条件只能用在没有 else 分支的 if 上", int(n.Pipe.Position()))
+				}
 				then := append(slices.Clip(branch), branchStep{node: n})
-				inner := append(slices.Clip(conds), cond)
-				if err := walk(n.List, inner, then); err != nil {
+				if err := walk(n.List, append(slices.Clip(conds), conditions...), then); err != nil {
 					return err
 				}
 				// else 分支里的语句在条件不成立时执行：同一个守卫条件对它是取反的。
-				cond.negated = !cond.negated
+				inner := make([]guardCond, len(conditions))
+				for i, cond := range conditions {
+					cond.negated = !cond.negated
+					inner[i] = cond
+				}
 				els := append(slices.Clip(branch), branchStep{node: n, inElse: true})
-				if err := walk(n.ElseList, append(slices.Clip(conds), cond), els); err != nil {
+				if err := walk(n.ElseList, append(slices.Clip(conds), inner...), els); err != nil {
 					return err
 				}
 			default:
-				return fmt.Errorf("位于语句块第 %d 个字符的模板写法 %v 只允许 if、else、end 与守卫函数 hasTable、hasColumn、hasIndex、columnType", int(node.Position()), describeNode(node))
+				return fmt.Errorf("位于语句块第 %d 个字符的模板写法 %v 只允许 if、else、end 与守卫函数 %s", int(node.Position()), describeNode(node), guardFuncNames)
 			}
 		}
 		return nil
@@ -475,24 +662,37 @@ func describeNode(node parse.Node) string {
 	}
 }
 
-// parseGuardCond 把 if 的条件归约为一个守卫条件。
-func parseGuardCond(pipe *parse.PipeNode) (guardCond, error) {
-	invalid := fmt.Errorf("条件只能是 hasTable、hasColumn、hasIndex 的调用（可以带 not），或者 columnType 与字符串字面量的 eq、ne 比较（可以带 not）")
+// guardFuncArity 给出直接作条件使用的六个守卫函数的实参个数。
+var guardFuncArity = map[string]int{
+	"hasTable": 1, "hasColumn": 2, "hasIndex": 2, "hasConstraint": 2, "columnNullable": 2, "hasSequence": 1,
+}
+
+// valueGuardArity 给出只能出现在 eq、ne 比较里的四个守卫函数的实参个数。
+var valueGuardArity = map[string]int{
+	"columnType": 2, "columnDefault": 2, "columnCollation": 2, "primaryKeyName": 1,
+}
+
+// errInvalidCondition 是 if 的条件不是加载核对认识的写法时的错误。
+var errInvalidCondition = errors.New("条件只能是 hasTable、hasColumn、hasIndex、hasConstraint、columnNullable、hasSequence 的调用，columnType、columnDefault、columnCollation、primaryKeyName 与字符串字面量的 eq、ne 比较，以及用 and 连接的两个以上这样的条件；每一种都可以带 not，外面可以带括号")
+
+// parseGuardConds 把 if 的条件归约为一个或几个守卫条件：and 连接的条件拆成它连接的各个条件，它们必须同时成立。
+func parseGuardConds(pipe *parse.PipeNode) ([]guardCond, error) {
 	if len(pipe.Decl) > 0 || pipe.IsAssign || len(pipe.Cmds) != 1 {
-		return guardCond{}, invalid
+		return nil, errInvalidCondition
 	}
 	args := pipe.Cmds[0].Args
 	if len(args) == 0 {
-		return guardCond{}, invalid
+		return nil, errInvalidCondition
 	}
 	// 条件外面带的括号不改变条件：括号里的条件按同样的规则核对。
 	if inner, ok := args[0].(*parse.PipeNode); ok && len(args) == 1 {
-		return parseGuardCond(inner)
+		return parseGuardConds(inner)
 	}
 	head, ok := args[0].(*parse.IdentifierNode)
 	if !ok {
-		return guardCond{}, invalid
+		return nil, errInvalidCondition
 	}
+	// literalArgs 读出函数从 from 起的 count 个字符串字面量实参。
 	literalArgs := func(from, count int) ([]string, error) {
 		if len(args) != from+count {
 			return nil, fmt.Errorf("%s 需要 %d 个字符串字面量实参", head.Ident, count)
@@ -507,84 +707,112 @@ func parseGuardCond(pipe *parse.PipeNode) (guardCond, error) {
 		}
 		return values, nil
 	}
-	switch head.Ident {
-	case "columnType":
-		return guardCond{}, errors.New("columnType 返回列的类型名，只能出现在与字符串字面量的 eq、ne 比较里")
-	case "hasTable", "hasColumn", "hasIndex":
-		count := 2
-		if head.Ident == "hasTable" {
-			count = 1
+	switch {
+	case head.Ident == "and":
+		if len(args) < 3 {
+			return nil, errors.New("and 至少连接两个条件")
 		}
-		values, err := literalArgs(1, count)
-		if err != nil {
-			return guardCond{}, err
+		var conds []guardCond
+		for _, arg := range args[1:] {
+			inner, ok := arg.(*parse.PipeNode)
+			if !ok {
+				return nil, errInvalidCondition
+			}
+			part, err := parseGuardConds(inner)
+			if err != nil {
+				return nil, err
+			}
+			conds = append(conds, part...)
 		}
-		return guardCond{fn: head.Ident, args: values}, nil
-	case "not":
+		return conds, nil
+	case head.Ident == "not":
 		if len(args) != 2 {
-			return guardCond{}, invalid
+			return nil, errInvalidCondition
 		}
 		inner, ok := args[1].(*parse.PipeNode)
 		if !ok {
-			return guardCond{}, invalid
+			return nil, errInvalidCondition
 		}
-		cond, err := parseGuardCond(inner)
-		cond.negated = !cond.negated
-		return cond, err
-	case "eq", "ne":
+		conds, err := parseGuardConds(inner)
+		if err != nil {
+			return nil, err
+		}
+		if len(conds) != 1 {
+			return nil, errors.New("not 只能加在一个条件上，不能加在 and 连接的条件上")
+		}
+		conds[0].negated = !conds[0].negated
+		return conds, nil
+	case head.Ident == "eq" || head.Ident == "ne":
 		if len(args) != 3 {
-			return guardCond{}, invalid
+			return nil, errInvalidCondition
 		}
 		var call *parse.PipeNode
-		literals := 0
+		var literal *parse.StringNode
 		for _, arg := range args[1:] {
 			switch a := arg.(type) {
 			case *parse.PipeNode:
 				call = a
 			case *parse.StringNode:
-				if _, err := stringLiteral(a); err != nil {
-					return guardCond{}, fmt.Errorf("%s 的实参：%v", head.Ident, err)
-				}
-				literals++
+				literal = a
 			default:
-				return guardCond{}, invalid
+				return nil, errInvalidCondition
 			}
 		}
-		if call == nil || literals != 1 {
-			return guardCond{}, invalid
+		if call == nil || literal == nil {
+			return nil, errInvalidCondition
 		}
-		cond, err := parseColumnTypeCall(call)
+		cond, err := parseValueGuardCall(call)
 		if err != nil {
-			return guardCond{}, err
+			return nil, err
 		}
 		// ne 比较等价于对 eq 取反。
+		cond.literal = literal.Text
 		cond.negated = head.Ident == "ne"
-		return cond, nil
+		return []guardCond{cond}, nil
+	case guardFuncArity[head.Ident] > 0:
+		values, err := literalArgs(1, guardFuncArity[head.Ident])
+		if err != nil {
+			return nil, err
+		}
+		return []guardCond{{fn: head.Ident, args: values}}, nil
+	case valueGuardArity[head.Ident] > 0:
+		return nil, fmt.Errorf("%s 返回%s，只能出现在与字符串字面量的 eq、ne 比较里", head.Ident, valueGuardReturns[head.Ident])
 	}
-	return guardCond{}, invalid
+	return nil, errInvalidCondition
 }
 
-// parseColumnTypeCall 解析 eq、ne 比较里的 columnType 调用：它只带两个字符串字面量实参。
-func parseColumnTypeCall(pipe *parse.PipeNode) (guardCond, error) {
-	invalid := errors.New("eq、ne 的一侧只能是 columnType 的调用，另一侧是字符串字面量")
+// valueGuardReturns 给出只能出现在比较里的四个守卫函数各自返回什么，用于错误信息。
+var valueGuardReturns = map[string]string{
+	"columnType": "列的类型名", "columnDefault": "列的默认值", "columnCollation": "列的排序规则", "primaryKeyName": "表的主键约束名",
+}
+
+// errValueGuardSide 表示 eq、ne 比较里守卫函数一侧不是四个只出现在比较里的守卫函数的调用。
+var errValueGuardSide = errors.New("eq、ne 的一侧只能是 columnType、columnDefault、columnCollation、primaryKeyName 的调用，另一侧是字符串字面量")
+
+// parseValueGuardCall 解析 eq、ne 比较里守卫函数一侧的调用：它是 columnType、columnDefault、columnCollation、
+// primaryKeyName 之一的调用，实参都是字符串字面量。
+func parseValueGuardCall(pipe *parse.PipeNode) (guardCond, error) {
 	if len(pipe.Decl) > 0 || pipe.IsAssign || len(pipe.Cmds) != 1 {
-		return guardCond{}, invalid
+		return guardCond{}, errValueGuardSide
 	}
 	args := pipe.Cmds[0].Args
-	if len(args) != 3 {
-		return guardCond{}, invalid
+	if len(args) == 0 {
+		return guardCond{}, errValueGuardSide
 	}
 	head, ok := args[0].(*parse.IdentifierNode)
-	if !ok || head.Ident != "columnType" {
-		return guardCond{}, invalid
+	if !ok || valueGuardArity[head.Ident] == 0 {
+		return guardCond{}, errValueGuardSide
 	}
-	values := make([]string, 2)
+	if len(args) != 1+valueGuardArity[head.Ident] {
+		return guardCond{}, fmt.Errorf("%s 需要 %d 个字符串字面量实参", head.Ident, valueGuardArity[head.Ident])
+	}
+	values := make([]string, valueGuardArity[head.Ident])
 	for i, arg := range args[1:] {
-		lit, ok := arg.(*parse.StringNode)
-		if !ok {
-			return guardCond{}, fmt.Errorf("columnType 的第 %d 个实参：%v", i+1, errNotStringLiteral)
+		value, err := stringLiteral(arg)
+		if err != nil {
+			return guardCond{}, fmt.Errorf("%s 的第 %d 个实参：%v", head.Ident, i+1, err)
 		}
-		values[i] = lit.Text
+		values[i] = value
 	}
 	return guardCond{fn: head.Ident, args: values}, nil
 }

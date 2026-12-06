@@ -1341,8 +1341,8 @@ func sqliteLockOptions() Options {
 }
 
 // TestSQLiteLockStepsCancelledByCaller 是 SQLite 上取写锁之前的步骤被调用方取消：取出持有写锁的连接、读取或者设置
-// busy_timeout 的语句被打断时，报错按调用方取消归类，写明被取消的步骤，包装上下文的错误，不是 ErrLockHeld；这些步骤
-// 出错之后复原 busy_timeout 与归还连接不带已经结束的上下文执行。等写锁的语句不随调用方结束上下文中断，见
+// busy_timeout 与 foreign_keys 的语句被打断时，报错按调用方取消归类，写明被取消的步骤，包装上下文的错误，不是
+// ErrLockHeld；这些步骤出错之后复原连接上的设置与归还连接不带已经结束的上下文执行。等写锁的语句不随调用方结束上下文中断，见
 // TestSQLiteLockWaitOutlastsCallerEnd。
 func TestSQLiteLockStepsCancelledByCaller(t *testing.T) {
 	for _, end := range callerEnds {
@@ -1357,12 +1357,15 @@ func TestSQLiteLockStepsCancelledByCaller(t *testing.T) {
 		name, blocked, step string
 	}{
 		{"读取 busy_timeout", "PRAGMA busy_timeout", "读取 SQLite 连接的 busy_timeout"},
+		{"读取 foreign_keys", "PRAGMA foreign_keys", "读取 SQLite 连接的 foreign_keys"},
 		{"设置 busy_timeout", "PRAGMA busy_timeout = ", "设置 SQLite 连接的 busy_timeout"},
+		{"设置 foreign_keys", "PRAGMA foreign_keys = OFF", "设置 SQLite 连接的 foreign_keys"},
 	} {
 		for _, end := range callerEnds {
 			t.Run(c.name+"，"+end.name, func(t *testing.T) {
 				d := &lockScriptDriver{entered: make(chan struct{}, 1), blockOn: c.blocked, blockErr: errors.New("模拟的打断")}
 				d.setAnswer("PRAGMA busy_timeout", int64(0))
+				d.setAnswer("PRAGMA foreign_keys", int64(0))
 				pool := scriptedLockPool(t, d)
 				target := dbstore.NewHandle(&gorm.DB{Config: &gorm.Config{ConnPool: pool}}, dialect.SQLite)
 				ctx, endCaller := end.start()

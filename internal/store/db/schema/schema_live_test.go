@@ -225,7 +225,7 @@ func freshRows(kind dialect.Kind) []string {
 	return []string{
 		"log:1:sample_init:" + safeText(kind, true),
 		"main:1:sample_init:" + safeText(kind, true),
-		"main:2:sample_guarded:" + safeText(kind, kind == dialect.SQLite),
+		"main:2:sample_guarded:" + safeText(kind, false),
 	}
 }
 
@@ -236,7 +236,7 @@ func legacyRows(kind dialect.Kind) []string {
 		"log:1:sample_init:" + safeText(kind, true),
 		"main:0:baseline:" + safeText(kind, true),
 		"main:1:sample_init:" + safeText(kind, true),
-		"main:2:sample_guarded:" + safeText(kind, kind == dialect.SQLite),
+		"main:2:sample_guarded:" + safeText(kind, false),
 	}
 }
 

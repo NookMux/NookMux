@@ -156,10 +156,10 @@ var wantSent = squashed([]string{
 var wantChangeOnly = wantSent[3:]
 
 // wantFreshRows 是全新的同库执行之后的版本行。
-var wantFreshRows = []string{"log:1:sample_init:1", "main:1:sample_init:1", "main:2:sample_guarded:1"}
+var wantFreshRows = []string{"log:1:sample_init:1", "main:1:sample_init:1", "main:2:sample_guarded:0"}
 
 // wantLegacyRows 是存量库执行之后的版本行。
-var wantLegacyRows = []string{"log:0:baseline:1", "log:1:sample_init:1", "main:0:baseline:1", "main:1:sample_init:1", "main:2:sample_guarded:1"}
+var wantLegacyRows = []string{"log:0:baseline:1", "log:1:sample_init:1", "main:0:baseline:1", "main:1:sample_init:1", "main:2:sample_guarded:0"}
 
 // TestRunFreshSameDatabase 是全新的同库：两条轨道从版本 1 起执行，主库轨道的版本 1 建出日志表之后，
 // 日志库轨道的版本 1 不执行、直接记为已应用，每个版本执行完成之后才有它的版本行。
@@ -444,7 +444,7 @@ func TestRunUsesLegacyMarkers(t *testing.T) {
 		{Track: TrackMain, Number: 4, Name: "backfill", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes, LegacyMarker: "data_migration.backfill", Run: insertToken(1)},
 		{Track: TrackMain, Number: 5, Name: "tidy", Kind: KindDataTx, RollbackSafe: RollbackSafeNo, Run: insertToken(2)},
 	}
-	fresh := []string{"log:1:sample_init:1", "main:1:sample_init:1", "main:2:sample_guarded:1", "main:3:reconcile:1", "main:4:backfill:1", "main:5:tidy:0"}
+	fresh := []string{"log:1:sample_init:1", "main:1:sample_init:1", "main:2:sample_guarded:0", "main:3:reconcile:1", "main:4:backfill:1", "main:5:tidy:0"}
 	cases := []struct {
 		name          string
 		legacy        bool
@@ -457,11 +457,11 @@ func TestRunUsesLegacyMarkers(t *testing.T) {
 	}{
 		{"全新的库", false, nil, fresh, []string{"1", "2"}, false, ""},
 		{"存量库、旧标记已经存在", true, []string{"data_migration.other", "data_migration.backfill"},
-			[]string{"log:0:baseline:1", "log:1:sample_init:1", "main:0:baseline:1", "main:1:sample_init:1", "main:2:sample_guarded:1", "main:3:reconcile:1", "main:4:backfill:1", "main:5:tidy:0"},
+			[]string{"log:0:baseline:1", "log:1:sample_init:1", "main:0:baseline:1", "main:1:sample_init:1", "main:2:sample_guarded:0", "main:3:reconcile:1", "main:4:backfill:1", "main:5:tidy:0"},
 			[]string{"2"}, true,
 			"存量库里的旧标记 data_migration.other 没有对应的数据版本：它不参与映射，标记行留在 options 表里，不做处理"},
 		{"存量库、没有旧标记", true, nil,
-			[]string{"log:0:baseline:1", "log:1:sample_init:1", "main:0:baseline:1", "main:1:sample_init:1", "main:2:sample_guarded:1", "main:3:reconcile:1", "main:4:backfill:1", "main:5:tidy:0"},
+			[]string{"log:0:baseline:1", "log:1:sample_init:1", "main:0:baseline:1", "main:1:sample_init:1", "main:2:sample_guarded:0", "main:3:reconcile:1", "main:4:backfill:1", "main:5:tidy:0"},
 			[]string{"1", "2"}, true, ""},
 	}
 	for _, c := range cases {
@@ -669,7 +669,7 @@ func TestGoMigrationMainDB(t *testing.T) {
 		if got, want := ids, []string{"1"}; !slices.Equal(got, want) {
 			t.Errorf("日志库轨道的迁移经 MainDB 读到的 sample_tokens 的行 = %v, want %v", got, want)
 		}
-		wantRows := []string{"log:1:sample_init:1", "log:2:read_main:1", "main:1:sample_init:1", "main:2:sample_guarded:1", "main:3:seed:1"}
+		wantRows := []string{"log:1:sample_init:1", "log:2:read_main:1", "main:1:sample_init:1", "main:2:sample_guarded:0", "main:3:seed:1"}
 		if got := appliedRows(t, handle); !slices.Equal(got, wantRows) {
 			t.Errorf("版本行 = %v, want %v", got, wantRows)
 		}
@@ -816,8 +816,8 @@ func TestRunRejectsTamperedScript(t *testing.T) {
 			}
 			plan := samplePlan(t)
 			if c.name == "脚本内容变了" {
-				// 同一个脚本只把 rollback_safe 的声明改掉：内容变了，校验和就对不上。
-				plan = planFrom(t, scriptsWith(t, guarded, strings.Replace(readSample(t, guarded), "-- @rollback_safe true", "-- @rollback_safe false", 1)))
+				// 同一个脚本多出一行注释：内容变了，校验和就对不上。
+				plan = planFrom(t, scriptsWith(t, guarded, readSample(t, guarded)+"-- 多出的一行注释\n"))
 			}
 			before := appliedRows(t, handle)
 			var re recorder

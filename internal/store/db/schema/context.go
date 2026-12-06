@@ -111,13 +111,15 @@ func (r *migrationRun) autocommitUnit() *unit {
 // 还没有发完，PostgreSQL 系的连接仍处在被终止的事务里，复原的语句随之失败。
 //
 // PostgreSQL 与金仓在事务里用 SET LOCAL lock_timeout 设置等锁上限，openGauss 没有 lock_timeout，用 SET LOCAL
-// statement_timeout（它同时也是每一条迁移语句的执行时限）；事务结束时设置随之失效。
-func (r *migrationRun) beginTx() (*unit, error) {
+// statement_timeout（它同时也是每一条迁移语句的执行时限）；事务结束时设置随之失效。relaxedTimeout 为 true 的
+// 事务属于 openGauss 上带 -- @statement_timeout 声明的版本：语句的时限是开始事务之前设到连接上的声明值
+// （见 declareStatementTimeout），事务里不再设置事务级的时限，否则它会盖住声明的值。
+func (r *migrationRun) beginTx(relaxedTimeout bool) (*unit, error) {
 	tx, err := r.work.BeginTx(context.Background(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("在执行迁移语句的连接上开始事务失败: %w", err)
 	}
-	if isPostgresFamily(r.kind) {
+	if isPostgresFamily(r.kind) && !relaxedTimeout {
 		setting := "lock_timeout"
 		if r.kind == dialect.OpenGauss {
 			setting = "statement_timeout"
@@ -218,7 +220,7 @@ func (c *migrationContext) Batch(fn func(Context) error) error {
 	}
 	defer c.run.inBatch.Store(false)
 	if c.tx == nil && c.run.kind != dialect.SQLite {
-		u, err := c.run.beginTx()
+		u, err := c.run.beginTx(false)
 		if err != nil {
 			return err
 		}

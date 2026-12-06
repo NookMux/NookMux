@@ -117,7 +117,7 @@ func TestTransactionsStartWithoutExecutorContext(t *testing.T) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &migrationRun{kind: dialect.MySQL, work: conn, runCtx: runCtx}
-	u, err := r.beginTx()
+	u, err := r.beginTx(false)
 	if err != nil {
 		t.Fatalf("开始提交单元的事务失败: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestFinishUnitAfterTransactionEnded(t *testing.T) {
 				t.Fatalf("取出连接失败: %v", err)
 			}
 			r := &migrationRun{kind: dialect.MySQL, work: conn}
-			u, err := r.beginTx()
+			u, err := r.beginTx(false)
 			if err != nil {
 				t.Fatalf("开始事务失败: %v", err)
 			}

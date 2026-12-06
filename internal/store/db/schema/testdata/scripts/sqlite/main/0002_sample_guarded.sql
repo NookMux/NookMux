@@ -1,4 +1,4 @@
--- @rollback_safe true
+-- @rollback_safe false
 
 -- 加列：SQLite 没有 ADD COLUMN IF NOT EXISTS 写法，守卫用否定形式。
 -- @statement

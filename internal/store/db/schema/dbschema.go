@@ -28,14 +28,25 @@
 //
 // # 脚本格式
 //
-// 脚本文件一律 LF 换行。第一个标记行之前只能有注释与声明，其中 -- @rollback_safe true 或
-// -- @rollback_safe false 声明这个版本应用之后，只认识更早版本的程序能否对这个库启动。每条语句以顶格、
-// 单独一行的 -- @statement 开始，到下一条标记或文件末尾结束；一条语句整体执行，不带末尾分号；行注释 --
-// 的后面必须跟空白（换行也算）或者到行尾。
+// 脚本文件一律 LF 换行。第一个标记行之前只能有注释与声明，每一种声明在一个脚本里最多写一行：
 //
-// 每个语句块是一个 Go 的 text/template，只允许 if、else、end 与四个守卫函数：hasTable、hasColumn、
-// hasIndex 与 columnType；条件可以带 not，外面可以带括号。守卫在每条语句执行之前求值，同一个脚本里前面的
-// 语句对后面的守卫可见：
+//	-- @rollback_safe true|false  这个版本应用之后，只认识更早版本的程序能否对这个库启动
+//	-- @only 种类,种类            只对列出的数据库种类执行这个脚本，其余数据库不执行、直接把这个版本记为已应用
+//	-- @statement_timeout 时长    这个版本里每条语句的执行时限，只在 openGauss 上生效，上限 60m
+//	-- @foreign_key_checks off    执行这个脚本期间关闭执行迁移语句的连接上的外键检查，只在 MySQL 上生效
+//
+// statement_timeout 与 foreign_key_checks 只允许出现在声明 rollback_safe false 的脚本里，statement_timeout
+// 唯一的例外是 opengauss 目录里主库轨道版本 8 的脚本。脚本含破坏性语句（删表、改表名、改列名、改列类型、改列
+// 定义、删列、删索引、加非空、加去默认值、加删约束、改主键约束名、改序列名，以及多子句 ALTER TABLE、搬运
+// 数据与保留自增计数）时必须声明 rollback_safe false，声明 false 的脚本必须含破坏性语句；只有文件头的脚本不做
+// 这项核对。每条语句以顶格、单独一行的 -- @statement 开始，到下一条标记或文件末尾结束；一条语句整体执行，不带
+// 末尾分号；行注释 -- 的后面必须跟空白（换行也算）或者到行尾。
+//
+// 每个语句块是一个 Go 的 text/template，只允许 if、else、end 与十个守卫函数：hasTable、hasColumn、hasIndex、
+// hasConstraint、columnNullable、hasSequence 的调用直接作条件，columnType、columnDefault、columnCollation、
+// primaryKeyName 与字符串字面量作 eq、ne 比较；条件可以带 not，外面可以带括号，也可以用 and 把两个以上的条件
+// 连起来（只能用在没有 else 分支的 if 上）。守卫在每条语句执行之前求值，同一个脚本里前面的语句对后面的守卫
+// 可见：
 //
 //	-- @statement
 //	{{- if not (hasColumn "tokens" "expired_reason")}}
@@ -43,14 +54,18 @@
 //	{{- end }}
 //
 // 版本 2 起的每个语句块都必须可以重复执行，并且渲染之后只有一条语句：语句带有 IF NOT EXISTS 或 IF EXISTS，
-// 或者整条语句处在守卫之内；语句块里写出两条语句时，它们只能分别处在同一个 if 的两个分支里。加载核对只
-// 认识建表、删表、加列、删列、改列类型、建索引、删索引这几种语句，一条语句只带一个子句；建索引语句可以在
-// 表名后面用 USING 指定访问方法（PostgreSQL 系的 gin、gist、brin 等）。语句的对象之后可以跟属于这条语句的
-// 内容（表选项、ON COMMIT 子句、CASCADE、部分索引的 WHERE、列的类型与默认值），但不得再出现以 CREATE、ALTER
-// 或 DROP 开始的另一条语句。
-// 处在守卫之内的语句，守卫必须判断它操作的对象，方向与语句一致：加列、建索引、建表用否定形式，删列、
-// 删索引、删表用肯定形式，改列类型用 columnType 比较。mysql 目录里的 ALTER、CREATE INDEX、DROP INDEX
-// 语句必须处在守卫之内。
+// 或者整条语句处在守卫之内；语句块里写出两条语句时，它们只能分别处在同一个 if 的两个分支里。加载核对认识的
+// 语句：建表、删表、改表名；加列、删列、改列名、改列类型、改列定义、加去非空、加去默认值；建索引、删索引；
+// 加约束、删约束、改主键约束名（达梦上写成删除主键约束与重建主键约束两条语句）；改序列名；只在 mysql 目录里的
+// 多子句 ALTER TABLE；只在 sqlite 目录里的搬运数据与保留自增计数。每种语句只能写在支持它的数据库的目录里；
+// 一条语句只带一个子句，多子句 ALTER TABLE、搬运数据与保留自增计数例外。建索引语句可以在表名后面用 USING 指定
+// 访问方法（PostgreSQL 系的 gin、gist、brin 等）。语句的对象之后可以跟属于这条语句的内容（表选项、ON COMMIT
+// 子句、CASCADE、部分索引的 WHERE、列的类型与默认值），但不得再出现以 CREATE、ALTER 或 DROP 开始的另一条语句。
+// 处在守卫之内的语句，守卫必须判断它操作的对象，方向与语句一致：加列、建索引、建表、加约束用否定形式，
+// 删列、删索引、删表、改表名、改列名、删约束、加非空用肯定形式，改列类型、改列定义用针对这一列的 columnType、
+// columnNullable、columnDefault、columnCollation 比较，加默认值、去默认值用 columnDefault 的 ne 比较，达梦上
+// 删除主键约束用 and 连接的两个 primaryKeyName 比较，多子句 ALTER TABLE 用 hasColumn 或 hasIndex 判断这条语句
+// 改变其存在与否的列、索引或唯一约束。mysql 目录里的 ALTER、CREATE INDEX、DROP INDEX 语句必须处在守卫之内。
 //
 // # 校验和清单
 //

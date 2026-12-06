@@ -1,12 +1,15 @@
 package dbschema
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/NookMux/NookMux/internal/store/dialect"
 )
 
 // sqlToken 是 SQL 文本里的一个词法单元。
@@ -178,7 +181,7 @@ func isPunct(tok sqlToken, punct string) bool {
 // statementOp 是加载核对认识的一种语句操作。
 type statementOp int
 
-// 加载核对认识的语句操作：建表、删表、加列、删列、改列类型、建索引、删索引。
+// 加载核对认识的语句操作。opTableOption 只作为多子句 ALTER TABLE 里的一个子句出现，不作为一条语句的操作。
 const (
 	opCreateTable statementOp = iota + 1
 	opDropTable
@@ -187,40 +190,175 @@ const (
 	opChangeType
 	opCreateIndex
 	opDropIndex
+	opRenameTable
+	opRenameColumn
+	opModifyColumn
+	opSetNotNull
+	opDropNotNull
+	opSetDefault
+	opDropDefault
+	opAddConstraint
+	opDropConstraint
+	opRenameConstraint
+	opDropPrimaryKey
+	opRenameSequence
+	opAlterMulti
+	opCopyData
+	opKeepAutoincrement
+	opTableOption
 )
 
-// sqlStatement 是加载核对从一条语句里读出的操作与对象。
+// 加约束语句里约束的四种种类。
+const (
+	constraintCheck      = "CHECK"
+	constraintUnique     = "UNIQUE"
+	constraintPrimaryKey = "PRIMARY KEY"
+	constraintForeignKey = "FOREIGN KEY"
+)
+
+// multiClauses 是多子句 ALTER TABLE 里允许出现的子句：加列、删列、改列名（CHANGE COLUMN 的两种写法都算）、
+// 改列定义、加默认值、去默认值、建索引、删索引、加约束与表选项。加约束只限于检查约束与唯一约束，这一条在
+// parseAlterClause 里核对。
+var multiClauses = []statementOp{
+	opAddColumn, opDropColumn, opRenameColumn, opModifyColumn, opSetDefault, opDropDefault,
+	opCreateIndex, opDropIndex, opAddConstraint, opTableOption,
+}
+
+// destructive 报告 op 是不是破坏性语句：删表、改表名、改列名、改类型、改列定义、删列、删索引、加非空、加默认值、
+// 去默认值、加约束、删约束、改主键约束名、删除主键约束、改序列名、多子句 ALTER TABLE、搬运数据与保留自增计数。
+// 建表、加列、建索引与去非空不在其中。
+func (op statementOp) destructive() bool {
+	switch op {
+	case opDropTable, opRenameTable, opRenameColumn, opChangeType, opModifyColumn, opDropColumn, opDropIndex,
+		opSetNotNull, opSetDefault, opDropDefault, opAddConstraint, opDropConstraint, opRenameConstraint,
+		opDropPrimaryKey, opRenameSequence, opAlterMulti, opCopyData, opKeepAutoincrement:
+		return true
+	}
+	return false
+}
+
+// sqlStatement 是加载核对从一条语句里读出的操作与对象。改名的语句以旧名字为对象：改表名的语句 table 是旧表名，
+// 改列名的语句 column 是旧列名，改约束名的语句 constraint 是旧约束名，改序列名的语句 sequence 是旧序列名。
 type sqlStatement struct {
 	// op 是语句做的操作；加载核对不认识这条语句时为零值。
 	op statementOp
-	// table 是语句里的表名，语句里没有表名时为空。
+	// table 是语句里的表名，语句里没有表名时为空。搬运数据的语句是目标表，保留自增计数的语句是临时表。
 	table string
-	// column 是加列、删列与改列类型语句的列名（改列名的是新列名），其余语句上为空。
+	// column 是语句操作的列：加列、删列、改列类型、改列定义、改列名与加去非空、加去默认值的语句有，其余语句上为空。
 	column string
 	// index 是建索引与删索引语句的索引名，其余语句上为空。
 	index string
 	// conditional 表示语句带有 IF NOT EXISTS 或 IF EXISTS。
 	conditional bool
+	// newTable 与 newColumn 是改表名、改列名语句的新名字。
+	newTable  string
+	newColumn string
+	// constraint 是加约束、删约束、改约束名语句里的约束名；constraintKind 是加约束语句里约束的种类。
+	constraint     string
+	constraintKind string
+	// sequence 是改序列名语句里的旧序列名。
+	sequence string
+	// defaultTarget 是加默认值的语句 SET DEFAULT 之后的值在守卫函数 columnDefault 里的形式（见 defaultTarget）；
+	// 语句里的值不属于能确定这种形式的写法时为空串，defaultTargetKnown 为 false。
+	defaultTarget      string
+	defaultTargetKnown bool
+	// clauses 是多子句 ALTER TABLE 的各个子句，每个子句的操作与对象写在其中，表名在 table 里。
+	clauses []sqlStatement
+	// source 是搬运数据语句的源表。
+	source string
+}
+
+// columnJudged 报告这一种操作的语句对象是不是它的列本身：加在它上面的 columnType、columnNullable、columnDefault 与
+// columnCollation 比较必须判断这一列。其余带列名的语句（删列、改列名）上，这些比较是对同一张表上别的列的附加判断。
+func (s sqlStatement) columnJudged() bool {
+	switch s.op {
+	case opChangeType, opModifyColumn, opSetNotNull, opDropNotNull, opSetDefault, opDropDefault:
+		return true
+	}
+	return false
+}
+
+// dirKinds 把六个脚本目录名映射到各自的数据库种类。
+var dirKinds = func() map[string]dialect.Kind {
+	kinds := make(map[string]dialect.Kind, len(kindDirs))
+	for kind, dir := range kindDirs {
+		kinds[dir] = kind
+	}
+	return kinds
+}()
+
+// dirIs 报告脚本目录 dir 是不是 kinds 中某个数据库种类的目录。
+func dirIs(dir string, kinds ...dialect.Kind) bool {
+	return slices.ContainsFunc(kinds, func(kind dialect.Kind) bool { return kindDirs[kind] == dir })
+}
+
+// dirIsPostgresFamily 报告脚本目录 dir 是不是 PostgreSQL 方言家族的目录（postgres、opengauss、kingbase）。
+func dirIsPostgresFamily(dir string) bool {
+	return dirIs(dir, dialect.PostgreSQL, dialect.OpenGauss, dialect.Kingbase)
+}
+
+// dirNames 按固定顺序给出 kinds 的目录名，用于错误信息。
+func dirNames(kinds ...dialect.Kind) string {
+	names := make([]string, len(kinds))
+	for i, kind := range kinds {
+		names[i] = kindDirs[kind]
+	}
+	return strings.Join(names, "、")
 }
 
 // errUnknownAlter 是 ALTER TABLE 语句里加载核对不认识的子句。
-var errUnknownAlter = errors.New("加载核对只认识 ALTER TABLE 的这些子句：ADD COLUMN、DROP COLUMN、ALTER COLUMN … TYPE、MODIFY COLUMN、CHANGE COLUMN、ADD INDEX、DROP INDEX；其余改动写成它们的等价形式，一条语句只带一个子句")
+var errUnknownAlter = errors.New("加载核对只认识 ALTER TABLE 的这些子句：ADD COLUMN、DROP COLUMN、RENAME TO、RENAME COLUMN、ALTER COLUMN … TYPE、ALTER COLUMN … SET NOT NULL、ALTER COLUMN … DROP NOT NULL、ALTER COLUMN … SET DEFAULT、ALTER COLUMN … DROP DEFAULT、MODIFY、CHANGE COLUMN、ADD INDEX、DROP INDEX、ADD CONSTRAINT、DROP CONSTRAINT、DROP CHECK、DROP FOREIGN KEY、RENAME CONSTRAINT、DROP PRIMARY KEY；其余改动写成它们的等价形式，一条语句只带一个子句")
 
-// 语句的结构不成立时的两种错误。
+// 语句的结构不成立时的错误。
 var (
 	// errUnbalancedParen 表示语句里的左括号与右括号不配对。
 	errUnbalancedParen = errors.New("语句里的括号不配对")
 	// errSecondStatement 表示一条语句的对象之后又出现了以 CREATE、ALTER 或 DROP 开始的内容。
 	errSecondStatement = errors.New("一个语句块里只能有一条语句，一条语句只带一个子句")
+	// errMultiClauses 表示一条语句的括号外出现了逗号，而它不是可以带多个子句的那几种语句。
+	errMultiClauses = errors.New("一条语句只带一个子句：括号外的逗号把多个子句写在了一起")
+	// errMultiClause 是多子句 ALTER TABLE 里出现了不在 multiClauses 里的子句。
+	errMultiClause = errors.New("多子句 ALTER TABLE 的子句只能是加列、删列、改列名、CHANGE COLUMN、MODIFY COLUMN、加默认值、去默认值、建索引、删索引、加检查约束与唯一约束、表选项；外键不写进多子句语句")
+	// errUnnamedConstraint 表示加约束的子句没有给约束起名字。
+	errUnnamedConstraint = errors.New("约束必须显式命名：写成 ADD CONSTRAINT 名字 CHECK (…)、ADD CONSTRAINT 名字 UNIQUE (…)、ADD CONSTRAINT 名字 PRIMARY KEY (…) 或 ADD CONSTRAINT 名字 FOREIGN KEY (…)")
+	// errUnnamedIndex 表示建索引的子句没有给索引起名字。
+	errUnnamedIndex = errors.New("索引必须显式命名：MySQL 没有 CREATE INDEX IF NOT EXISTS 写法，脚本用 hasIndex 判断这个名字的索引")
 )
 
-// parseStatement 从一条不带注释与模板写法的 SQL 语句里读出操作与对象。首词只能是 CREATE、ALTER 或
-// DROP；语句里不得有分号；括号必须配对；语句形式必须是加载核对认识的那几种，括号外不得有逗号（一条
-// 语句只带一个子句）。语句的对象之后只能跟着这一条语句自己的内容：建表的表选项与 ON COMMIT 子句、DROP
-// TABLE … CASCADE、部分索引的 WHERE 子句、列的类型与默认值都可以出现在那里，它们的具体写法不在核对范围内；
-// 但括号外不得再出现以 CREATE、ALTER 或 DROP 开始的内容，那是另一条语句的开头。任何一项不成立都返回错误
-// 并写明原因。
-func parseStatement(sql string) (sqlStatement, error) {
+// 语句形式与它所在的目录不符时的错误：这些写法只在部分数据库上可用，目录写错时脚本在那个数据库上执行会报错。
+var (
+	errRenameTableDir          = errors.New("RENAME TABLE 旧表 TO 新表 的写法只能写在 mysql、dameng 目录的脚本里，其余数据库写 ALTER TABLE 旧表 RENAME TO 新表")
+	errModifyDir               = errors.New("改列定义的语句 ALTER TABLE 表 MODIFY 列 定义 只能写在 mysql、dameng 目录的脚本里，其余数据库用 ALTER COLUMN 逐项修改")
+	errChangeDir               = errors.New("ALTER TABLE 表 CHANGE COLUMN 旧列 新列 定义 是 MySQL 的写法，只能写在 mysql 目录的脚本里")
+	errNotNullDir              = errors.New("MySQL 与达梦上不写 ALTER COLUMN … SET NOT NULL 与 DROP NOT NULL：加非空写成 MODIFY 列 类型 NOT NULL，去掉非空写成 MODIFY 列 类型 NULL")
+	errSetDefaultDir           = errors.New("SQLite 不能给已有的列加默认值：默认值写在重建表的建表语句里；达梦上加默认值写成 ALTER TABLE 表 MODIFY 列 类型 DEFAULT 值")
+	errDropDefaultDir          = errors.New("SQLite 不能去掉已有列的默认值：默认值写在重建表的建表语句里")
+	errAddConstraintDir        = errors.New("SQLite 不能给已有的表加约束：约束写在重建表的建表语句里")
+	errDropConstraintDir       = errors.New("MySQL 8.0.17 没有 DROP CONSTRAINT：删除检查约束写 DROP CHECK 名，删除外键写 DROP FOREIGN KEY 名")
+	errDropConstraintSqliteDir = errors.New("SQLite 不能删除已有表上的约束：约束写在重建表的建表语句里")
+	errDropCheckDir            = errors.New("DROP CHECK 与 DROP FOREIGN KEY 是 MySQL 的写法，只能写在 mysql 目录的脚本里，其余数据库写 DROP CONSTRAINT 名")
+	errRenameConstraintDir     = errors.New("改主键约束名的语句 ALTER TABLE 表 RENAME CONSTRAINT 旧名 TO 新名 只能写在 postgres、opengauss、kingbase 目录的脚本里；达梦上系统起名的主键约束不能改名，写成 DROP PRIMARY KEY 与 ADD CONSTRAINT … PRIMARY KEY 两条语句")
+	errDropPrimaryKeyDir       = errors.New("ALTER TABLE 表 DROP PRIMARY KEY 是达梦上改主键约束名的写法，只能写在 dameng 目录的脚本里")
+	errRenameSequenceDir       = errors.New("改序列名的语句 ALTER SEQUENCE 旧名 RENAME TO 新名 只能写在 postgres、opengauss、kingbase 目录的脚本里")
+	errMultiAlterDir           = errors.New("带多个子句的 ALTER TABLE 只能写在 mysql 目录的脚本里，其余数据库一个子句一条语句")
+	errCopyDataDir             = errors.New("搬运数据的语句 INSERT INTO 目标表 (列…) SELECT 列… FROM 源表 只能写在 sqlite 目录的脚本里")
+	errKeepAutoincrementDir    = errors.New("保留自增计数的语句 UPDATE sqlite_sequence … 只能写在 sqlite 目录的脚本里")
+)
+
+// allowsComma 报告一种语句的括号外可不可以有逗号：多子句 ALTER TABLE 的子句之间用逗号分隔，搬运数据的 SELECT
+// 清单里有逗号。其余语句一个子句，括号外的逗号意味着写进了第二个子句。
+func allowsComma(op statementOp) bool {
+	return op == opAlterMulti || op == opCopyData || op == opKeepAutoincrement
+}
+
+// parseStatement 从一条不带注释与模板写法的 SQL 语句里读出操作与对象，dir 是脚本所在的目录名：只在部分数据库上
+// 可用的语句形式同时按它核对。首词只能是 CREATE、ALTER 或 DROP，另有三种目录限定的写法：RENAME TABLE
+// （mysql、dameng）、ALTER SEQUENCE（postgres、opengauss、kingbase）、SQLite 的搬运数据与保留自增计数。语句里
+// 不得有分号；括号必须配对；语句形式必须是加载核对认识的那几种；括号外不得有逗号，多子句 ALTER TABLE、搬运数据
+// 与保留自增计数三类语句例外。语句的对象之后只能跟着这一条语句自己的内容：建表的表选项与 ON COMMIT 子句、DROP
+// TABLE … CASCADE、部分索引的 WHERE 子句、列的类型与默认值都可以出现在那里，它们的具体写法不在核对范围内；但
+// 括号外不得再出现以 CREATE、ALTER 或 DROP 开始的内容，那是另一条语句的开头。任何一项不成立都返回错误并写明原因。
+func parseStatement(sql, dir string) (sqlStatement, error) {
 	tokens, err := tokenizeSQL(sql)
 	if err != nil {
 		return sqlStatement{}, err
@@ -228,7 +366,7 @@ func parseStatement(sql string) (sqlStatement, error) {
 	if len(tokens) == 0 {
 		return sqlStatement{}, errors.New("语句为空")
 	}
-	depth := 0
+	depth, commas := 0, 0
 	for _, tok := range tokens {
 		switch {
 		case isPunct(tok, ";"):
@@ -242,7 +380,7 @@ func parseStatement(sql string) (sqlStatement, error) {
 			}
 		case isPunct(tok, ","):
 			if depth == 0 {
-				return sqlStatement{}, errors.New("一条语句只带一个子句：括号外的逗号把多个子句写在了一起")
+				commas++
 			}
 		}
 	}
@@ -250,8 +388,9 @@ func parseStatement(sql string) (sqlStatement, error) {
 		return sqlStatement{}, errUnbalancedParen
 	}
 	var (
-		stmt sqlStatement
-		tail []sqlToken
+		stmt  sqlStatement
+		tail  []sqlToken
+		tails [][]sqlToken
 	)
 	switch {
 	case isWord(tokens[0], "CREATE"):
@@ -259,29 +398,44 @@ func parseStatement(sql string) (sqlStatement, error) {
 	case isWord(tokens[0], "DROP"):
 		stmt, tail, err = parseDrop(tokens)
 	case isWord(tokens[0], "ALTER"):
-		stmt, tail, err = parseAlter(tokens)
+		stmt, tails, err = parseAlter(tokens, dir)
+	case isWord(tokens[0], "RENAME"):
+		stmt, tail, err = parseRenameTable(tokens, dir)
+	case isWord(tokens[0], "INSERT"):
+		stmt, tail, err = parseCopyData(tokens, dir)
+	case isWord(tokens[0], "UPDATE"):
+		stmt, tail, err = parseKeepAutoincrement(tokens, dir)
 	default:
 		return sqlStatement{}, fmt.Errorf("首词只能是 CREATE、ALTER、DROP，这里是 %s", describeToken(tokens[0]))
 	}
 	if err != nil {
 		return sqlStatement{}, err
 	}
+	// 多子句 ALTER TABLE 逐个子句给出剩下的词法单元，其余语句只有一个。
+	if tails == nil {
+		tails = [][]sqlToken{tail}
+	}
+	if commas > 0 && !allowsComma(stmt.op) {
+		return sqlStatement{}, errMultiClauses
+	}
 	// 语句的对象到括号清单或名字为止，后面是表选项、级联与限制、部分索引的条件、列的类型与选项这些属于这一条
 	// 语句的内容，另一条语句可以出现在它们之后：对象之后的词法单元逐个核对到结尾。括号里的内容是列的类型、
 	// 默认值与存储参数，不属于语句的结构，只跟踪括号的层数。建表语句的 ON COMMIT DROP 是它自己的子句，其中的
-	// DROP 不是语句的开头。
-	depth = 0
-	for i := 0; i < len(tail); i++ {
-		tok := tail[i]
-		switch {
-		case isPunct(tok, "("):
-			depth++
-		case isPunct(tok, ")"):
-			depth--
-		case depth == 0 && isOnCommitDrop(tail, i):
-			i += 2
-		case depth == 0 && startsStatement(tok):
-			return sqlStatement{}, secondStatementError(tok)
+	// DROP 不是语句的开头。多子句 ALTER TABLE 的每个子句各自核对到它的结尾。
+	for _, tail := range tails {
+		depth = 0
+		for i := 0; i < len(tail); i++ {
+			tok := tail[i]
+			switch {
+			case isPunct(tok, "("):
+				depth++
+			case isPunct(tok, ")"):
+				depth--
+			case depth == 0 && isOnCommitDrop(tail, i):
+				i += 2
+			case depth == 0 && startsStatement(tok):
+				return sqlStatement{}, secondStatementError(tok)
+			}
 		}
 	}
 	return stmt, nil
@@ -443,111 +597,505 @@ func isClauseKeyword(tok sqlToken) bool {
 	return slices.ContainsFunc(clauseKeywords, func(keyword string) bool { return isWord(tok, keyword) })
 }
 
-// parseAlter 解析 ALTER TABLE 语句，读出它的表名与子句里的列名或索引名，返回语句的操作与对象，以及列名或
-// 索引名之后剩下的词法单元。加载核对认识的子句是加列（ADD COLUMN）、删列（DROP COLUMN）、改列类型
-// （ALTER COLUMN … TYPE 与 MODIFY COLUMN）、改列名（MySQL 的 CHANGE COLUMN，按新列名当作加列）以及
-// MySQL 的 ADD INDEX、DROP INDEX。
-func parseAlter(tokens []sqlToken) (stmt sqlStatement, tail []sqlToken, err error) {
+// skipColumnWord 吃掉子句里可选的 COLUMN 关键字，返回它之后 tokens 的下标。
+func skipColumnWord(tokens []sqlToken, i int) int {
+	if i < len(tokens) && isWord(tokens[i], "COLUMN") {
+		return i + 1
+	}
+	return i
+}
+
+// readColumnType 读出 tokens[i] 起的列名，要求它后面还带着类型，返回列名之后 tokens 的下标。
+func readColumnType(tokens []sqlToken, i int, what string) (string, int, error) {
+	name, next, err := readName(tokens, i, what)
+	if err != nil {
+		return "", 0, err
+	}
+	if next >= len(tokens) {
+		return "", 0, errors.New("列名后面缺少类型")
+	}
+	return name, next, nil
+}
+
+// expectWord 要求 tokens[i] 是关键字 word，missing 是它不是时的报错，返回它之后的下标。
+func expectWord(tokens []sqlToken, i int, word, missing string) (int, error) {
+	if i >= len(tokens) || !isWord(tokens[i], word) {
+		return 0, errors.New(missing)
+	}
+	return i + 1, nil
+}
+
+// splitClauses 把 ALTER TABLE 表名 之后的词法单元按括号外的逗号切成各个子句。括号里的逗号属于同一个子句：列的
+// 类型、默认值与索引的列清单都写在括号里。
+func splitClauses(tokens []sqlToken) [][]sqlToken {
+	var clauses [][]sqlToken
+	depth, start := 0, 0
+	for i, tok := range tokens {
+		switch {
+		case isPunct(tok, "("):
+			depth++
+		case isPunct(tok, ")"):
+			depth--
+		case isPunct(tok, ",") && depth == 0:
+			clauses = append(clauses, tokens[start:i])
+			start = i + 1
+		}
+	}
+	return append(clauses, tokens[start:])
+}
+
+// tableOptionWords 是 MySQL 表选项的首词，DEFAULT、CHARACTER、DATA 与 INDEX 四个词另按后面跟着的词判断。
+var tableOptionWords = []string{
+	"ENGINE", "AUTO_INCREMENT", "AVG_ROW_LENGTH", "CHARSET", "COLLATE", "CHECKSUM", "COMMENT", "COMPRESSION",
+	"CONNECTION", "DELAY_KEY_WRITE", "ENCRYPTION", "INSERT_METHOD", "KEY_BLOCK_SIZE", "MAX_ROWS", "MIN_ROWS",
+	"PACK_KEYS", "PASSWORD", "ROW_FORMAT", "SECONDARY_ENGINE", "STATS_AUTO_RECALC", "STATS_PERSISTENT",
+	"STATS_SAMPLE_PAGES", "TABLESPACE", "UNION",
+}
+
+// isTableOption 报告子句 tokens 是不是 MySQL 的表选项：ENGINE = …、AUTO_INCREMENT = …、DEFAULT CHARACTER SET = …、
+// COLLATE = …、ROW_FORMAT = … 这类以表选项的关键字开始的子句。
+func isTableOption(tokens []sqlToken) bool {
+	switch {
+	case isWord(tokens[0], "DEFAULT"):
+		return len(tokens) > 1 && isAnyWord(tokens[1], "CHARACTER", "CHARSET", "COLLATE")
+	case isWord(tokens[0], "CHARACTER"):
+		return len(tokens) > 1 && isWord(tokens[1], "SET")
+	case isAnyWord(tokens[0], "DATA", "INDEX"):
+		return len(tokens) > 1 && isWord(tokens[1], "DIRECTORY")
+	}
+	return slices.ContainsFunc(tableOptionWords, func(word string) bool { return isWord(tokens[0], word) })
+}
+
+// readConstraintKind 读出 ADD CONSTRAINT 名字 后面的约束种类（CHECK、UNIQUE、PRIMARY KEY 或 FOREIGN KEY），返回
+// 约束种类之后的下标。
+func readConstraintKind(tokens []sqlToken, i int) (string, int, error) {
+	if i >= len(tokens) {
+		return "", 0, errors.New("ADD CONSTRAINT 的约束名后面缺少约束种类")
+	}
+	var kind, keyword string
+	switch {
+	case isWord(tokens[i], "CHECK"):
+		return constraintCheck, i + 1, nil
+	case isWord(tokens[i], "UNIQUE"):
+		// UNIQUE KEY (…) 与 UNIQUE INDEX (…) 是同一种约束的两种写法。
+		if i+1 < len(tokens) && isAnyWord(tokens[i+1], "KEY", "INDEX") {
+			return constraintUnique, i + 2, nil
+		}
+		return constraintUnique, i + 1, nil
+	case isWord(tokens[i], "PRIMARY"):
+		kind, keyword = constraintPrimaryKey, "KEY"
+	case isWord(tokens[i], "FOREIGN"):
+		kind, keyword = constraintForeignKey, "KEY"
+	default:
+		return "", 0, fmt.Errorf("加载核对只认识 ADD CONSTRAINT 名字 CHECK (…)、UNIQUE (…)、PRIMARY KEY (…) 与 FOREIGN KEY (…)，这里的约束种类是 %s", describeToken(tokens[i]))
+	}
+	next, err := expectWord(tokens, i+1, keyword, "ADD CONSTRAINT 的约束种类 "+kind+" 后面缺少 "+keyword)
+	return kind, next, err
+}
+
+// parseAlter 解析 ALTER 语句：ALTER SEQUENCE 旧名 RENAME TO 新名，以及带一个子句或多个子句的 ALTER TABLE。
+// 返回语句的操作与对象，以及对象之后剩下的词法单元（多子句 ALTER TABLE 是各个子句剩下的词法单元，按子句的先后）。
+func parseAlter(tokens []sqlToken, dir string) (stmt sqlStatement, tails [][]sqlToken, err error) {
+	if len(tokens) < 2 {
+		return sqlStatement{}, nil, errors.New("ALTER 后面没有对象")
+	}
+	if isWord(tokens[1], "SEQUENCE") {
+		stmt, tail, err := parseAlterSequence(tokens, dir)
+		return stmt, [][]sqlToken{tail}, err
+	}
 	if len(tokens) < 4 || !isWord(tokens[1], "TABLE") {
-		return sqlStatement{}, nil, errors.New("加载核对只认识 ALTER TABLE 语句")
+		return sqlStatement{}, nil, errors.New("加载核对只认识 ALTER TABLE 与 ALTER SEQUENCE 语句")
 	}
 	var i int
 	if stmt.table, i, err = readName(tokens, 2, "表名"); err != nil {
 		return sqlStatement{}, nil, err
 	}
-	rest := tokens[i:]
-	// readColumn 读出 rest[from] 起的列名，要求它后面还带着类型，返回列名之后 rest 的下标。
-	readColumn := func(from int, what string) (string, int, error) {
-		name, next, err := readName(rest, from, what)
+	clauses := splitClauses(tokens[i:])
+	multi := len(clauses) > 1
+	if multi && dir != kindDirs[dialect.MySQL] {
+		return sqlStatement{}, nil, errMultiAlterDir
+	}
+	if !multi {
+		parsed, tail, err := parseAlterClause(clauses[0], false, dir)
 		if err != nil {
-			return "", 0, err
+			return sqlStatement{}, nil, err
 		}
-		if next >= len(rest) {
-			return "", 0, errors.New("列名后面缺少类型")
-		}
-		return name, next, nil
+		parsed.table = stmt.table
+		return parsed, [][]sqlToken{tail}, nil
 	}
-	// skipColumn 吃掉子句里可选的 COLUMN。
-	skipColumn := func(from int) int {
-		if from < len(rest) && isWord(rest[from], "COLUMN") {
-			return from + 1
+	stmt.op = opAlterMulti
+	for _, clause := range clauses {
+		parsed, tail, err := parseAlterClause(clause, true, dir)
+		if err != nil {
+			return sqlStatement{}, nil, err
 		}
-		return from
+		stmt.clauses = append(stmt.clauses, parsed)
+		tails = append(tails, tail)
 	}
+	return stmt, tails, nil
+}
+
+// parseAlterClause 解析 ALTER TABLE 的一个子句 rest，读出它的操作与对象，返回对象之后剩下的词法单元。multi 为 true
+// 时子句来自多子句的 ALTER TABLE：子句的种类限于 multiClauses，其中加约束只限于检查约束与唯一约束。
+func parseAlterClause(rest []sqlToken, multi bool, dir string) (stmt sqlStatement, tail []sqlToken, err error) {
 	if len(rest) == 0 {
 		return sqlStatement{}, nil, errors.New("ALTER TABLE 后面没有子句")
 	}
+	if multi && isTableOption(rest) {
+		return sqlStatement{op: opTableOption}, nil, nil
+	}
+	if multi && isWord(rest[0], "RENAME") {
+		return sqlStatement{}, nil, errMultiClause
+	}
+	var i int
 	switch {
+	case isWord(rest[0], "RENAME"):
+		i = 1
+		switch {
+		case i < len(rest) && isWord(rest[i], "COLUMN"):
+			if stmt.column, i, err = readName(rest, i+1, "旧列名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			if i, err = expectWord(rest, i, "TO", "改列名的语句在旧列名后面缺少 TO"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			if stmt.newColumn, i, err = readName(rest, i, "新列名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			stmt.op = opRenameColumn
+		case i < len(rest) && isWord(rest[i], "CONSTRAINT"):
+			if !dirIsPostgresFamily(dir) {
+				return sqlStatement{}, nil, errRenameConstraintDir
+			}
+			if stmt.constraint, i, err = readName(rest, i+1, "旧约束名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			if i, err = expectWord(rest, i, "TO", "改约束名的语句在旧约束名后面缺少 TO"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			// 新约束名是这条语句的内容，守卫判断的是旧约束名。
+			stmt.op = opRenameConstraint
+			if _, i, err = readName(rest, i, "新约束名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+		default:
+			// RENAME TO 新表名；MySQL 另接受 RENAME AS 新表名 与 RENAME 新表名。
+			if i < len(rest) && isAnyWord(rest[i], "TO", "AS") {
+				i++
+			}
+			if stmt.newTable, i, err = readName(rest, i, "新表名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			stmt.op = opRenameTable
+		}
 	case isWord(rest[0], "ADD"):
-		i = skipColumn(1)
+		i = skipColumnWord(rest, 1)
 		i, stmt.conditional = skipIf(rest, i, true)
 		if i >= len(rest) {
 			return sqlStatement{}, nil, errors.New("ADD 子句没有对象")
 		}
-		for i < len(rest) && (isWord(rest[i], "UNIQUE") || isWord(rest[i], "FULLTEXT") || isWord(rest[i], "SPATIAL")) {
-			i++
-		}
-		switch {
-		case i < len(rest) && (isWord(rest[i], "INDEX") || isWord(rest[i], "KEY")):
-			if stmt.index, i, err = readName(rest, i+1, "索引名"); err != nil {
+		if isWord(rest[i], "CONSTRAINT") {
+			if dir == kindDirs[dialect.SQLite] {
+				return sqlStatement{}, nil, errAddConstraintDir
+			}
+			var kind string
+			if stmt.constraint, i, err = readName(rest, i+1, "约束名"); err != nil {
 				return sqlStatement{}, nil, err
 			}
-			stmt.op = opCreateIndex
-		case i >= len(rest) || isClauseKeyword(rest[i]):
-			return sqlStatement{}, nil, errUnknownAlter
-		default:
-			if stmt.column, i, err = readColumn(i, "列名"); err != nil {
+			if kind, i, err = readConstraintKind(rest, i); err != nil {
 				return sqlStatement{}, nil, err
 			}
-			stmt.op = opAddColumn
+			if multi && kind != constraintCheck && kind != constraintUnique {
+				return sqlStatement{}, nil, errMultiClause
+			}
+			stmt.op, stmt.constraintKind = opAddConstraint, kind
+		} else {
+			// ADD [UNIQUE|FULLTEXT|SPATIAL] INDEX|KEY 索引名 (…) 是建索引；其余以约束的关键字开始的写法是没有名字的约束。
+			j := i
+			for j < len(rest) && isAnyWord(rest[j], "UNIQUE", "FULLTEXT", "SPATIAL") {
+				j++
+			}
+			switch {
+			case j < len(rest) && isAnyWord(rest[j], "INDEX", "KEY"):
+				if j+1 >= len(rest) || !isName(rest[j+1]) {
+					return sqlStatement{}, nil, errUnnamedIndex
+				}
+				stmt.index, i = rest[j+1].raw, j+2
+				stmt.op = opCreateIndex
+			case isClauseKeyword(rest[i]):
+				return sqlStatement{}, nil, errUnnamedConstraint
+			default:
+				if stmt.column, i, err = readColumnType(rest, i, "列名"); err != nil {
+					return sqlStatement{}, nil, err
+				}
+				stmt.op = opAddColumn
+			}
 		}
 	case isWord(rest[0], "DROP"):
-		i = skipColumn(1)
+		i = skipColumnWord(rest, 1)
 		i, stmt.conditional = skipIf(rest, i, false)
 		if i >= len(rest) {
 			return sqlStatement{}, nil, errors.New("DROP 子句没有对象")
 		}
 		switch {
-		case isWord(rest[i], "INDEX") || isWord(rest[i], "KEY"):
+		case isAnyWord(rest[i], "INDEX", "KEY"):
 			if stmt.index, i, err = readName(rest, i+1, "索引名"); err != nil {
 				return sqlStatement{}, nil, err
 			}
 			stmt.op = opDropIndex
-		case isClauseKeyword(rest[i]):
-			return sqlStatement{}, nil, errUnknownAlter
+		case isWord(rest[i], "CONSTRAINT"):
+			switch {
+			case dir == kindDirs[dialect.MySQL]:
+				return sqlStatement{}, nil, errDropConstraintDir
+			case dir == kindDirs[dialect.SQLite]:
+				return sqlStatement{}, nil, errDropConstraintSqliteDir
+			}
+			if stmt.constraint, i, err = readName(rest, i+1, "约束名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			stmt.op = opDropConstraint
+		case isAnyWord(rest[i], "CHECK", "FOREIGN"):
+			if dir != kindDirs[dialect.MySQL] {
+				return sqlStatement{}, nil, errDropCheckDir
+			}
+			i += 1
+			if isWord(rest[i-1], "FOREIGN") {
+				if i, err = expectWord(rest, i, "KEY", "DROP FOREIGN KEY 后面缺少约束名"); err != nil {
+					return sqlStatement{}, nil, err
+				}
+			}
+			if stmt.constraint, i, err = readName(rest, i, "约束名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			stmt.op = opDropConstraint
+		case isWord(rest[i], "PRIMARY"):
+			if dir != kindDirs[dialect.Dameng] {
+				return sqlStatement{}, nil, errDropPrimaryKeyDir
+			}
+			if _, err = expectWord(rest, i+1, "KEY", "DROP PRIMARY KEY 的 PRIMARY 后面缺少 KEY"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			if i+2 != len(rest) {
+				return sqlStatement{}, nil, errors.New("DROP PRIMARY KEY 后面不能再跟内容")
+			}
+			stmt.op = opDropPrimaryKey
+			i += 2
 		default:
+			if isClauseKeyword(rest[i]) {
+				return sqlStatement{}, nil, errUnknownAlter
+			}
 			if stmt.column, i, err = readName(rest, i, "列名"); err != nil {
 				return sqlStatement{}, nil, err
 			}
 			stmt.op = opDropColumn
 		}
 	case isWord(rest[0], "ALTER"):
-		i = skipColumn(1)
+		i = skipColumnWord(rest, 1)
 		if stmt.column, i, err = readName(rest, i, "列名"); err != nil {
 			return sqlStatement{}, nil, err
 		}
-		if i >= len(rest) || !isWord(rest[i], "TYPE") {
+		// 两个词的关键字 SET NOT NULL、DROP NOT NULL、SET DEFAULT、DROP DEFAULT。
+		two := func(first, second string) bool {
+			return i+1 < len(rest) && isWord(rest[i], first) && isWord(rest[i+1], second)
+		}
+		switch {
+		case i < len(rest) && isWord(rest[i], "TYPE"):
+			stmt.op, i = opChangeType, i+1
+		case two("SET", "NOT") || two("DROP", "NOT"):
+			if i+2 >= len(rest) || !isWord(rest[i+2], "NULL") {
+				return sqlStatement{}, nil, errUnknownAlter
+			}
+			if dirIs(dir, dialect.MySQL, dialect.Dameng) {
+				return sqlStatement{}, nil, errNotNullDir
+			}
+			stmt.op, i = opSetNotNull, i+3
+			if isWord(rest[i-3], "DROP") {
+				stmt.op = opDropNotNull
+			}
+		case two("SET", "DEFAULT"):
+			if dirIs(dir, dialect.SQLite, dialect.Dameng) {
+				return sqlStatement{}, nil, errSetDefaultDir
+			}
+			stmt.op, i = opSetDefault, i+2
+			stmt.defaultTarget, stmt.defaultTargetKnown = defaultTarget(dirKinds[dir], rest[i:])
+		case two("DROP", "DEFAULT"):
+			if dir == kindDirs[dialect.SQLite] {
+				return sqlStatement{}, nil, errDropDefaultDir
+			}
+			stmt.op, i = opDropDefault, i+2
+		default:
 			return sqlStatement{}, nil, errUnknownAlter
 		}
-		stmt.op = opChangeType
 	case isWord(rest[0], "MODIFY"):
-		i = skipColumn(1)
-		if stmt.column, i, err = readColumn(i, "列名"); err != nil {
+		if !dirIs(dir, dialect.MySQL, dialect.Dameng) {
+			return sqlStatement{}, nil, errModifyDir
+		}
+		i = skipColumnWord(rest, 1)
+		if stmt.column, i, err = readColumnType(rest, i, "列名"); err != nil {
 			return sqlStatement{}, nil, err
 		}
-		stmt.op = opChangeType
+		stmt.op = opModifyColumn
 	case isWord(rest[0], "CHANGE"):
-		// MySQL 的 CHANGE [COLUMN] 旧列名 新列名 类型：按新列名当作加列。
-		i = skipColumn(1)
-		if _, i, err = readName(rest, i, "旧列名"); err != nil {
+		if dir != kindDirs[dialect.MySQL] {
+			return sqlStatement{}, nil, errChangeDir
+		}
+		// MySQL 的 CHANGE [COLUMN] 旧列名 新列名 完整定义：新旧列名相同时是改列定义，不同时是改列名。
+		i = skipColumnWord(rest, 1)
+		var old string
+		if old, i, err = readName(rest, i, "旧列名"); err != nil {
 			return sqlStatement{}, nil, err
 		}
-		if stmt.column, i, err = readColumn(i, "新列名"); err != nil {
+		if stmt.column, i, err = readColumnType(rest, i, "新列名"); err != nil {
 			return sqlStatement{}, nil, err
 		}
-		stmt.op = opAddColumn
+		if strings.EqualFold(old, stmt.column) {
+			stmt.op = opModifyColumn
+		} else {
+			stmt.op, stmt.column, stmt.newColumn = opRenameColumn, old, stmt.column
+		}
 	default:
 		return sqlStatement{}, nil, errUnknownAlter
 	}
+	if multi && !slices.Contains(multiClauses, stmt.op) {
+		return sqlStatement{}, nil, errMultiClause
+	}
 	return stmt, rest[i:], nil
+}
+
+// defaultTarget 给出 kind 这个数据库的脚本目录里加默认值的语句 SET DEFAULT 之后的值 value 在 columnDefault 里的形式：
+// 守卫比较的字面量与它相同，语句生效之后守卫才为假。数据字典按数据库自己的写法保存默认值的原文，只有原文由语句
+// 本身确定的几种写法参与核对：字符串字面量（MySQL 的数据字典里不带引号，PostgreSQL 系带引号）、不带符号的数字，
+// 以及 PostgreSQL 系的 TRUE 与 FALSE。其余写法（表达式、带类型转换的值、带括号的值、带符号的数字、NULL）在数据字典里
+// 的写法随数据库而不同，例如 MySQL 把括号里的 CURRENT_TIMESTAMP 存成 now()、把 TRUE 存成 1，openGauss 把 -1
+// 存成 (-1)，返回 ok 为 false，加载核对对它们只核对守卫的函数与方向。
+func defaultTarget(kind dialect.Kind, value []sqlToken) (target string, ok bool) {
+	text := func(s string) string { return normalizeDefault(kind, sql.NullString{String: s, Valid: true}) }
+	if len(value) != 1 {
+		return "", false
+	}
+	tok := value[0]
+	switch {
+	case tok.kind == tokenString && kind == dialect.MySQL:
+		return text(tok.text), true
+	case tok.kind == tokenString && isPostgresFamily(kind):
+		// 字符串里的单引号在数据字典的写法里写成两个。
+		return text("'" + strings.ReplaceAll(tok.text, "'", "''") + "'"), true
+	case tok.kind == tokenNumber:
+		return text(tok.text), true
+	case isPostgresFamily(kind) && isAnyWord(tok, "TRUE", "FALSE"):
+		return text(tok.text), true
+	}
+	return "", false
+}
+
+// parseAlterSequence 解析改序列名的语句 ALTER SEQUENCE 旧名 RENAME TO 新名，返回旧序列名与新序列名之后的词法单元。
+func parseAlterSequence(tokens []sqlToken, dir string) (stmt sqlStatement, tail []sqlToken, err error) {
+	if !dirIsPostgresFamily(dir) {
+		return sqlStatement{}, nil, errRenameSequenceDir
+	}
+	var i int
+	if stmt.sequence, i, err = readName(tokens, 2, "序列名"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	if i, err = expectWord(tokens, i, "RENAME", "改序列名的语句在序列名后面缺少 RENAME TO"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	if i, err = expectWord(tokens, i, "TO", "改序列名的语句在 RENAME 后面缺少 TO"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	if stmt.newTable, i, err = readName(tokens, i, "新序列名"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	stmt.op = opRenameSequence
+	return stmt, tokens[i:], nil
+}
+
+// parseRenameTable 解析 MySQL 与达梦的改表名语句 RENAME TABLE 旧表名 TO 新表名，返回新表名之后的词法单元。
+func parseRenameTable(tokens []sqlToken, dir string) (stmt sqlStatement, tail []sqlToken, err error) {
+	if !dirIs(dir, dialect.MySQL, dialect.Dameng) {
+		return sqlStatement{}, nil, errRenameTableDir
+	}
+	if len(tokens) < 4 || !isWord(tokens[1], "TABLE") {
+		return sqlStatement{}, nil, errors.New("加载核对只认识 RENAME TABLE 旧表名 TO 新表名 这种语句形式")
+	}
+	var i int
+	if stmt.table, i, err = readName(tokens, 2, "旧表名"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	if i, err = expectWord(tokens, i, "TO", "改表名的语句在旧表名后面缺少 TO"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	if stmt.newTable, i, err = readName(tokens, i, "新表名"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	stmt.op = opRenameTable
+	return stmt, tokens[i:], nil
+}
+
+// parseCopyData 解析 SQLite 的搬运数据语句 INSERT INTO 目标表 (列…) SELECT 列… FROM 源表 …，返回目标表、源表与
+// 源表名之后的词法单元。SELECT 清单里可以有子查询，源表是括号外第一个 FROM 后面的名字。
+func parseCopyData(tokens []sqlToken, dir string) (stmt sqlStatement, tail []sqlToken, err error) {
+	if dir != kindDirs[dialect.SQLite] {
+		return sqlStatement{}, nil, errCopyDataDir
+	}
+	missing := "搬运数据的语句写成 INSERT INTO 目标表 (列…) SELECT 列… FROM 源表"
+	if len(tokens) < 3 || !isWord(tokens[1], "INTO") {
+		return sqlStatement{}, nil, errors.New(missing)
+	}
+	var i int
+	if stmt.table, i, err = readName(tokens, 2, "目标表名"); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	if i < len(tokens) && isPunct(tokens[i], "(") {
+		if i, err = afterParenList(tokens, i, missing); err != nil {
+			return sqlStatement{}, nil, err
+		}
+	}
+	if i, err = expectWord(tokens, i, "SELECT", missing); err != nil {
+		return sqlStatement{}, nil, err
+	}
+	depth := 0
+	for ; i < len(tokens); i++ {
+		switch tok := tokens[i]; {
+		case isPunct(tok, "("):
+			depth++
+		case isPunct(tok, ")"):
+			depth--
+		case depth == 0 && isWord(tok, "FROM"):
+			if stmt.source, i, err = readName(tokens, i+1, "源表名"); err != nil {
+				return sqlStatement{}, nil, err
+			}
+			stmt.op = opCopyData
+			return stmt, tokens[i:], nil
+		}
+	}
+	return sqlStatement{}, nil, errors.New(missing)
+}
+
+// parseKeepAutoincrement 解析 SQLite 的保留自增计数的语句 UPDATE sqlite_sequence SET … WHERE name = '临时表'，
+// 临时表是 WHERE name = 后面字符串字面量里的表名，返回它之后的词法单元。
+func parseKeepAutoincrement(tokens []sqlToken, dir string) (stmt sqlStatement, tail []sqlToken, err error) {
+	if dir != kindDirs[dialect.SQLite] {
+		return sqlStatement{}, nil, errKeepAutoincrementDir
+	}
+	missing := "保留自增计数的语句写成 UPDATE sqlite_sequence SET … WHERE name = '临时表'"
+	if len(tokens) < 4 || !isWord(tokens[1], "SQLITE_SEQUENCE") || !isWord(tokens[2], "SET") {
+		return sqlStatement{}, nil, errors.New(missing)
+	}
+	depth := 0
+	for i := 3; i+3 < len(tokens); i++ {
+		switch tok := tokens[i]; {
+		case isPunct(tok, "("):
+			depth++
+		case isPunct(tok, ")"):
+			depth--
+		case depth == 0 && isWord(tok, "WHERE"):
+			if !isWord(tokens[i+1], "NAME") || !isPunct(tokens[i+2], "=") || tokens[i+3].kind != tokenString {
+				return sqlStatement{}, nil, errors.New(missing)
+			}
+			stmt = sqlStatement{op: opKeepAutoincrement, table: tokens[i+3].text}
+			return stmt, tokens[i+4:], nil
+		}
+	}
+	return sqlStatement{}, nil, errors.New(missing)
 }

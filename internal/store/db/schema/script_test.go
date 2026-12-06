@@ -98,8 +98,8 @@ func TestLoadSampleScripts(t *testing.T) {
 		var got []string
 		for _, s := range scripts.scripts[c.kind][c.track] {
 			got = append(got, fmt.Sprintf("%d:%s:%s", s.Version, s.Name, s.Dir))
-			// 五个网络数据库上的版本 2 改变了 reason 列的类型，其余示例脚本只增加结构。
-			if want := s.Path == "sqlite/main/0002_sample_guarded.sql" || !strings.HasSuffix(s.Path, "/main/0002_sample_guarded.sql"); s.RollbackSafe != want {
+			// 六个版本 2 的示例脚本都含破坏性语句，其余示例脚本只增加结构。
+			if want := !strings.HasSuffix(s.Path, "/main/0002_sample_guarded.sql"); s.RollbackSafe != want {
 				t.Errorf("%s：%s 的 rollback_safe = %v, want %v", c.kind, s.Path, s.RollbackSafe, want)
 			}
 			if !checksumHex.MatchString(s.Checksum) {
@@ -121,62 +121,65 @@ func TestLoadAcceptsRepeatableStatements(t *testing.T) {
 		body string
 	}{
 		{"建表带 IF NOT EXISTS", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int)")},
-		{"删表带 IF EXISTS", "mysql", script("true", "DROP TABLE IF EXISTS t")},
+		{"删表带 IF EXISTS", "mysql", script("false", "DROP TABLE IF EXISTS t")},
 		{"建索引带 IF NOT EXISTS", "postgres", script("true", "CREATE UNIQUE INDEX IF NOT EXISTS i ON t (a)")},
-		{"删索引带 IF EXISTS", "dameng", script("true", "DROP INDEX IF EXISTS i")},
+		{"删索引带 IF EXISTS", "dameng", script("false", "DROP INDEX IF EXISTS i")},
 		{"加列带 IF NOT EXISTS", "sqlite", script("true", "ALTER TABLE t ADD COLUMN IF NOT EXISTS c int")},
 		{"首行是注释的带修饰语句", "postgres", script("true", "-- 给表 t 加列\nALTER TABLE t ADD COLUMN IF NOT EXISTS c int")},
 		{"守卫之内的加列", "sqlite", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}")},
 		{"守卫之内的加列前面有注释", "mysql", script("true", "-- 没有加列的 IF NOT EXISTS 写法\n{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c varchar(10)\n{{- end }}")},
-		{"守卫之内的删列用肯定形式", "mysql", script("true", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
-		{"守卫之内的删索引用肯定形式", "mysql", script("true", "{{if hasIndex \"t\" \"i\"}}\nALTER TABLE t DROP INDEX i\n{{end}}")},
+		{"守卫之内的删列用肯定形式", "mysql", script("false", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
+		{"守卫之内的删索引用肯定形式", "mysql", script("false", "{{if hasIndex \"t\" \"i\"}}\nALTER TABLE t DROP INDEX i\n{{end}}")},
 		{"守卫之内的建索引", "mysql", script("true", "{{if not (hasIndex \"t\" \"i\")}}\nCREATE INDEX i ON t (c)\n{{end}}")},
 		{"守卫之内用 ALTER TABLE 建索引", "mysql", script("true", "{{if not (hasIndex \"t\" \"i\")}}\nALTER TABLE t ADD INDEX i (c)\n{{end}}")},
-		{"else 分支里的语句", "postgres", script("true", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
-		{"else if 分支里的语句", "postgres", script("true", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
+		{"else 分支里的语句", "postgres", script("false", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
+		{"else if 分支里的语句", "postgres", script("false", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
 		{"嵌套的守卫", "postgres", script("true", "{{- if hasTable \"t\"}}\n{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}\n{{- end }}")},
-		{"columnType 的 eq 比较", "postgres", script("true", "{{- if eq (columnType \"t\" \"c\") \"character varying(32)\"}}\nALTER TABLE t ALTER COLUMN c TYPE varchar(64)\n{{- end }}")},
-		{"columnType 的 ne 比较", "postgres", script("true", "{{- if ne (columnType \"t\" \"c\") \"text\"}}\nALTER TABLE t ALTER COLUMN c TYPE text\n{{- end }}")},
-		{"columnType 比较的实参顺序颠倒", "postgres", script("true", "{{- if eq \"varchar(32)\" (columnType \"t\" \"c\")}}\nALTER TABLE t ALTER COLUMN c TYPE varchar(64)\n{{- end }}")},
-		{"带 not 的 columnType 比较", "postgres", script("true", "{{- if not (eq (columnType \"t\" \"c\") \"text\")}}\nALTER TABLE t ALTER COLUMN c TYPE text\n{{- end }}")},
-		{"达梦的改列类型语句", "dameng", script("true", "{{- if eq (columnType \"t\" \"c\") \"varchar(32)\"}}\nALTER TABLE t MODIFY c varchar(64)\n{{- end }}")},
-		{"MySQL 的改列名按新列名作加列", "mysql", script("true", "{{- if not (hasColumn \"t\" \"new\")}}\nALTER TABLE t CHANGE COLUMN old new varchar(20)\n{{- end }}")},
+		{"columnType 的 eq 比较", "postgres", script("false", "{{- if eq (columnType \"t\" \"c\") \"character varying(32)\"}}\nALTER TABLE t ALTER COLUMN c TYPE varchar(64)\n{{- end }}")},
+		{"columnType 的 ne 比较", "postgres", script("false", "{{- if ne (columnType \"t\" \"c\") \"text\"}}\nALTER TABLE t ALTER COLUMN c TYPE text\n{{- end }}")},
+		{"columnType 比较的实参顺序颠倒", "postgres", script("false", "{{- if eq \"varchar(32)\" (columnType \"t\" \"c\")}}\nALTER TABLE t ALTER COLUMN c TYPE varchar(64)\n{{- end }}")},
+		{"带 not 的 columnType 比较", "postgres", script("false", "{{- if not (eq (columnType \"t\" \"c\") \"text\")}}\nALTER TABLE t ALTER COLUMN c TYPE text\n{{- end }}")},
+		{"达梦的改列类型语句", "dameng", script("false", "{{- if eq (columnType \"t\" \"c\") \"varchar(32)\"}}\nALTER TABLE t MODIFY c varchar(64)\n{{- end }}")},
+		{"MySQL 的 CHANGE COLUMN 改列名用旧列名的肯定形式", "mysql", script("false", "{{- if hasColumn \"t\" \"old\"}}\nALTER TABLE t CHANGE COLUMN old new varchar(20)\n{{- end }}")},
+		{"守卫之内的改表名", "mysql", script("false", "{{if hasTable \"t\"}}\nALTER TABLE t RENAME TO t2\n{{end}}")},
+		{"守卫之内的改列名", "postgres", script("false", "{{if hasColumn \"t\" \"a\"}}\nALTER TABLE t RENAME COLUMN a TO b\n{{end}}")},
+		{"用 and 连接的两个条件", "postgres", script("false", "{{if and (hasTable \"t\") (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{end}}")},
 		{"表存在时才加列", "sqlite", script("true", "{{- if hasTable \"t\"}}\n{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}\n{{- end }}")},
 		{"列存在时才建索引", "mysql", script("true", "{{- if hasColumn \"t\" \"c\"}}\n{{- if not (hasIndex \"t\" \"i\")}}\nCREATE INDEX i ON t (c)\n{{- end }}\n{{- end }}")},
 		{"按另一列的类型决定是否加列", "sqlite", script("true", "{{- if eq (columnType \"t\" \"old\") \"varchar(32)\"}}\n{{- if not (hasColumn \"t\" \"new\")}}\nALTER TABLE t ADD COLUMN new varchar(64)\n{{- end }}\n{{- end }}")},
 		{"MySQL 的 ADD UNIQUE INDEX", "mysql", script("true", "{{- if not (hasIndex \"t\" \"i\")}}\nALTER TABLE t ADD UNIQUE INDEX i (c)\n{{- end }}")},
-		{"守卫之内的删表", "postgres", script("true", "{{- if hasTable \"t\"}}\nDROP TABLE t\n{{- end }}")},
-		{"带 IF EXISTS 的删列", "postgres", script("true", "ALTER TABLE t DROP COLUMN IF EXISTS c")},
+		{"守卫之内的删表", "postgres", script("false", "{{- if hasTable \"t\"}}\nDROP TABLE t\n{{- end }}")},
+		{"带 IF EXISTS 的删列", "postgres", script("false", "ALTER TABLE t DROP COLUMN IF EXISTS c")},
 		{"hasTable 守卫之内的建表", "sqlite", script("true", "{{if not (hasTable \"t\")}}\nCREATE TABLE t (a int, b varchar(10))\n{{end}}")},
 		{"语句里带引用符的标识符", "postgres", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE \"t\" ADD COLUMN \"c\" int\n{{- end }}")},
 		{"语句里带限定的表名", "postgres", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE public.t ADD COLUMN c int\n{{- end }}")},
 		{"字符串字面量里有分号与两个短横线", "postgres", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c varchar(10) DEFAULT 'a;b--c'\n{{- end }}")},
 		{"块注释与含分号的行注释", "postgres", script("true", "/* 块注释 ; */\n-- 行注释 ;\nCREATE TABLE IF NOT EXISTS t (a int)")},
-		{"MySQL 的 DROP INDEX 带表名", "mysql", script("true", "{{if hasIndex \"t\" \"i\"}}\nDROP INDEX i ON t\n{{end}}")},
+		{"MySQL 的 DROP INDEX 带表名", "mysql", script("false", "{{if hasIndex \"t\" \"i\"}}\nDROP INDEX i ON t\n{{end}}")},
 		{"MySQL 的建表语句带表选项", "mysql", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")},
-		{"PostgreSQL 的删表语句带 CASCADE", "postgres", script("true", "DROP TABLE IF EXISTS t CASCADE")},
+		{"PostgreSQL 的删表语句带 CASCADE", "postgres", script("false", "DROP TABLE IF EXISTS t CASCADE")},
 		{"PostgreSQL 的部分索引", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t (a) WHERE b IS NULL")},
 		{"PostgreSQL 的建索引语句指定访问方法", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t USING gin (a)")},
 		{"守卫之内的建索引语句指定访问方法", "postgres", script("true", "{{- if not (hasIndex \"t\" \"i\")}}\nCREATE INDEX i ON t USING gist (a)\n{{- end }}")},
 		{"指定访问方法与运算符类的部分索引", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t USING gin (a jsonb_path_ops) WHERE b IS NULL")},
 		{"表名与访问方法写成带引用符的标识符", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON \"t\" USING \"gin\" (a)")},
 		{"MySQL 的加列语句带默认值与注释", "mysql", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c varchar(10) DEFAULT 'DROP TABLE' COMMENT '改列'\n{{- end }}")},
-		{"columnType 守卫之内的改类型语句", "mysql", script("true", "{{if eq (columnType \"t\" \"c\") \"varchar(32)\"}}\nALTER TABLE t MODIFY COLUMN c varchar(64)\n{{end}}")},
-		{"if 与 else 分支各有一条语句", "postgres", script("true", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
-		{"else if 的两个分支各有一条语句", "postgres", script("true", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
+		{"columnType 守卫之内的改类型语句", "mysql", script("false", "{{if eq (columnType \"t\" \"c\") \"varchar(32)\"}}\nALTER TABLE t MODIFY COLUMN c varchar(64)\n{{end}}")},
+		{"if 与 else 分支各有一条语句", "postgres", script("false", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
+		{"else if 的两个分支各有一条语句", "postgres", script("false", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
 		{"建表语句的默认值是分号", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a varchar(10) DEFAULT ';')")},
 		{"建表语句的默认值是左括号", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a varchar(10) DEFAULT '(')")},
 		{"建表语句的默认值是右括号与逗号", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a varchar(10) DEFAULT ')', b varchar(10) DEFAULT ',')")},
 		{"加列语句的默认值是括号", "mysql", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c varchar(10) DEFAULT '('\n{{- end }}")},
-		{"条件外面带括号", "postgres", script("true", "{{- if (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
+		{"条件外面带括号", "postgres", script("false", "{{- if (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
 		{"not 与条件外面都带括号", "mysql", script("true", "{{- if (not (hasColumn \"t\" \"c\"))}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}")},
 		{"MySQL 的建表语句带等号两侧有空格的表选项", "mysql", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ENGINE = InnoDB AUTO_INCREMENT = 3")},
 		{"PostgreSQL 的建表语句带存储参数", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int) WITH (fillfactor = 70)")},
 		{"PostgreSQL 的建表语句带 ON COMMIT DROP", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int) ON COMMIT DROP")},
 		{"守卫之内的建表语句带 ON COMMIT PRESERVE ROWS", "postgres", script("true", "{{- if not (hasTable \"t\")}}\nCREATE TABLE t (a int) ON COMMIT PRESERVE ROWS\n{{- end }}")},
 		{"PostgreSQL 的建索引语句带存储参数与条件", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t USING gin (a) WITH (fastupdate = off) WHERE b IS NULL")},
-		{"PostgreSQL 的删表语句带 RESTRICT", "postgres", script("true", "DROP TABLE IF EXISTS t RESTRICT")},
-		{"PostgreSQL 的删索引语句带 CASCADE", "postgres", script("true", "DROP INDEX IF EXISTS i CASCADE")},
+		{"PostgreSQL 的删表语句带 RESTRICT", "postgres", script("false", "DROP TABLE IF EXISTS t RESTRICT")},
+		{"PostgreSQL 的删索引语句带 CASCADE", "postgres", script("false", "DROP INDEX IF EXISTS i CASCADE")},
 		{"加列语句的类型带长度与小数位、默认值带括号", "postgres", script("true", "ALTER TABLE t ADD COLUMN IF NOT EXISTS c numeric(10, 2) DEFAULT (0)")},
 		{"行尾只有 -- 的注释", "postgres", "-- @rollback_safe true\n--\n-- @statement\n--\nCREATE TABLE IF NOT EXISTS t (a int) -- 说明 --\n--"},
 		{"头部的行注释后面是制表符", "postgres", "-- @rollback_safe true\n--\t说明：-- 的后面是制表符\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)"},
@@ -201,29 +204,29 @@ func TestLoadRejectsNonRepeatableStatements(t *testing.T) {
 		{"既不处在守卫之内也不带修饰的删索引", "postgres", script("true", "DROP INDEX i"), "既不处在守卫之内，也不带 IF NOT EXISTS 或 IF EXISTS"},
 		{"守卫之外夹带语句", "postgres", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}\nCREATE INDEX IF NOT EXISTS i ON t (c)"), "守卫之外不得再出现语句"},
 		{"守卫之前夹带语句", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t (c)\n{{- if hasIndex \"t\" \"i\"}}\nDROP INDEX i\n{{- end }}"), "守卫之外不得再出现语句"},
-		{"首词是 RENAME", "mysql", script("true", "RENAME TABLE t TO t2"), "首词只能是 CREATE、ALTER、DROP"},
-		{"首词是 INSERT", "postgres", script("true", "INSERT INTO t (a) VALUES (1)"), "首词只能是 CREATE、ALTER、DROP"},
-		{"首词是 UPDATE", "postgres", script("true", "UPDATE t SET a = 1"), "首词只能是 CREATE、ALTER、DROP"},
+		{"mysql 目录里不带守卫的 RENAME TABLE", "mysql", script("true", "RENAME TABLE t TO t2"), "必须整条写在守卫之内"},
+		{"postgres 目录里的搬运数据语句", "postgres", script("false", "INSERT INTO t (a) SELECT b FROM u"), "只能写在 sqlite 目录的脚本里"},
+		{"postgres 目录里的保留自增计数语句", "postgres", script("false", "UPDATE sqlite_sequence SET seq = 10 WHERE name = 't'"), "只能写在 sqlite 目录的脚本里"},
 		{"首词是 DELETE", "postgres", script("true", "DELETE FROM t"), "首词只能是 CREATE、ALTER、DROP"},
 		{"首词是 TRUNCATE", "postgres", script("true", "TRUNCATE t"), "首词只能是 CREATE、ALTER、DROP"},
-		{"首行是注释、首词是 RENAME", "mysql", script("true", "-- 改名\nRENAME TABLE t TO t2"), "首词只能是 CREATE、ALTER、DROP"},
+		{"首行是注释的 RENAME TABLE 也不带守卫", "mysql", script("true", "-- 改名\nRENAME TABLE t TO t2"), "必须整条写在守卫之内"},
 		{"首行是注释、语句不处在守卫之内", "postgres", script("true", "-- 建表\nCREATE TABLE t (a int)"), "既不处在守卫之内，也不带 IF NOT EXISTS 或 IF EXISTS"},
 		{"mysql 目录里的 DROP INDEX IF EXISTS", "mysql", script("true", "DROP INDEX IF EXISTS i ON t"), "必须整条写在守卫之内"},
 		{"mysql 目录里不带守卫的加列", "mysql", script("true", "ALTER TABLE t ADD COLUMN IF NOT EXISTS c int"), "必须整条写在守卫之内"},
 		{"mysql 目录里不带守卫的建索引", "mysql", script("true", "CREATE INDEX IF NOT EXISTS i ON t (c)"), "必须整条写在守卫之内"},
 		{"mysql 目录里不带守卫的 DROP INDEX", "mysql", script("true", "DROP INDEX i ON t"), "必须整条写在守卫之内"},
-		{"mysql 目录里不带守卫的加约束语句", "mysql", script("true", "ALTER TABLE t ADD CONSTRAINT uq UNIQUE (a)"), "加载核对只认识 ALTER TABLE 的这些子句"},
-		{"守卫之内的改表名", "mysql", script("true", "{{if hasTable \"t\"}}\nALTER TABLE t RENAME TO t2\n{{end}}"), "加载核对只认识 ALTER TABLE 的这些子句"},
-		{"守卫之内的设置非空", "postgres", script("true", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t ALTER COLUMN c SET NOT NULL\n{{end}}"), "加载核对只认识 ALTER TABLE 的这些子句"},
-		{"守卫之内的改列名", "postgres", script("true", "{{if hasColumn \"t\" \"a\"}}\nALTER TABLE t RENAME COLUMN a TO b\n{{end}}"), "加载核对只认识 ALTER TABLE 的这些子句"},
-		{"不带 TYPE 的 ALTER COLUMN", "postgres", script("true", "ALTER TABLE t ALTER COLUMN c SET DEFAULT 1"), "加载核对只认识 ALTER TABLE 的这些子句"},
-		{"改表语句带两个子句", "mysql", script("true", "{{if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN a int, ADD COLUMN b int\n{{end}}"), "一条语句只带一个子句"},
+		{"mysql 目录里不带守卫的加约束语句", "mysql", script("true", "ALTER TABLE t ADD CONSTRAINT uq UNIQUE (a)"), "必须整条写在守卫之内"},
+		{"守卫之内的设置非空", "postgres", script("false", "{{if hasColumn \"t\" \"c\"}}\nALTER TABLE t ALTER COLUMN c SET NOT NULL\n{{end}}"), "守卫没有判断它操作的对象"},
+		{"不带 TYPE 的 ALTER COLUMN", "postgres", script("true", "ALTER TABLE t ALTER COLUMN c SET DEFAULT 1"), "既不处在守卫之内，也不带 IF NOT EXISTS 或 IF EXISTS"},
+		{"多子句改表语句的守卫只判断表", "mysql", script("false", "{{if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN a int, ADD COLUMN b int\n{{end}}"), "守卫没有判断它操作的对象"},
+		{"postgres 目录里的多子句改表语句", "postgres", script("false", "{{if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN a int, ADD COLUMN b int\n{{end}}"), "只能写在 mysql 目录的脚本里"},
+		{"dameng 目录里的多子句改表语句", "dameng", script("false", "{{if hasTable \"t\"}}\nALTER TABLE t MODIFY a varchar(64), ADD COLUMN b int\n{{end}}"), "只能写在 mysql 目录的脚本里"},
 		{"删索引语句带两个索引", "postgres", script("true", "DROP INDEX IF EXISTS a, b"), "一条语句只带一个子句"},
 		{"dameng 目录里的 ALTER TABLE DROP INDEX", "dameng", script("true", "{{if hasIndex \"t\" \"i\"}}\nALTER TABLE t DROP INDEX i\n{{end}}"), "达梦上 ALTER TABLE … DROP INDEX 是语法错误"},
 		{"dameng 目录里的 ALTER TABLE DROP INDEX IF EXISTS", "dameng", script("true", "ALTER TABLE t DROP INDEX IF EXISTS i"), "达梦上 ALTER TABLE … DROP INDEX 是语法错误"},
 		{"不认识的 CREATE 形式", "postgres", script("true", "CREATE VIEW v AS SELECT 1"), "不认识 CREATE VIEW"},
 		{"不认识的 DROP 形式", "postgres", script("true", "DROP VIEW IF EXISTS v"), "不认识 DROP VIEW"},
-		{"不认识的 ALTER 形式", "postgres", script("true", "ALTER INDEX i REBUILD"), "只认识 ALTER TABLE 语句"},
+		{"不认识的 ALTER 形式", "postgres", script("true", "ALTER INDEX i REBUILD"), "只认识 ALTER TABLE 与 ALTER SEQUENCE 语句"},
 		{"语句带末尾分号", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int);"), "脚本里的语句不带分号"},
 		{"语句块里没有语句", "postgres", script("true", "-- 只有注释"), "语句块里没有语句"},
 		{"语句被模板写法拆开", "postgres", script("true", "ALTER TABLE t ADD {{if hasTable \"t\"}}COLUMN{{end}} c int"), "ADD 子句没有对象"},
@@ -242,7 +245,7 @@ func TestLoadRejectsNonRepeatableStatements(t *testing.T) {
 		{"USING 后面的访问方法是字符串字面量", "postgres", script("true", "CREATE INDEX IF NOT EXISTS i ON t USING 'gin' (a)"), "USING 后面缺少访问方法的名字"},
 		{"建表语句多一个右括号", "postgres", script("true", "CREATE TABLE IF NOT EXISTS t (a int))"), "括号不配对"},
 		{"改列类型语句的括号没有闭合", "postgres", script("true", "{{- if ne (columnType \"t\" \"c\") \"text\"}}\nALTER TABLE t ALTER COLUMN c TYPE numeric(10,2\n{{- end }}"), "括号不配对"},
-		{"默认值后面的逗号带出第二个子句", "mysql", script("true", "{{if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN c varchar(10) DEFAULT '(', ADD COLUMN d int\n{{end}}"), "一条语句只带一个子句"},
+		{"默认值后面的逗号带出第二个子句", "mysql", script("false", "{{if hasTable \"t\"}}\nALTER TABLE t ADD COLUMN c varchar(10) DEFAULT '(', ADD COLUMN d int\n{{end}}"), "守卫没有判断它操作的对象"},
 		{"以字符串字面量写出的首词", "postgres", script("true", "'CREATE' TABLE t (a int)"), "首词只能是 CREATE、ALTER、DROP"},
 		{"关键字的位置是字符串字面量", "postgres", script("true", "CREATE 'TABLE' t (a int)"), "加载核对不认识 CREATE"},
 		{"关键字的位置是带引用符的标识符", "postgres", script("true", "CREATE \"TABLE\" t (a int)"), "加载核对不认识 CREATE"},
@@ -281,14 +284,15 @@ func TestLoadRejectsGuardObjectMismatch(t *testing.T) {
 		{"守卫判断另一列", "mysql", script("true", "{{- if not (hasColumn \"t\" \"another\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}")},
 		{"守卫判断另一张表的列", "mysql", script("true", "{{- if not (hasColumn \"another\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}")},
 		{"守卫判断另一张表", "sqlite", script("true", "{{- if hasTable \"another\"}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
-		{"hasColumn 守卫之内的删列换了列", "mysql", script("true", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN d\n{{- end }}")},
-		{"hasIndex 守卫之内的删索引换了索引", "mysql", script("true", "{{- if hasIndex \"t\" \"i\"}}\nDROP INDEX j ON t\n{{end}}")},
-		{"hasIndex 守卫之内的删索引换了表", "mysql", script("true", "{{- if hasIndex \"t\" \"i\"}}\nDROP INDEX i ON u\n{{end}}")},
+		{"hasColumn 守卫之内的删列换了列", "mysql", script("false", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN d\n{{- end }}")},
+		{"hasIndex 守卫之内的删索引换了索引", "mysql", script("false", "{{- if hasIndex \"t\" \"i\"}}\nDROP INDEX j ON t\n{{end}}")},
+		{"hasIndex 守卫之内的删索引换了表", "mysql", script("false", "{{- if hasIndex \"t\" \"i\"}}\nDROP INDEX i ON u\n{{end}}")},
 		{"hasIndex 守卫之内的建索引换了索引", "mysql", script("true", "{{- if not (hasIndex \"t\" \"i\")}}\nCREATE INDEX j ON t (c)\n{{end}}")},
 		{"hasIndex 守卫之内的建索引换了表", "mysql", script("true", "{{- if not (hasIndex \"t\" \"i\")}}\nCREATE INDEX i ON u (c)\n{{end}}")},
-		{"columnType 守卫之内的改类型换了列", "postgres", script("true", "{{- if eq (columnType \"t\" \"c\") \"text\"}}\nALTER TABLE t ALTER COLUMN d TYPE varchar(64)\n{{- end }}")},
-		{"else 分支里的语句换了表", "mysql", script("true", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE u ADD COLUMN c int\n{{end}}")},
-		{"嵌套的外层守卫换了表", "mysql", script("true", "{{- if hasTable \"u\"}}\n{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}\n{{- end }}")},
+		{"columnType 守卫之内的改类型换了列", "postgres", script("false", "{{- if eq (columnType \"t\" \"c\") \"text\"}}\nALTER TABLE t ALTER COLUMN d TYPE varchar(64)\n{{- end }}")},
+		{"MySQL 改列名的守卫判断新列名", "mysql", script("false", "{{- if not (hasColumn \"t\" \"new\")}}\nALTER TABLE t CHANGE COLUMN old new varchar(10)\n{{- end }}")},
+		{"else 分支里的语句换了表", "mysql", script("false", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE u ADD COLUMN c int\n{{end}}")},
+		{"嵌套的外层守卫换了表", "mysql", script("false", "{{- if hasTable \"u\"}}\n{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}\n{{- end }}")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -312,7 +316,7 @@ func TestLoadRejectsMissingObjectGuard(t *testing.T) {
 		{"只用 hasColumn 作删索引的守卫", "mysql", script("true", "{{- if hasColumn \"t\" \"c\"}}\nDROP INDEX i ON t\n{{end}}")},
 		{"只用 hasTable 作删索引的守卫", "mysql", script("true", "{{- if hasTable \"t\"}}\nDROP INDEX i ON t\n{{- end }}")},
 		{"只用 hasColumn 作改列类型的守卫", "postgres", script("true", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t ALTER COLUMN c TYPE varchar(64)\n{{- end }}")},
-		{"只用 hasColumn 作改列类型的守卫（达梦）", "dameng", script("true", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t MODIFY c varchar(64)\n{{- end }}")},
+		{"只用 hasColumn 作改列类型的守卫（达梦）", "dameng", script("false", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t MODIFY c varchar(64)\n{{- end }}")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -330,20 +334,15 @@ func TestLoadRejectsGuardDirection(t *testing.T) {
 		body string
 	}{
 		{"加列的守卫用肯定形式", "sqlite", script("true", "{{- if hasColumn \"t\" \"c\"}}\nALTER TABLE t ADD COLUMN c int\n{{- end }}")},
-		{"删列的守卫用否定形式", "mysql", script("true", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
+		{"删列的守卫用否定形式", "mysql", script("false", "{{- if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{- end }}")},
 		{"建索引的守卫用肯定形式", "mysql", script("true", "{{if hasIndex \"t\" \"i\"}}\nCREATE INDEX i ON t (c)\n{{end}}")},
-		{"删索引的守卫用否定形式", "mysql", script("true", "{{if not (hasIndex \"t\" \"i\")}}\nDROP INDEX i ON t\n{{end}}")},
+		{"删索引的守卫用否定形式", "mysql", script("false", "{{if not (hasIndex \"t\" \"i\")}}\nDROP INDEX i ON t\n{{end}}")},
 		{"建表的守卫用肯定形式", "sqlite", script("true", "{{if hasTable \"t\"}}\nCREATE TABLE t (a int)\n{{end}}")},
-		{"删表的守卫用否定形式", "postgres", script("true", "{{if not (hasTable \"t\")}}\nDROP TABLE t\n{{end}}")},
-		{"else 分支里加列的守卫用肯定形式", "postgres", script("true", "{{if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
-		{"MySQL 改列名的守卫用了旧列名", "mysql", script("true", "{{- if not (hasColumn \"t\" \"old\")}}\nALTER TABLE t CHANGE COLUMN old new varchar(10)\n{{- end }}")},
+		{"删表的守卫用否定形式", "postgres", script("false", "{{if not (hasTable \"t\")}}\nDROP TABLE t\n{{end}}")},
+		{"else 分支里加列的守卫用肯定形式", "postgres", script("false", "{{if not (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{else}}\nALTER TABLE t ADD COLUMN c int\n{{end}}")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if c.name == "MySQL 改列名的守卫用了旧列名" {
-				loadErr(t, c.dir, c.body, "守卫判断的是列 old，语句的列名是 new")
-				return
-			}
 			loadErr(t, c.dir, c.body, "守卫方向与语句不一致")
 		})
 	}
@@ -365,16 +364,15 @@ func TestLoadRejectsTemplateSyntax(t *testing.T) {
 		{"template 与 define", script("true", "{{define \"x\"}}CREATE TABLE IF NOT EXISTS t (a int){{template \"x\"}}"), "只能用 if、else、end"},
 		{"模板注释", script("true", "{{/* 说明 */}}\nCREATE TABLE IF NOT EXISTS t (a int)"), "只能用 if、else、end"},
 		{"条件带管道", script("true", "{{if hasTable \"t\" | not}}\nCREATE TABLE t (a int)\n{{end}}"), "条件只能是"},
-		{"条件是 and", script("true", "{{if and (hasTable \"t\") (hasColumn \"t\" \"c\")}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "条件只能是"},
 		{"eq 的另一个实参不是字符串字面量", script("true", "{{if eq (hasColumn \"t\" \"c\") true}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "条件只能是"},
-		{"eq 里放的是 hasColumn", script("true", "{{if eq (hasColumn \"t\" \"c\") \"x\"}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "只能是 columnType 的调用"},
+		{"eq 里放的是 hasColumn", script("true", "{{if eq (hasColumn \"t\" \"c\") \"x\"}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "只能是 columnType、columnDefault、columnCollation、primaryKeyName 的调用"},
 		{"eq 的两个实参都是 columnType", script("true", "{{if eq (columnType \"t\" \"c\") (columnType \"t\" \"d\")}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "条件只能是"},
 		{"columnType 单独作条件", script("true", "{{if columnType \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "只能出现在"},
 		{"hasTable 给了两个实参", script("true", "{{if hasTable \"t\" \"u\"}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "需要 1 个"},
 		{"hasColumn 少一个实参", script("true", "{{if hasColumn \"t\"}}\nALTER TABLE t ADD COLUMN c int\n{{end}}"), "需要 2 个"},
 		{"实参不是字符串字面量", script("true", "{{if hasColumn \"t\" c}}\nALTER TABLE t ADD COLUMN c int\n{{end}}"), "不是合法的模板"},
 		{"eq 比较里 columnType 的实参不是字符串字面量", script("true", "{{if eq (columnType \"t\" c) \"text\"}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "不是合法的模板"},
-		{"没有登记的守卫函数", script("true", "{{if hasConstraint \"t\" \"c\"}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "不是合法的模板"},
+		{"没有登记的守卫函数", script("true", "{{if hasView \"t\"}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "不是合法的模板"},
 		{"多余的 end", script("true", "CREATE TABLE IF NOT EXISTS t (a int)\n{{end}}"), "不是合法的模板"},
 		{"if 没有结束", script("true", "{{if hasTable \"t\"}}\nALTER TABLE t DROP COLUMN c"), "不是合法的模板"},
 		{"else 没有对应的 if", script("true", "{{else}}\nALTER TABLE t DROP COLUMN c\n{{end}}"), "不是合法的模板"},
@@ -412,7 +410,6 @@ func TestLoadRejectsMalformedFiles(t *testing.T) {
 		{"头部的行注释后面直接接文字", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- 说明\n--注释\n-- @rollback_safe true\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n"}, "第一个标记行之前的注释 \"--注释\"：行注释 -- 的后面必须跟空白或是行尾"},
 		{"声明写在标记行之后", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe true\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n-- @rollback_safe false\n"}, "声明只能写在第一个标记行之前"},
 		{"标记行之前有语句", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe true\nSELECT 1\n-- @statement\nCREATE TABLE IF NOT EXISTS t (a int)\n"}, "只能有注释与声明"},
-		{"没有语句块", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): "-- @rollback_safe true\n"}, "没有语句块"},
 		{"行注释后面不跟空白", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): script("true", "--注释\nCREATE TABLE IF NOT EXISTS t (a int)")}, "-- 的后面必须跟空白"},
 		{"行注释后面直接接文字", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): script("true", "CREATE TABLE IF NOT EXISTS t (a int) --cmt")}, "-- 的后面必须跟空白"},
 		{"块注释没有结束", map[string]string{scriptPath("sqlite", TrackMain, 2, "change"): script("true", "/* 说明\nCREATE TABLE IF NOT EXISTS t (a int)")}, "没有结束"},
@@ -617,7 +614,7 @@ func TestRenderEvaluatesGuardsPerStatement(t *testing.T) {
 // TestSplitThenRenderPerBlock 是注释、空白、模板与标记行的交互：先按标记行切分，再把每个语句块单独当作
 // 模板渲染。一个语句块里的模板动作不能跨到另一个语句块，有缩进的 -- @statement 是语句的一部分。
 func TestSplitThenRenderPerBlock(t *testing.T) {
-	text := "-- @rollback_safe true\n\n-- 说明\n-- @statement \n{{- if hasColumn \"t\" \"c\"}}\n-- 注释\n\nALTER TABLE t DROP COLUMN c\n{{- end }}\n-- @statement\n{{- if not (hasColumn \"t\" \"d\")}}\nALTER TABLE t ADD COLUMN d int\n{{- end }}\n"
+	text := "-- @rollback_safe false\n\n-- 说明\n-- @statement \n{{- if hasColumn \"t\" \"c\"}}\n-- 注释\n\nALTER TABLE t DROP COLUMN c\n{{- end }}\n-- @statement\n{{- if not (hasColumn \"t\" \"d\")}}\nALTER TABLE t ADD COLUMN d int\n{{- end }}\n"
 	_, blocks, err := splitScript(text, "x")
 	if err != nil {
 		t.Fatalf("切分失败: %v", err)
