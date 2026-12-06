@@ -22,9 +22,9 @@ type ConnPool = gorm.ConnPool
 
 // Handle 是一个数据库句柄：连接与它的方言绑在一起。主库与日志库各有一个。
 //
-// 句柄上的链式方法与 GORM 的同名方法签名相同、语义相同，返回的仍是带同一方言的句柄；
-// 只有 Group 更严：每个参数是一个列名、一个 clause.Column 或句柄 TimeBucket 的结果。
-// 创建、查询、更新、删除这些执行方法照常在内嵌的 GORM 连接上调用，返回的 *gorm.DB
+// 句柄上的链式方法与 GORM 的同名方法签名相同，返回的仍是带同一方言的句柄。Select 与 Distinct 的实参都是
+// 普通名字时，查询语句里的列名由方言加引号；Group 更严：每个参数是一个列名、一个 clause.Column 或句柄
+// TimeBucket 的结果。创建、查询、更新、删除这些执行方法照常在内嵌的 GORM 连接上调用，返回的 *gorm.DB
 // 只用来取 Error 与 RowsAffected。
 type Handle struct {
 	*gorm.DB
@@ -161,14 +161,43 @@ func (h *Handle) Table(name string, args ...any) *Handle {
 	return h.bind(h.DB.Table(name, unwrap(args)...))
 }
 
-// Distinct 查询时去重；带参数时同时指定查询的列。
+// Distinct 查询时去重；带参数时同时指定查询的列，参数的写法与 Select 相同。
 func (h *Handle) Distinct(args ...any) *Handle {
-	return h.bind(h.DB.Distinct(unwrap(args)...))
+	return h.bind(quotePlainColumns(h.DB.Distinct(unwrap(args)...)))
 }
 
-// Select 指定查询、创建、更新所用的列。
+// Select 指定查询、创建、更新所用的列。实参是一个普通名字的 string，或由 string 与 []string 组成且每一个都是
+// 一个普通名字时（如 Select("id", "name")），查询语句里的这些列名由方言加引号。带 ? 的写法与其它实参
+// 照原样交给 GORM：模型字段的 Go 名字（如 Select("Username")）在语句解析到模型时由 GORM 取字段的列名。
 func (h *Handle) Select(query any, args ...any) *Handle {
-	return h.bind(h.DB.Select(query, unwrap(args)...))
+	return h.bind(quotePlainColumns(h.DB.Select(query, unwrap(args)...)))
+}
+
+// quotePlainColumns 在 GORM 连接 tx 选出的列全部是普通名字时，给它的语句换上列名由方言加引号的 SELECT 子句。
+// 选出的列里有表达式或一个列都没有时原样返回 tx；SELECT 子句已经写成表达式时（带参数的 Select，如
+// Select("?, COUNT(*)", column)）同样原样返回，表达式优先于语句的 Selects。创建、更新语句写入的列照常取自
+// 语句的 Selects。
+func quotePlainColumns(tx *gorm.DB) *gorm.DB {
+	columns := make([]clause.Column, 0, len(tx.Statement.Selects))
+	for _, name := range tx.Statement.Selects {
+		if !isPlainName(name) {
+			return tx
+		}
+		columns = append(columns, clause.Column{Name: name})
+	}
+	if len(columns) == 0 {
+		return tx
+	}
+	if selectClause, ok := tx.Statement.Clauses["SELECT"]; ok && selectClause.Expression != nil {
+		if _, plain := selectClause.Expression.(clause.Select); !plain {
+			return tx
+		}
+	}
+	tx.Statement.Clauses["SELECT"] = clause.Clause{
+		Name:       "SELECT",
+		Expression: clause.Select{Distinct: tx.Statement.Distinct, Columns: columns},
+	}
+	return tx
 }
 
 // Omit 指定创建、更新、查询时忽略的列。
@@ -268,6 +297,23 @@ func (h *Handle) Group(columns ...any) *Handle {
 	}
 	tx.Statement.AddClause(clause.GroupBy{Columns: grouped})
 	return h.bind(tx)
+}
+
+// isPlainName 判断 name 是不是单个普通名字：由小写字母、数字与下划线组成，不以数字开头（如 id、user_id）。
+// 模型字段的 Go 名字带有大写字母，不是普通名字。
+func isPlainName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r == '_':
+		case i > 0 && r >= '0' && r <= '9':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // isPlainIdentifier 判断 name 是不是单个普通标识符：非空，只由字母、数字、下划线组成。
