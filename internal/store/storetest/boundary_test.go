@@ -25,8 +25,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// 守门：Gate A 约束全仓的非测试文件，Gate B 约束资源包与 internal/store/account 的非测试文件。
-// 规则编号出现在报错信息与 boundary_allow.txt 里。
+// 守门：Gate A 约束全仓的非测试文件，Gate B 的 B1 到 B4 约束资源包与 internal/store/account 的非测试
+// 文件，B5 约束全模块里经句柄或 GORM 写出 SQL 的位置（测试文件同样受检）。规则编号出现在报错信息与
+// boundary_allow.txt 里。
 //
 // Gate A（全仓非测试文件）：
 //   - A1 internal/store 之外不得导入 GORM、数据库驱动与 database/sql。
@@ -36,7 +37,7 @@ import (
 //     自己可以导入 storetest。
 //   - A4 导入 internal/infra/db 的文件只有例外清单里 A4 条目列出的那些。
 //
-// Gate B（资源包与 internal/store/account 的非测试文件）：
+// Gate B（B1 到 B4 约束资源包与 internal/store/account 的非测试文件；B5 的检查范围见 B5 一条）：
 //   - B1 不得导入 internal/infra/db、dbmigrate、accountstore、database/sql 与任何数据库驱动；
 //     从 gorm.io 只能导入 gorm.io/gorm 与 gorm.io/gorm/clause。
 //   - B2 不得绕过句柄使用 GORM：GORM 的导出方法与导出字段里，句柄自己声明的方法与设计放行的名字
@@ -54,7 +55,10 @@ import (
 //     类型常量，Locking 的 Strength 另允许 clause 包的锁强度常量；clause.Insert、clause.Update、
 //     clause.Delete 的 Modifier 不得书写。
 //   - B4 同一条调用链上出现 Limit 或 Offset 后，不得以 Delete 或 Update 类方法结尾。
-//
+//   - B5 SQL 片段里不出现标识符：全模块里经 dbstore 句柄或 GORM 连接写出的 SQL 片段（字符串字面量与
+//     字符串常量，测试文件里的同样受检）去掉单引号字符串与 ? 之后，每个单词要么在关键字表里，要么是
+//     后面紧跟左括号的函数名；只收名字的方法（Table、Select、Distinct、Group、Pluck）接受单个普通
+//     名字。查询数据库自身信息的语句按文件登记在例外清单里，登记只豁免这一类语句。
 // 选择器一律按文件的导入表解析本地名，不按文本匹配：包名可以与目录名不一致（dbstore 的
 // 目录是 db），导入可以带别名，也可以点导入（此时标识符不带包名，按名字归属到点导入的包）。
 // 函数内有与包名同名的声明（接收者、形参、:= 或 var 声明）时，这个名字在声明的生效范围内指向
@@ -94,11 +98,12 @@ const (
 	ruleB2 = "B2"
 	ruleB3 = "B3"
 	ruleB4 = "B4"
+	ruleB5 = "B5"
 )
 
 var (
 	gateARules = []string{ruleA1, ruleA2, ruleA3, ruleA4}
-	gateBRules = []string{ruleB1, ruleB2, ruleB3, ruleB4}
+	gateBRules = []string{ruleB1, ruleB2, ruleB3, ruleB4, ruleB5}
 	// allRules 是全部规则编号，也是同一个文件的多条登记在 boundary_allow.txt 里的先后顺序。
 	allRules = slices.Concat(gateARules, gateBRules)
 )
@@ -249,6 +254,25 @@ var gateExceptions = []gateException{
 	{path: "internal/store/storetest", rule: ruleA4, reason: "测试底座按生产方式打开连接"},
 	{path: "internal/store/stored_media/large_blob.go", rule: ruleB1, kinds: []string{kindGormSubpath}, reason: "GORM 的 DDL 类型钩子签名是固定的"},
 	{path: "internal/store/stored_media/large_blob.go", rule: ruleB2, kinds: []string{"selector/Dialector", "gorm-root/", "gorm-dot", kindDBPointer}, reason: "GORM 的 DDL 类型钩子签名是固定的"},
+	{path: "internal/store/db/dameng.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "启动校验读取达梦实例的参数（V$DM_INI 视图）"},
+	{path: "internal/store/db/identity.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "读取数据库自身的标识：PostgreSQL 的 pg_ 系统表与函数、达梦的 V$ 视图、MySQL 的 @@ 变量"},
+	{path: "internal/store/db/init.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "启动时经 information_schema 核对 MySQL 库的字符集与各表的排序规则"},
+	{path: "internal/store/db/migrate/init.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "迁移经 pg_ 系统表与 information_schema 读取列的类型"},
+	{path: "internal/store/db/migrate/db_premigrate_postgres_sequences.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "迁移经 pg_ 系统表列出当前模式里属于应用各表的序列"},
+	{path: "internal/store/db/dsn_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 PRAGMA 读取 SQLite 连接的设置"},
+	{path: "internal/store/db/init_dsn_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 PRAGMA 读取 SQLite 连接的设置"},
+	{path: "internal/store/db/sqlite_tx_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 PRAGMA 读取 SQLite 连接的设置"},
+	{path: "internal/store/user/db_error_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 PRAGMA 读取 SQLite 连接的设置"},
+	{path: "internal/store/db/keyed_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例读取达梦当前会话的事务（V$TRX 视图）"},
+	{path: "internal/store/db/upsert_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例读取达梦当前会话的事务（V$TRX 视图）"},
+	{path: "internal/store/dialect/contract_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例读取达梦当前会话的事务与锁等待（V$TRX、V$TRXWAIT 视图）"},
+	{path: "internal/store/db/legacy_unique_constraints_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 information_schema.table_constraints 与 pg_indexes 核对库里现存的约束与索引"},
+	{path: "internal/store/db/legacy_unique_constraints_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 sqlite_master 核对库里现存的索引"},
+	{path: "internal/store/db/migrate/e2e_legacy_upgrade_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 information_schema.columns 读取列的类型"},
+	{path: "internal/store/db/migrate/legacy_unique_cleanup_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 information_schema.table_constraints 核对库里现存的约束"},
+	{path: "internal/store/db/migrate/db_premigrate_postgres_sequences_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 pg_ 系统表核对当前模式里的序列与它们所属的表"},
+	{path: "internal/store/db/migrate/lock_lost_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例经 information_schema.PROCESSLIST 核对 MySQL 会话的状态"},
+	{path: "internal/store/db/schema/schema_live_test.go", rule: ruleB5, kinds: []string{kindB5SystemInfo}, reason: "用例读取 MySQL 会话的系统变量（@@session）"},
 }
 
 // ruleScope 说明文件按它在仓库里的位置受哪组规则约束：A1、A2 只约束 internal/store 之外的文件，
@@ -340,11 +364,30 @@ func loadGate(t *testing.T) *gate {
 	return g
 }
 
+// loadGateWithTests 读取并索引仓库里全部 Go 文件，测试文件也在内。
+func loadGateWithTests(t *testing.T) *gate {
+	t.Helper()
+	g, err := repoGateWithTests()
+	if err != nil {
+		t.Fatalf("读取仓库源码失败: %v", err)
+	}
+	return g
+}
+
 // skippedDirNames 是全仓扫描不进入的目录：依赖目录、Git 自身的目录，以及 Go 工具链不当作
 // 源码的 testdata（其中的 .go 文件是测试的输入，不参与编译，守门样例也放在这里）。
 var skippedDirNames = []string{".git", "node_modules", "vendor", "testdata"}
 
-var repoGate = sync.OnceValues(func() (*gate, error) {
+var (
+	// repoGate 索引仓库里全部非测试 Go 文件：Gate A 与 B1 到 B4 只检查非测试文件。
+	repoGate = sync.OnceValues(func() (*gate, error) { return loadRepoGate(false) })
+	// repoGateWithTests 另外索引测试文件，供 B5 使用：B5 的检查范围包括测试代码里经句柄或 GORM 写出的
+	// SQL。
+	repoGateWithTests = sync.OnceValues(func() (*gate, error) { return loadRepoGate(true) })
+)
+
+// loadRepoGate 读取并索引仓库里的 Go 文件，withTests 为 false 时只要非测试文件。
+func loadRepoGate(withTests bool) (*gate, error) {
 	root, err := repoRootPath()
 	if err != nil {
 		return nil, err
@@ -361,7 +404,7 @@ var repoGate = sync.OnceValues(func() (*gate, error) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+		if !strings.HasSuffix(d.Name(), ".go") || (!withTests && strings.HasSuffix(d.Name(), "_test.go")) {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
@@ -375,28 +418,44 @@ var repoGate = sync.OnceValues(func() (*gate, error) {
 		return nil, fmt.Errorf("遍历仓库 %s 失败: %w", root, err)
 	}
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("仓库 %s 下没有找到非测试 Go 文件", root)
+		return nil, fmt.Errorf("仓库 %s 下没有找到 Go 文件", root)
 	}
 	slices.Sort(paths)
 
-	g := &gate{fset: token.NewFileSet(), byDir: map[string]*sourcePackage{}}
+	g := &gate{fset: token.NewFileSet(), byDir: map[string]*sourcePackage{}, files: map[string]*sourceFile{}, externalTestPackages: map[string]*sourcePackage{}}
 	var parseErrors []error
-	for _, path := range paths {
-		parsed, err := parser.ParseFile(g.fset, filepath.Join(root, filepath.FromSlash(path)), nil, 0)
-		if err != nil {
-			parseErrors = append(parseErrors, fmt.Errorf("解析 %s 失败: %w", path, err))
-			continue
+	// 非测试文件先入索引：目录对应的包由它的非测试文件确定，测试文件随后归入。
+	for _, wantTest := range []bool{false, true} {
+		for _, path := range paths {
+			if strings.HasSuffix(path, "_test.go") != wantTest {
+				continue
+			}
+			parsed, err := parser.ParseFile(g.fset, filepath.Join(root, filepath.FromSlash(path)), nil, 0)
+			if err != nil {
+				parseErrors = append(parseErrors, fmt.Errorf("解析 %s 失败: %w", path, err))
+				continue
+			}
+			dir := pathDir(path)
+			pkg := g.byDir[dir]
+			if pkg != nil && pkg.name != parsed.Name.Name {
+				// 包名与同目录非测试文件不同的测试文件属于外部测试包，是另一个包。
+				pkg = g.externalTestPackages[dir+":"+parsed.Name.Name]
+			}
+			if pkg == nil {
+				pkg = &sourcePackage{dir: dir, name: parsed.Name.Name}
+				g.packages = append(g.packages, pkg)
+				if g.byDir[dir] == nil {
+					g.byDir[dir] = pkg
+				}
+				if wantTest {
+					g.externalTestPackages[dir+":"+parsed.Name.Name] = pkg
+				}
+			}
+			src := newSourceFile(path, g.fset, parsed)
+			src.pkg = pkg
+			pkg.files = append(pkg.files, src)
+			g.files[path] = src
 		}
-		dir := pathDir(path)
-		pkg := g.byDir[dir]
-		if pkg == nil {
-			pkg = &sourcePackage{dir: dir}
-			g.byDir[dir] = pkg
-			g.packages = append(g.packages, pkg)
-		}
-		src := newSourceFile(path, g.fset, parsed)
-		src.pkg = pkg
-		pkg.files = append(pkg.files, src)
 	}
 	if len(parseErrors) > 0 {
 		return nil, errors.Join(parseErrors...)
@@ -408,7 +467,7 @@ var repoGate = sync.OnceValues(func() (*gate, error) {
 		return nil, err
 	}
 	return g, nil
-})
+}
 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
@@ -423,11 +482,16 @@ func pathDir(path string) string {
 	return "."
 }
 
-// gate 是仓库非测试源码的索引。
+// gate 是仓库源码的索引：files 按路径索引全部入索引的文件，packages 是它们所属的包，byDir 是各目录
+// 下非测试文件所在的包（没有非测试文件的目录是测试文件所在的包），externalTestPackages 是外部
+// 测试包（包名带 _test 后缀的测试文件）。
 type gate struct {
 	fset     *token.FileSet
 	packages []*sourcePackage
 	byDir    map[string]*sourcePackage
+	// externalTestPackages 的键是「目录:包名」。
+	externalTestPackages map[string]*sourcePackage
+	files                map[string]*sourceFile
 	// handleMethods 是 dbstore 包里 *Handle 上声明的方法，见 indexHandleMethods。
 	handleMethods []handleMethod
 }
@@ -447,6 +511,9 @@ func (g *gate) indexHandleMethods() error {
 		return fmt.Errorf("%s 目录下没有非测试 Go 文件", dir)
 	}
 	for _, src := range g.byDir[dir].files {
+		if src.isTest {
+			continue
+		}
 		for _, decl := range src.file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || !hasHandleReceiver(fn) {
@@ -544,22 +611,29 @@ func (g *gate) exportedNames(dir string) []string {
 	return names
 }
 
-// check 按文件在仓库里的位置对它做守门检查，返回未被例外清单豁免的违规。
-func (g *gate) check(src *sourceFile, scope ruleScope, path string) []violation {
+// check 按文件在仓库里的位置对它做守门检查，返回未被例外清单豁免的违规。Gate A 与 B1 到 B4 只检查
+// 非测试文件；B5 检查全部文件，b5 为 false 时不检查 B5（其它规则的样例里为说明本规则而写的 SQL 片段
+// 不受 B5 约束）。
+func (g *gate) check(src *sourceFile, scope ruleScope, path string, b5 bool) []violation {
 	src.bind(g)
 	c := &ruleChecker{gate: g, src: src, path: path}
-	// A3、A4 约束全仓的非测试文件；A1、A2 与 Gate B 按文件的位置生效。
-	c.checkA3()
-	c.checkA4()
-	if scope.outsideStore {
-		c.checkA1()
-		c.checkA2()
+	if !src.isTest {
+		// A3、A4 约束全仓的非测试文件；A1、A2 与 Gate B 按文件的位置生效。
+		c.checkA3()
+		c.checkA4()
+		if scope.outsideStore {
+			c.checkA1()
+			c.checkA2()
+		}
+		if scope.resource {
+			c.checkB1()
+			c.checkB2()
+			c.checkB3()
+			c.checkB4()
+		}
 	}
-	if scope.resource {
-		c.checkB1()
-		c.checkB2()
-		c.checkB3()
-		c.checkB4()
+	if b5 {
+		c.checkB5()
 	}
 	var kept []violation
 	for _, v := range c.violations {
@@ -576,16 +650,18 @@ func (g *gate) check(src *sourceFile, scope ruleScope, path string) []violation 
 	return kept
 }
 
-// sourcePackage 是一个目录里的非测试源码。
+// sourcePackage 是一个包的源码：目录下的非测试文件与包内测试文件，或者一个外部测试包。
 type sourcePackage struct {
 	dir   string
+	name  string
 	files []*sourceFile
 	// names 是包级声明的全部名字（方法名除外：方法名不在包块里）。
 	names map[string]bool
 	// vars 是包级变量与常量。
 	vars map[string]*varDecl
-	// types 是包级声明的具名类型：类型名 → 它的类型表达式。
-	types map[string]ast.Expr
+	// types 是包级声明的具名类型：类型名 → 它的类型表达式；typeFiles 是声明它们的文件。
+	types     map[string]ast.Expr
+	typeFiles map[string]*sourceFile
 	// funcs、methods 是本包声明的函数与方法，按名字索引。
 	funcs   map[string][]*sourceFunc
 	methods map[string][]*sourceFunc
@@ -601,6 +677,7 @@ func (p *sourcePackage) index() {
 	p.names = map[string]bool{}
 	p.vars = map[string]*varDecl{}
 	p.types = map[string]ast.Expr{}
+	p.typeFiles = map[string]*sourceFile{}
 	p.funcs = map[string][]*sourceFunc{}
 	p.methods = map[string][]*sourceFunc{}
 	for _, src := range p.files {
@@ -621,6 +698,7 @@ func (p *sourcePackage) index() {
 					case *ast.TypeSpec:
 						p.names[s.Name.Name] = true
 						p.types[s.Name.Name] = s.Type
+						p.typeFiles[s.Name.Name] = src
 					case *ast.ValueSpec:
 						typ, values := s.Type, s.Values
 						if d.Tok == token.CONST {
@@ -633,7 +711,7 @@ func (p *sourcePackage) index() {
 						}
 						for i, name := range s.Names {
 							p.names[name.Name] = true
-							v := &varDecl{name: name.Name, typ: typ, isConst: d.Tok == token.CONST}
+							v := &varDecl{name: name.Name, typ: typ, isConst: d.Tok == token.CONST, file: src}
 							if len(values) == len(s.Names) {
 								v.values = []ast.Expr{values[i]}
 							}
@@ -646,12 +724,13 @@ func (p *sourcePackage) index() {
 	}
 }
 
-// sourceFile 是一个非测试 Go 文件及其索引。
+// sourceFile 是一个 Go 文件及其索引；isTest 说明它是测试文件。
 type sourceFile struct {
-	path string
-	fset *token.FileSet
-	file *ast.File
-	pkg  *sourcePackage
+	path   string
+	isTest bool
+	fset   *token.FileSet
+	file   *ast.File
+	pkg    *sourcePackage
 
 	selectors  []*ast.SelectorExpr
 	calls      []*ast.CallExpr
@@ -668,7 +747,7 @@ type sourceFile struct {
 }
 
 func newSourceFile(path string, fset *token.FileSet, file *ast.File) *sourceFile {
-	src := &sourceFile{path: path, fset: fset, file: file}
+	src := &sourceFile{path: path, isTest: strings.HasSuffix(path, "_test.go"), fset: fset, file: file}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.SelectorExpr:
@@ -722,6 +801,9 @@ func (src *sourceFile) bind(g *gate) {
 		}
 	}
 	src.decls = collectLocalDecls(src.file)
+	for _, d := range src.decls {
+		d.file = src
+	}
 	src.refs = src.bareRefs()
 	src.literalTypes = src.compositeLiteralTypes()
 }
@@ -913,13 +995,18 @@ var predeclaredIdentifiers = map[string]bool{
 
 // varDecl 是一处变量或常量声明：显式类型与右值至少有其一。
 type varDecl struct {
-	name      string
-	typ       ast.Expr   // 显式类型；由右值推断类型时为 nil
-	values    []ast.Expr // 右值，每个名字各有一个；多值调用或省略写法无法逐个对应时为空
-	rangeSeq  ast.Expr   // range 子句声明的迭代值变量：被遍历的表达式，类型是它的元素类型
-	rangeKey  ast.Expr   // range 子句声明的迭代键变量：被遍历的表达式，类型是它的键类型
-	isConst   bool
-	isLocal   bool
+	name     string
+	typ      ast.Expr   // 显式类型；由右值推断类型时为 nil
+	values   []ast.Expr // 右值，每个名字各有一个；多值调用或省略写法无法逐个对应时为空
+	rangeSeq ast.Expr   // range 子句声明的迭代值变量：被遍历的表达式，类型是它的元素类型
+	rangeKey ast.Expr   // range 子句声明的迭代键变量：被遍历的表达式，类型是它的键类型
+	isConst  bool
+	isLocal  bool
+	file     *sourceFile // 声明所在的文件，类型表达式里的名字按它的导入表解析
+	// multi 是一次多值赋值右边给出多个值的那个表达式，index 是这个名字是其中第几个结果；单值声明上
+	// 两者为零值。
+	multi     ast.Expr
+	index     int
 	scopeFrom token.Pos // 函数内的声明从这个位置起生效
 	scopeTo   token.Pos // 到这个位置止
 }
@@ -945,17 +1032,23 @@ func (d *varDecl) fromTimeBucket() bool {
 // collectLocalDecls 收集文件里函数内的变量声明及其生效范围，供按名字解析局部变量。
 func collectLocalDecls(file *ast.File) []*varDecl {
 	var decls []*varDecl
-	// add 登记一条声明里各个名字：第 i 个名字对应第 i 个右值，个数对不上时不带右值。
-	add := func(names []*ast.Ident, typ ast.Expr, values []ast.Expr, from, to token.Pos) {
+	// add 登记一条声明里各个名字：第 i 个名字对应第 i 个右值，个数对不上时不带右值；isConst 说明这是不是
+	// const 声明。
+	add := func(names []*ast.Ident, typ ast.Expr, values []ast.Expr, isConst bool, from, to token.Pos) {
 		for i, name := range names {
 			if name.Name == "_" {
 				continue
 			}
 			var own []ast.Expr
-			if len(values) == len(names) {
+			v := &varDecl{name: name.Name, typ: typ, isConst: isConst, isLocal: true, scopeFrom: from, scopeTo: to}
+			switch {
+			case len(values) == len(names):
 				own = []ast.Expr{values[i]}
+			case len(values) == 1:
+				v.multi, v.index = values[0], i
 			}
-			decls = append(decls, &varDecl{name: name.Name, typ: typ, values: own, isLocal: true, scopeFrom: from, scopeTo: to})
+			v.values = own
+			decls = append(decls, v)
 		}
 	}
 	// namesOf 取赋值左边或 range 子句里的名字，不是标识符的位置用空名占位以保持与右值对齐。
@@ -975,7 +1068,7 @@ func collectLocalDecls(file *ast.File) []*varDecl {
 		switch s := s.(type) {
 		case *ast.AssignStmt:
 			if s.Tok == token.DEFINE {
-				add(namesOf(s.Lhs), nil, s.Rhs, s.End(), block.End())
+				add(namesOf(s.Lhs), nil, s.Rhs, false, s.End(), block.End())
 			}
 		case *ast.DeclStmt:
 			decl, ok := s.Decl.(*ast.GenDecl)
@@ -984,7 +1077,7 @@ func collectLocalDecls(file *ast.File) []*varDecl {
 			}
 			for _, spec := range decl.Specs {
 				vs := spec.(*ast.ValueSpec)
-				add(vs.Names, vs.Type, vs.Values, s.End(), block.End())
+				add(vs.Names, vs.Type, vs.Values, decl.Tok == token.CONST, s.End(), block.End())
 			}
 		case *ast.RangeStmt:
 			if s.Tok == token.DEFINE {
@@ -997,7 +1090,7 @@ func collectLocalDecls(file *ast.File) []*varDecl {
 				}
 				// 迭代变量从循环体起生效：range 之后的表达式按外层的含义解析。
 				before := len(decls)
-				add(namesOf(exprs), nil, nil, s.Body.Pos(), s.Body.End())
+				add(namesOf(exprs), nil, nil, false, s.Body.Pos(), s.Body.End())
 				// 迭代值变量的类型是被遍历表达式的元素类型，迭代键变量（写成 _ 时不登记）只在遍历 map 时有类型。
 				for _, d := range decls[before:] {
 					switch {
@@ -1018,7 +1111,7 @@ func collectLocalDecls(file *ast.File) []*varDecl {
 				continue
 			}
 			for _, field := range list.List {
-				add(field.Names, field.Type, nil, body.Pos(), body.End())
+				add(field.Names, field.Type, nil, false, body.Pos(), body.End())
 			}
 		}
 	}
@@ -2137,6 +2230,661 @@ func chainHasLimitOrOffset(expr ast.Expr) bool {
 	}
 }
 
+// b5StatementMethods 的第一个实参是原样写出的 SQL（Order 的排序表达式、Raw 与 Exec 的语句），其余
+// 实参是绑定值。
+var b5StatementMethods = []string{"Order", "Raw", "Exec"}
+
+// b5NameMethods 是只收名字的方法，实参是单个普通名字时由句柄或 GORM 按方言引用（R3）：Table、Select、
+// Distinct、Group 的每个实参都是名字，Pluck 只有第一个实参是列名。
+var b5NameMethods = []string{"Table", "Select", "Distinct", "Group", "Pluck"}
+
+// B5 违规的小项。identifier 是片段里出现标识符；system-info 是查询数据库自身信息的语句（R6）里出现
+// 系统对象的名字，只在例外清单登记了这一小项的文件里豁免，这些文件里的其它语句照样报出；
+// dotted-placeholder 是两个 ? 之间用点号连接。
+const (
+	kindB5Identifier        = "identifier"
+	kindB5SystemInfo        = "system-info"
+	kindB5DottedPlaceholder = "dotted-placeholder"
+)
+
+// b5Keywords 是 B5 的关键字表：SQL 片段的文本里除 ?、单引号字符串与函数名之外，只能出现表里的词。
+// 依次是查询与修改语句的关键字、DDL 的关键字（含 PostgreSQL 的 ALTER TABLE 与授权语句用到的词）、
+// 数据类型名，以及迁移代码与测试夹具的建表、设置语句里各库的固定写法。
+var b5Keywords = map[string]bool{}
+
+func init() {
+	for _, word := range strings.Fields("select from where by having order inner left right outer full cross join on union all " +
+		"intersect except and or not in is null like escape between exists distinct as asc desc case when " +
+		"then else end limit offset update set insert into values delete create drop alter table column " +
+		"index constraint if true false " +
+		"add default using schema cascade grant revoke to off " +
+		"integer int bigint numeric serial bigserial datetime regclass current_user session_user " +
+		"autoincrement collate nocase identity_insert") {
+		b5Keywords[word] = true
+	}
+}
+
+// systemInfoRes 匹配数据库自身对象的名字：information_schema 里的表、pg_ 开头的系统表与函数、all_ 开头
+// 的视图、达梦 V$ 开头的视图、SQLite 的 sqlite_master 与 pragma_ 开头的表值函数、PRAGMA 语句，以及
+// MySQL 的 @@ 变量。
+var systemInfoRes = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\binformation_schema\b`),
+	regexp.MustCompile(`(?i)\bpg_\w+`),
+	regexp.MustCompile(`(?i)\ball_\w+`),
+	regexp.MustCompile(`(?i)\bv\$`),
+	regexp.MustCompile(`(?i)\bsqlite_(master|schema)\b`),
+	regexp.MustCompile(`(?i)\bpragma_\w+\b`),
+	regexp.MustCompile(`(?i)\bpragma\s+\w+`),
+	regexp.MustCompile(`@@\w+`),
+}
+
+// b5DottedPlaceholderRe 匹配用点号连接的两个 ?。
+var b5DottedPlaceholderRe = regexp.MustCompile(`\?\s*\.\s*\?`)
+
+// isSystemInfoStatement 判断 SQL 文本是不是查询数据库自身信息的语句（R6）。
+func isSystemInfoStatement(text string) bool {
+	return slices.ContainsFunc(systemInfoRes, func(re *regexp.Regexp) bool { return re.MatchString(text) })
+}
+
+// b5WithoutStrings 去掉 SQL 文本里的单引号字符串（两个连写的单引号是字符串里的一个单引号）。
+func b5WithoutStrings(text string) string {
+	var kept strings.Builder
+	run := []rune(text)
+	for i := 0; i < len(run); {
+		if run[i] != '\'' {
+			kept.WriteRune(run[i])
+			i++
+			continue
+		}
+		i++
+		for i < len(run) {
+			if run[i] == '\'' {
+				if i+1 < len(run) && run[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				break
+			}
+			i++
+		}
+		i++
+	}
+	return kept.String()
+}
+
+// b5FixedForms 是由几个词组成的固定写法。key、type、group、text 同时是应用的列名，单独出现时是标识符；
+// 它们只在这些写法里是关键字：建表语句里的 PRIMARY KEY，GROUP BY，PostgreSQL 改列类型的 ALTER COLUMN ? TYPE
+// text，以及改成 text 的类型转换（::text 与 CAST(… AS text)）。
+var b5FixedForms = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bprimary\s+key\b`),
+	regexp.MustCompile(`(?i)\bgroup\s+by\b`),
+	regexp.MustCompile(`(?i)\balter\s+column\s+\?\s+type\s+text\b`),
+	regexp.MustCompile(`(?i)\?\s+text\b`),
+	regexp.MustCompile(`::\s*text\b`),
+	regexp.MustCompile(`(?i)\bcast\([^()]*\s+as\s+text\s*\)`),
+}
+
+// b5BareWords 列出 SQL 文本里的标识符：去掉单引号字符串、固定写法与 ? 之后按单词切分，不在关键字表里、后面
+// 也不紧跟左括号的单词都是标识符。数字不是单词；双引号与反引号只是分隔符，引号里的名字照样是标识符。
+func b5BareWords(text string) []string {
+	text = b5WithoutStrings(text)
+	for _, form := range b5FixedForms {
+		text = form.ReplaceAllString(text, " ")
+	}
+	run := []rune(text)
+	var words []string
+	for i := 0; i < len(run); {
+		if !unicode.IsLetter(run[i]) && run[i] != '_' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(run) && (unicode.IsLetter(run[j]) || unicode.IsDigit(run[j]) || run[j] == '_') {
+			j++
+		}
+		word := string(run[i:j])
+		k := j
+		for k < len(run) && unicode.IsSpace(run[k]) {
+			k++
+		}
+		if !(k < len(run) && run[k] == '(') && !b5Keywords[strings.ToLower(word)] {
+			words = append(words, word)
+		}
+		i = j
+	}
+	return words
+}
+
+// checkB5：SQL 片段里不出现标识符。受检的是经 dbstore 句柄或 GORM 连接写出的 SQL 片段：Where、Not、Or、
+// Having、Joins、Table、Select、Group、Distinct 的实参，First、Take、Last、Find、FirstOrInit、
+// FirstOrCreate、Delete 的内联条件，Pluck 的列名，Order、Raw、Exec 的 SQL 实参，以及 dbstore.Expr、
+// gorm.Expr 的第一个参数和 clause.Expr、clause.NamedExpr 的 SQL 字段。方法的接收者按写法确认是句柄或
+// GORM 连接（见 isDBValue），路由分组、缓存管道等与数据库无关的同名方法不在其内。
+func (c *ruleChecker) checkB5() {
+	for _, call := range c.src.calls {
+		if len(call.Args) == 0 {
+			continue
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			if path, ok := c.src.packageOf(fun.X); ok {
+				// 包名限定的调用里只有 dbstore.Expr 与 gorm.Expr 的第一个参数是 SQL 文本。
+				if fun.Sel.Name == "Expr" && (path == pathDBStore || path == pathGorm) {
+					c.checkB5Fragment(call.Args[0], fun.Sel.Name+" 的第一个参数", "")
+				}
+				continue
+			}
+			if !c.isDBValue(fun.X) {
+				continue
+			}
+			name := fun.Sel.Name
+			switch {
+			case slices.Contains(b5NameMethods, name) && name != "Pluck":
+				for _, arg := range call.Args {
+					c.checkB5Fragment(arg, name+" 的实参", name)
+				}
+			case name == "Pluck":
+				c.checkB5Fragment(call.Args[0], "Pluck 的列名", name)
+			case slices.Contains(b3InlineConditionMethods, name):
+				if len(call.Args) > 1 {
+					c.checkB5Fragment(call.Args[1], name+" 的内联条件", "")
+				}
+			case slices.Contains(b3ConditionMethods, name) || slices.Contains(b5StatementMethods, name):
+				c.checkB5Fragment(call.Args[0], name+" 的实参", "")
+			}
+		case *ast.Ident:
+			if fun.Name == "Expr" && c.src.dots[pathDBStore] && c.src.isBareRef(fun) {
+				c.checkB5Fragment(call.Args[0], "dbstore.Expr 的第一个参数", "")
+			}
+		}
+	}
+	for _, lit := range c.src.composites {
+		switch name := c.src.clauseCompositeName(lit); name {
+		case "Expr", "NamedExpr":
+			if sql := compositeValue(lit, "SQL", 0); sql != nil {
+				c.checkB5Fragment(sql, "clause."+name+" 的 SQL", "")
+			}
+		}
+	}
+}
+
+// checkB5Fragment 判定一处 SQL 片段。site 说出片段所在的位置，用在报错信息里；nameMethod 非空说明这是
+// 只收名字的方法的名字：片段是单个普通名字时合规（R3），普通名字的判定与句柄的 isPlainIdentifier 相同。
+func (c *ruleChecker) checkB5Fragment(arg ast.Expr, site, nameMethod string) {
+	text, ok := c.fragmentText(arg)
+	if !ok {
+		return
+	}
+	quote := strconv.Quote(text)
+	if nameMethod != "" {
+		if isPlainIdentifier(text) {
+			return
+		}
+	}
+	if b5DottedPlaceholderRe.MatchString(b5WithoutStrings(text)) {
+		c.report(arg.Pos(), ruleB5, kindB5DottedPlaceholder, "SQL 片段 %s（%s）里两个 ? 之间用点号连接：一个带表名的列只对应一个 ?，写成 clause.Column{Table: …, Name: …}", quote, site)
+		return
+	}
+	words := b5BareWords(text)
+	if len(words) == 0 {
+		return
+	}
+	quoted := make([]string, 0, len(words))
+	for _, word := range words {
+		quoted = append(quoted, strconv.Quote(word))
+	}
+	kind, hint := kindB5Identifier, "表名、列名与别名写 ?，经 clause.Column、clause.Table 传入"
+	if isSystemInfoStatement(text) {
+		kind, hint = kindB5SystemInfo, "查询数据库自身信息的语句按文件登记在例外清单 gateExceptions 的 B5 条目里并写明理由"
+	}
+	c.report(arg.Pos(), ruleB5, kind, "SQL 片段 %s（%s）里出现标识符 %s：%s", quote, site, strings.Join(quoted, "、"), hint)
+}
+
+// fragmentText 取出 SQL 片段的文本：字符串字面量、字符串常量（包级与函数内的都算），以及它们用 + 连接的
+// 结果。别的写法（变量、函数的结果）的文本在写法上确定不了，不判定。
+func (c *ruleChecker) fragmentText(arg ast.Expr) (string, bool) {
+	return c.stringConstOf(arg, 0)
+}
+
+// stringConstOf 求出表达式写明的字符串：字符串字面量、用 + 连接的各项、按名字引用的字符串常量（引用处
+// 生效的函数内声明优先于包级声明）。常量的右值引用别的包的常量时在写法上确定不了。
+func (c *ruleChecker) stringConstOf(e ast.Expr, depth int) (string, bool) {
+	if depth > maxTypeDepth {
+		return "", false
+	}
+	switch e := unparen(e).(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return "", false
+		}
+		text, err := strconv.Unquote(e.Value)
+		return text, err == nil
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		left, ok := c.stringConstOf(e.X, depth+1)
+		if !ok {
+			return "", false
+		}
+		right, ok := c.stringConstOf(e.Y, depth+1)
+		return left + right, ok
+	case *ast.Ident:
+		d := c.lookupVar(e.Name, e.Pos())
+		if d == nil || !d.isConst || len(d.values) != 1 {
+			return "", false
+		}
+		return c.stringConstOf(d.values[0], depth+1)
+	}
+	return "", false
+}
+
+// b5NonDBMethods 是句柄与 GORM 连接上结果不再是句柄或 GORM 连接的方法：取连接池、取原生连接与
+// 原始行、生成语句文本、取方言与分桶列。经它们拿到的连接上执行的语句不经过 GORM，不在 B5 的范围内。
+var b5NonDBMethods = []string{"DB", "SQLDB", "Row", "Rows", "ToSQL", "TimeBucket", "Kind"}
+
+// maxTypeDepth 是 B5 解析类型时允许经过的层数。接收者沿调用链逐级回溯到根，再沿变量的声明、函数的
+// 结果、结构的字段取类型：链有多长就回溯多远，这个上限只用来截断类型名之间的循环引用。
+const maxTypeDepth = 32
+
+// typedExpr 是一个表达式在写法上确定的类型：typ 是类型表达式，file 是解析 typ 里的包名与类型名时
+// 依据的文件（导入表按文件各不相同）。
+type typedExpr struct {
+	typ  ast.Expr
+	file *sourceFile
+}
+
+// forFile 返回按文件 f 的导入表解析类型表达式的检查器。
+func (c *ruleChecker) forFile(f *sourceFile) *ruleChecker {
+	f.bind(c.gate)
+	return &ruleChecker{gate: c.gate, src: f, path: f.path}
+}
+
+// isDBType 判断类型表达式写的是不是句柄（dbstore.Handle）或 GORM 连接（gorm.DB），值与指针都算。
+// 包名按文件的导入表解析；不带包名前缀的 Handle 是 dbstore 包自己的文件里或点导入 dbstore 之后的写法。
+func (src *sourceFile) isDBType(t ast.Expr) bool {
+	if star, ok := unparen(t).(*ast.StarExpr); ok {
+		t = star.X
+	}
+	switch name := unparen(t).(type) {
+	case *ast.SelectorExpr:
+		return src.isPackageSelector(name, pathDBStore, "Handle") || src.isPackageSelector(name, pathGorm, "DB")
+	case *ast.Ident:
+		switch name.Name {
+		case "Handle":
+			_, own := src.pkg.types["Handle"]
+			return (src.pkg.dir == dbStoreDir && own) || (src.dots[pathDBStore] && src.isBareRef(name))
+		case "DB":
+			return src.dots[pathGorm] && src.isBareRef(name)
+		}
+	}
+	return false
+}
+
+// isDB 判断 typedExpr 确定的类型是不是句柄或 GORM 连接。
+func (c *ruleChecker) isDB(t typedExpr) bool {
+	return t.typ != nil && t.file != nil && t.file.isDBType(t.typ)
+}
+
+// isDBValue 判断表达式能否从写法上确认是句柄或 GORM 连接：类型是句柄或 GORM 连接，或者它的 struct
+// 嵌入了二者之一（方法提升之后同样经句柄或 GORM 连接写出 SQL）。
+func (c *ruleChecker) isDBValue(e ast.Expr) bool {
+	t := c.valueType(e, 0)
+	return c.isDB(t) || c.embedsDB(t, 0)
+}
+
+// valueType 给出表达式在写法上确定的类型，确定不了时返回零值。
+func (c *ruleChecker) valueType(e ast.Expr, depth int) typedExpr {
+	if depth > maxTypeDepth {
+		return typedExpr{}
+	}
+	switch e := unparen(e).(type) {
+	case *ast.CompositeLit:
+		return typedExpr{typ: e.Type, file: c.src}
+	case *ast.UnaryExpr:
+		switch e.Op {
+		case token.AND:
+			if lit, ok := unparen(e.X).(*ast.CompositeLit); ok {
+				return typedExpr{typ: &ast.StarExpr{X: lit.Type}, file: c.src}
+			}
+			if t := c.valueType(e.X, depth+1); t.typ != nil {
+				return typedExpr{typ: &ast.StarExpr{X: t.typ}, file: t.file}
+			}
+		case token.MUL:
+			if t := c.valueType(e.X, depth+1); t.typ != nil {
+				if star, ok := unparen(t.typ).(*ast.StarExpr); ok {
+					return typedExpr{typ: star.X, file: t.file}
+				}
+			}
+		}
+	case *ast.Ident:
+		if d := c.lookupVar(e.Name, e.Pos()); d != nil {
+			return c.declType(d, depth)
+		}
+		// 点导入 dbstore 之后不带包名前缀的全局句柄。
+		if (e.Name == "DB" || e.Name == "LOG_DB") && c.src.dots[pathDBStore] && c.src.isBareRef(e) {
+			return typedExpr{typ: ast.NewIdent("Handle"), file: c.src}
+		}
+	case *ast.FuncLit:
+		return typedExpr{typ: e.Type, file: c.src}
+	case *ast.SelectorExpr:
+		if path, ok := c.src.packageOf(e.X); ok {
+			return c.gate.packageValueType(path, e.Sel.Name, depth)
+		}
+		return c.fieldValueType(c.valueType(e.X, depth+1), e.Sel.Name, depth)
+	case *ast.CallExpr:
+		return c.callValueType(e, 0, depth)
+	case *ast.IndexExpr:
+		if t := c.valueType(e.X, depth+1); t.typ != nil {
+			switch seq := unparen(t.typ).(type) {
+			case *ast.ArrayType:
+				return typedExpr{typ: seq.Elt, file: t.file}
+			case *ast.MapType:
+				return typedExpr{typ: seq.Value, file: t.file}
+			}
+		}
+	case *ast.TypeAssertExpr:
+		if e.Type != nil {
+			return typedExpr{typ: e.Type, file: c.src}
+		}
+	}
+	return typedExpr{}
+}
+
+// declType 给出变量、参数、接收者或迭代变量的类型：显式类型优先；由右值推断时按右值——多值赋值取
+// 其中一个结果，range 的迭代值取元素类型或 map 的值类型。类型表达式里的名字按声明所在文件的导入表
+// 解析。
+func (c *ruleChecker) declType(d *varDecl, depth int) typedExpr {
+	owner := c
+	if d.file != nil && d.file != c.src {
+		owner = c.forFile(d.file)
+	}
+	if d.typ != nil {
+		return typedExpr{typ: d.typ, file: owner.src}
+	}
+	if len(d.values) == 1 {
+		return owner.valueType(d.values[0], depth+1)
+	}
+	if d.multi != nil {
+		if call, ok := unparen(d.multi).(*ast.CallExpr); ok {
+			return owner.callValueType(call, d.index, depth+1)
+		}
+		return typedExpr{}
+	}
+	switch {
+	case d.rangeSeq != nil:
+		if t := owner.valueType(d.rangeSeq, depth+1); t.typ != nil {
+			if arr, ok := unparen(t.typ).(*ast.ArrayType); ok {
+				return typedExpr{typ: arr.Elt, file: t.file}
+			}
+		}
+	case d.rangeKey != nil:
+		if t := owner.valueType(d.rangeKey, depth+1); t.typ != nil {
+			if m, ok := unparen(t.typ).(*ast.MapType); ok {
+				return typedExpr{typ: m.Value, file: t.file}
+			}
+		}
+	}
+	return typedExpr{}
+}
+
+// callValueType 给出调用表达式第 index 个结果的类型。本模块的包里声明的函数与方法按声明里写明的结果
+// 类型；gorm.Open 打开的是 GORM 连接；在句柄或 GORM 连接上调用方法，结果照旧是句柄或 GORM 连接
+// （b5NonDBMethods 里的方法除外）。
+func (c *ruleChecker) callValueType(call *ast.CallExpr, index, depth int) typedExpr {
+	if depth > maxTypeDepth {
+		return typedExpr{}
+	}
+	switch fun := callee(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		if path, ok := c.src.packageOf(fun.X); ok {
+			if path == pathGorm && fun.Sel.Name == "Open" {
+				return typedExpr{typ: &ast.SelectorExpr{X: fun.X, Sel: ast.NewIdent("DB")}, file: c.src}
+			}
+			return c.gate.functionValueType(path, fun.Sel.Name, index, depth)
+		}
+		if !slices.Contains(b5NonDBMethods, fun.Sel.Name) {
+			if t := c.valueType(fun.X, depth+1); c.isDB(t) {
+				return t
+			}
+		}
+		return c.declaredValueType(c.src.pkg.methods[fun.Sel.Name], index, depth)
+	case *ast.Ident:
+		if c.src.localDeclared(fun) {
+			// 局部变量持有的函数，如 scope := func() *dbstore.Handle { … }。
+			d := c.lookupVar(fun.Name, fun.Pos())
+			if d == nil {
+				return typedExpr{}
+			}
+			return c.funcValueType(c.declType(d, depth+1), index, depth)
+		}
+		if t := c.declaredValueType(c.src.pkg.funcs[fun.Name], index, depth); t.typ != nil {
+			return t
+		}
+		for path := range c.src.dots {
+			if t := c.gate.functionValueType(path, fun.Name, index, depth); t.typ != nil {
+				return t
+			}
+		}
+	case *ast.StarExpr:
+		// 类型转换 (*T)(x)。
+		return typedExpr{typ: fun, file: c.src}
+	}
+	return typedExpr{}
+}
+
+// declaredValueType 给出本包里同名的几个函数或方法第 index 个结果的类型；声明的结果类型不一致、或没有
+// 这么多结果时确定不了。
+func (c *ruleChecker) declaredValueType(decls []*sourceFunc, index, depth int) typedExpr {
+	if len(decls) == 0 || depth > maxTypeDepth {
+		return typedExpr{}
+	}
+	first, ok := decls[0].resultType(c.gate, index)
+	if !ok {
+		return typedExpr{}
+	}
+	for _, f := range decls[1:] {
+		other, ok := f.resultType(c.gate, index)
+		if !ok || types.ExprString(other.typ) != types.ExprString(first.typ) {
+			return typedExpr{}
+		}
+	}
+	return first
+}
+
+// resultType 给出声明的第 index 个结果的类型表达式，名字按声明所在文件的导入表解析；没有第 index 个
+// 结果时 ok 为 false。
+func (f *sourceFunc) resultType(g *gate, index int) (typedExpr, bool) {
+	f.file.bind(g)
+	return resultTypes(f.decl.Type, f.file, index)
+}
+
+// resultTypes 给出函数类型 ftype 第 index 个结果的类型表达式，名字按文件 file 的导入表解析。
+func resultTypes(ftype *ast.FuncType, file *sourceFile, index int) (typedExpr, bool) {
+	if ftype.Results == nil {
+		return typedExpr{}, false
+	}
+	count := 0
+	for _, field := range ftype.Results.List {
+		names := len(field.Names)
+		if names == 0 {
+			names = 1
+		}
+		if index < count+names {
+			return typedExpr{typ: field.Type, file: file}, true
+		}
+		count += names
+	}
+	return typedExpr{}, false
+}
+
+// funcValueType 给出函数类型 t 第 index 个结果的类型；t 不是函数类型时确定不了。
+func (c *ruleChecker) funcValueType(t typedExpr, index, depth int) typedExpr {
+	ftype, ok := unparen(t.typ).(*ast.FuncType)
+	if !ok || depth > maxTypeDepth || t.file == nil {
+		return typedExpr{}
+	}
+	got, _ := resultTypes(ftype, t.file, index)
+	return got
+}
+
+// callee 给出被调用的函数：调用写成带类型实参的 f[T](…)、f[T1, T2](…) 时取 f。
+func callee(fun ast.Expr) ast.Expr {
+	for {
+		switch e := unparen(fun).(type) {
+		case *ast.IndexExpr:
+			fun = e.X
+		case *ast.IndexListExpr:
+			fun = e.X
+		default:
+			return fun
+		}
+	}
+}
+
+// dbStoreDir 是 dbstore 包（internal/store/db 目录）在仓库里的路径。
+var dbStoreDir = strings.TrimPrefix(pathDBStore, modulePath)
+
+// packageChecker 返回 path 包（导入表解析到的本模块的包）的一个检查器，用它解析这个包里声明的类型；
+// path 不是本模块的包时返回 nil。
+func (g *gate) packageChecker(path string) *ruleChecker {
+	dir, ok := strings.CutPrefix(path, modulePath)
+	if !ok {
+		return nil
+	}
+	pkg := g.byDir[dir]
+	if pkg == nil {
+		return nil
+	}
+	// 这个包的文件此刻未必受检过：先按导入表登记包名，类型表达式里的包名才解析得了。
+	src := pkg.files[0]
+	src.bind(g)
+	return &ruleChecker{gate: g, src: src, path: src.path}
+}
+
+// packageValueType 给出 path 包里包级变量 name 的类型。
+func (g *gate) packageValueType(path, name string, depth int) typedExpr {
+	c := g.packageChecker(path)
+	if c == nil {
+		return typedExpr{}
+	}
+	d := c.src.pkg.vars[name]
+	if d == nil {
+		return typedExpr{}
+	}
+	return c.declType(d, depth)
+}
+
+// functionValueType 给出 path 包里声明的函数 name 第 index 个结果的类型。
+func (g *gate) functionValueType(path, name string, index, depth int) typedExpr {
+	c := g.packageChecker(path)
+	if c == nil {
+		return typedExpr{}
+	}
+	return c.declaredValueType(c.src.pkg.funcs[name], index, depth)
+}
+
+// fieldValueType 给出类型为 t 的值的名为 name 的字段的类型：匿名字段按它的类型名匹配，嵌入的字段里的
+// 字段经过一层提升同样算。
+func (c *ruleChecker) fieldValueType(t typedExpr, name string, depth int) typedExpr {
+	fields, file := c.structFields(t, depth)
+	if fields == nil || depth > maxTypeDepth {
+		return typedExpr{}
+	}
+	for _, field := range fields.List {
+		if len(field.Names) == 0 {
+			if fieldName(field.Type) == name {
+				return typedExpr{typ: field.Type, file: file}
+			}
+			continue
+		}
+		for _, id := range field.Names {
+			if id.Name == name {
+				return typedExpr{typ: field.Type, file: file}
+			}
+		}
+	}
+	for _, field := range fields.List {
+		if len(field.Names) == 0 {
+			if got := c.fieldValueType(typedExpr{typ: field.Type, file: file}, name, depth+1); got.typ != nil {
+				return got
+			}
+		}
+	}
+	return typedExpr{}
+}
+
+// embedsDB 判断类型为 t 的值的 struct 是否嵌入了句柄或 GORM 连接。
+func (c *ruleChecker) embedsDB(t typedExpr, depth int) bool {
+	fields, file := c.structFields(t, depth)
+	if fields == nil || depth > maxTypeDepth {
+		return false
+	}
+	for _, field := range fields.List {
+		if len(field.Names) == 0 {
+			embedded := typedExpr{typ: field.Type, file: file}
+			if c.isDB(embedded) || c.embedsDB(embedded, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// structFields 给出类型为 t 的值的 struct 的字段列表和声明这个 struct 的文件（字段类型里的名字按这个文件
+// 的导入表解析）：匿名的 struct 直接可见；本模块的包里声明的具名类型按它的声明，指针跟到它指向的类型，
+// 带类型实参的写法取类型声明本身。t 确定不了、或它的类型不是本模块里声明的 struct 时 fields 为 nil。
+func (c *ruleChecker) structFields(t typedExpr, depth int) (fields *ast.FieldList, file *sourceFile) {
+	for depth <= maxTypeDepth && t.typ != nil && t.file != nil {
+		depth++
+		typ := t.typ
+		if star, ok := unparen(typ).(*ast.StarExpr); ok {
+			typ = star.X
+		}
+		switch name := unparen(typ).(type) {
+		case *ast.StructType:
+			return name.Fields, t.file
+		case *ast.Ident:
+			if f := t.file.pkg.typeFiles[name.Name]; f != nil {
+				f.bind(c.gate)
+				t = typedExpr{typ: f.pkg.types[name.Name], file: f}
+				continue
+			}
+		case *ast.SelectorExpr:
+			if path, ok := t.file.packageOf(name.X); ok {
+				if pc := c.gate.packageChecker(path); pc != nil && pc.src.pkg.typeFiles[name.Sel.Name] != nil {
+					f := pc.src.pkg.typeFiles[name.Sel.Name]
+					f.bind(c.gate)
+					t = typedExpr{typ: f.pkg.types[name.Sel.Name], file: f}
+					continue
+				}
+			}
+		case *ast.IndexExpr:
+			t = typedExpr{typ: name.X, file: t.file}
+			continue
+		case *ast.IndexListExpr:
+			t = typedExpr{typ: name.X, file: t.file}
+			continue
+		}
+		break
+	}
+	return nil, nil
+}
+
+// fieldName 给出匿名字段的字段名：类型名去掉包名前缀与指针。
+func fieldName(t ast.Expr) string {
+	if star, ok := unparen(t).(*ast.StarExpr); ok {
+		t = star.X
+	}
+	switch name := unparen(t).(type) {
+	case *ast.Ident:
+		return name.Name
+	case *ast.SelectorExpr:
+		return name.Sel.Name
+	}
+	return ""
+}
+
 // importPathOf 取出一条导入的路径。
 func importPathOf(imp *ast.ImportSpec) string {
 	path, err := strconv.Unquote(imp.Path.Value)
@@ -2237,6 +2985,28 @@ func TestBoundaryImportName(t *testing.T) {
 // TestBoundaryScope 固定各位置的文件受哪组随位置变化的规则约束：A1、A2 只对 internal/store 之外
 // 的文件生效，Gate B 只对资源包与 internal/store/account 生效。A3、A4 对全仓的非测试文件生效，
 // 不随位置变化。
+// TestBoundaryB5PackageVar 固定按包名引用本模块某个包的包级变量时的类型解析：刚建好的索引里文件还没有
+// 登记导入表，变量的类型表达式按声明所在文件的导入表解析。
+func TestBoundaryB5PackageVar(t *testing.T) {
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, "probe.go", "package probe\n\nimport \"gorm.io/gorm\"\n\nvar shared *gorm.DB\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newSourceFile("internal/zzprobe/probe.go", fset, parsed)
+	pkg := &sourcePackage{dir: "internal/zzprobe", name: "probe", files: []*sourceFile{src}}
+	src.pkg = pkg
+	pkg.index()
+	g := &gate{fset: fset, byDir: map[string]*sourcePackage{"internal/zzprobe": pkg}}
+	c := &ruleChecker{gate: g, src: src, path: src.path}
+	if typ := g.packageValueType(modulePath+"internal/zzprobe", "shared", 0); !c.isDB(typ) {
+		t.Errorf("包级变量 shared 的类型解析成了 %v，want *gorm.DB", typ.typ)
+	}
+	if typ := g.packageValueType(modulePath+"internal/zzprobe", "missing", 0); typ.typ != nil {
+		t.Errorf("包里没有的变量解析出了类型 %v", typ.typ)
+	}
+}
+
 func TestBoundaryScope(t *testing.T) {
 	tests := []struct {
 		path     string
@@ -2261,6 +3031,131 @@ func TestBoundaryScope(t *testing.T) {
 		want := ruleScope{outsideStore: tt.outside, resource: tt.resource}
 		if got := scopeOf(tt.path); got != want {
 			t.Errorf("scopeOf(%q) = %+v, want %+v", tt.path, got, want)
+		}
+	}
+}
+
+// TestBoundaryB5Words 固定 B5 对片段文本的判定：文本里只允许 ?、单引号字符串、关键字表里的词、函数名
+// 与固定写法，其余的单词都是标识符。
+func TestBoundaryB5Words(t *testing.T) {
+	tests := []struct {
+		fragment string
+		words    []string
+	}{
+		{"? = ? OR ? = ?", nil},
+		{"? <> '' AND ? >= ? AND ? <= ?", nil},
+		{"COUNT(*) AS ?, SUM(?) AS ?", nil},
+		{"COALESCE(SUM(?), 0)", nil},
+		{"? LIKE ? ESCAPE '!'", nil},
+		{"SELECT setval(?::regclass, ?, ?)", nil},
+		{"SELECT ? FROM ? GROUP BY ? ORDER BY ?", nil},
+		{"CREATE TABLE ? (? INTEGER PRIMARY KEY, ? text, ? bigint NOT NULL)", nil},
+		{"CREATE TABLE ? (? text COLLATE NOCASE PRIMARY KEY, ? text)", nil},
+		{"ALTER TABLE ? ALTER COLUMN ? TYPE text USING ?::text", nil},
+		{"SET IDENTITY_INSERT ? ON", nil},
+		{"GRANT SELECT ON TABLE ? TO ?", nil},
+		{"username = ?", []string{"username"}},
+		{"logs.model_name = ?", []string{"logs", "model_name"}},
+		{"SELECT COUNT(DISTINCT model_name)", []string{"model_name"}},
+		{"SELECT ? AS total, name", []string{"total", "name"}},
+		{"SELECT \"users\".id, `name`", []string{"users", "id", "name"}},
+		{"SELECT CAST(? AS text), CAST(? AS varchar(191))", nil},
+		{"SELECT ? AS text", []string{"text"}},
+		{"WHERE note = 'it''s primary key: group by' AND text = ?", []string{"note", "text"}},
+		// 与应用的列名相同的词单独出现时是标识符，只在固定写法里才是关键字。
+		{"key = ?", []string{"key"}},
+		{"group = ?", []string{"group"}},
+		{"type = ?", []string{"type"}},
+		{"text = ?", []string{"text"}},
+		{"SELECT MAX(key) FROM tokens", []string{"key", "tokens"}},
+		{"SELECT ? text, text FROM ?", []string{"text"}},
+	}
+	for _, tt := range tests {
+		if got := b5BareWords(tt.fragment); !slices.Equal(got, tt.words) {
+			t.Errorf("b5BareWords(%q) = %q, want %q", tt.fragment, got, tt.words)
+		}
+	}
+	for word := range b5Keywords {
+		if word != strings.ToLower(word) {
+			t.Errorf("关键字表里的 %q 不是小写", word)
+		}
+		if slices.Contains([]string{"key", "type", "group", "text"}, word) {
+			t.Errorf("关键字表里有与应用的列名相同的词 %q：它只应当出现在固定写法里", word)
+		}
+	}
+	for _, word := range strings.Fields("select from where by having order inner left right outer full cross join on union all " +
+		"intersect except and or not in is null like escape between exists distinct as asc desc case when then else end " +
+		"limit offset update set insert into values delete create drop alter table column index constraint if true false") {
+		if !b5Keywords[word] {
+			t.Errorf("关键字表里缺少 %q", word)
+		}
+	}
+}
+
+// TestBoundaryB5SystemInfo 固定 R6 语句的识别：只有数据库自身的对象按各个库上存储的原样书写。
+func TestBoundaryB5SystemInfo(t *testing.T) {
+	yes := []string{
+		"SELECT data_type FROM information_schema.columns WHERE table_name = ?",
+		"SELECT indexdef FROM pg_indexes WHERE tablename = ?",
+		"SELECT column_name FROM all_tab_columns WHERE table_name = ?",
+		"SELECT ID FROM V$TRX WHERE SESS_ID = SESSID()",
+		"SELECT name FROM pragma_table_info(?)",
+		"PRAGMA busy_timeout",
+		"SELECT @@hostname, @@port",
+		"SELECT name FROM sqlite_master WHERE type = 'index'",
+	}
+	for _, text := range yes {
+		if !isSystemInfoStatement(text) {
+			t.Errorf("isSystemInfoStatement(%q) = false, want true", text)
+		}
+	}
+	no := []string{
+		"SELECT id FROM users",
+		"SELECT alliance.total FROM alliance",
+		"SELECT progress, key FROM tasks",
+	}
+	for _, text := range no {
+		if isSystemInfoStatement(text) {
+			t.Errorf("isSystemInfoStatement(%q) = true, want false", text)
+		}
+	}
+}
+
+// TestBoundaryB5Text 固定片段文本的几项判定：单引号字符串里的内容不算单词，两个 ? 之间用点号连接是
+// 一种违规，只收名字的方法放行的普通名字。
+func TestBoundaryB5Text(t *testing.T) {
+	stringsOf := []struct {
+		text, kept string
+	}{
+		{"a = 'x''y' AND b = ?", "a =  AND b = ?"},
+		{"a = 'it''s'", "a = "},
+		{"'a' = 'b'", " = "},
+		{"a = 'unterminated", "a = "},
+		{"a = '?.?' AND b = ?.?", "a =  AND b = ?.?"},
+	}
+	for _, tt := range stringsOf {
+		if got := b5WithoutStrings(tt.text); got != tt.kept {
+			t.Errorf("b5WithoutStrings(%q) = %q, want %q", tt.text, got, tt.kept)
+		}
+	}
+	for _, text := range []string{"SELECT ?.? FROM ?", "ON ? . ? = ?.?", "WHERE a.b = ?.?"} {
+		if !b5DottedPlaceholderRe.MatchString(b5WithoutStrings(text)) {
+			t.Errorf("%q 里两个 ? 之间用点号连接，没有识别出来", text)
+		}
+	}
+	for _, text := range []string{"SELECT ? FROM ?", "?.a = ?", "'?.?' = ?", "a.b = ?"} {
+		if b5DottedPlaceholderRe.MatchString(b5WithoutStrings(text)) {
+			t.Errorf("%q 里没有用点号连接的两个 ?，却识别成了", text)
+		}
+	}
+	for _, name := range []string{"id", "model_name", "UserID"} {
+		if !isPlainIdentifier(name) {
+			t.Errorf("isPlainIdentifier(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"", "id, name", "users u", "logs.id", "COUNT(*)", "a.b"} {
+		if isPlainIdentifier(name) {
+			t.Errorf("isPlainIdentifier(%q) = true, want false", name)
 		}
 	}
 }
@@ -2388,7 +3283,7 @@ func checkSample(t *testing.T, g *gate, path, group, rule string) (selectors []s
 	}
 	// 样例按它模拟的仓库位置受检，与全仓扫描用同一个 scopeOf。
 	got := map[int][]violation{}
-	for _, v := range g.check(src, scopeOf(simulated), simulated) {
+	for _, v := range g.check(src, scopeOf(simulated), simulated, rule == ruleB5) {
 		got[v.line] = append(got[v.line], v)
 	}
 	var lines []int
@@ -2483,7 +3378,7 @@ func run(h *dbstore.Handle, owner int) error {
 			use = src
 		}
 	}
-	got := g.check(use, ruleScope{resource: true}, "internal/store/sample/used.go")
+	got := g.check(use, ruleScope{resource: true}, "internal/store/sample/used.go", false)
 	wantLine := 1 + strings.Count(used[:strings.Index(used, "h.Where(textCondition())")], "\n")
 	if len(got) != 1 || got[0].rule != ruleB3 || got[0].line != wantLine || !strings.Contains(got[0].msg, "textCondition") {
 		t.Fatalf("同包另一个文件里的声明：want 第 %d 行一处 %s（textCondition 的结果是 string），实际报出 %s", wantLine, ruleB3, describeViolations(got))
@@ -2596,7 +3491,7 @@ func TestBoundaryGormSurface(t *testing.T) {
 	checkGormSurface(t)
 }
 
-// TestBoundaryRepo 对仓库里全部非测试 Go 文件执行守门检查，并核对 boundary_allow.txt。
+// TestBoundaryRepo 对仓库里全部非测试 Go 文件执行守门检查，对测试文件执行 B5，并核对 boundary_allow.txt。
 func TestBoundaryRepo(t *testing.T) {
 	// 守门规则先过样例与 GORM 接口面的归类：样例不过或归类不全时规则本身不可信，全仓的结果没有意义。
 	t.Run("samples", boundarySamples)
@@ -2605,32 +3500,41 @@ func TestBoundaryRepo(t *testing.T) {
 		return
 	}
 	g := loadGate(t)
+	all := loadGateWithTests(t)
 	root, err := repoRootPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 例外清单里的每个路径都要对应仓库里现存的文件或目录：路径写错时例外会悄悄失效。
+	// 例外清单里的每个路径都要对应仓库里现存的文件或目录（测试文件也在内）：路径写错时例外会悄悄失效。
 	for _, ex := range gateExceptions {
-		if !g.hasPath(ex.path) {
+		if !all.hasPath(ex.path) {
 			t.Errorf("例外清单里的路径 %s 在仓库里不存在", ex.path)
 		}
 	}
 
 	present := map[allowEntry][]violation{}
+	record := func(violations []violation) {
+		for _, v := range violations {
+			entry := allowEntry{file: v.file, rule: v.rule}
+			present[entry] = append(present[entry], v)
+		}
+	}
 	for _, pkg := range g.packages {
 		for _, src := range pkg.files {
-			for _, v := range g.check(src, scopeOf(src.path), src.path) {
-				entry := allowEntry{file: v.file, rule: v.rule}
-				present[entry] = append(present[entry], v)
+			record(g.check(src, scopeOf(src.path), src.path, true))
+		}
+	}
+	tests := 0
+	for _, pkg := range all.packages {
+		for _, src := range pkg.files {
+			if src.isTest {
+				tests++
+				record(all.check(src, scopeOf(src.path), src.path, true))
 			}
 		}
 	}
 	entries := slices.SortedFunc(maps.Keys(present), compareAllowEntry)
-	scanned := 0
-	for _, pkg := range g.packages {
-		scanned += len(pkg.files)
-	}
-	t.Logf("扫描 %d 个非测试 Go 文件，例外清单外的违规 %d 处", scanned, len(entries))
+	t.Logf("扫描 %d 个非测试 Go 文件与 %d 个测试文件，例外清单外的违规 %d 处", len(g.files), tests, len(entries))
 
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(allowListRelPath)))
 	switch {
@@ -2675,11 +3579,7 @@ func TestBoundaryRepo(t *testing.T) {
 	}
 }
 
-// hasPath 判断仓库里是否存在这个文件，或这个含非测试 Go 文件的目录。
+// hasPath 判断仓库里是否存在这个文件，或这个含 Go 文件的目录。
 func (g *gate) hasPath(path string) bool {
-	if g.byDir[path] != nil {
-		return true
-	}
-	pkg := g.byDir[pathDir(path)]
-	return pkg != nil && slices.ContainsFunc(pkg.files, func(src *sourceFile) bool { return src.path == path })
+	return g.files[path] != nil || g.byDir[path] != nil
 }
