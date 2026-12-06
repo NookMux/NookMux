@@ -72,6 +72,8 @@ func TestIsLockWaitTimeout(t *testing.T) {
 		{"金仓 lock_timeout 到期", dialect.Kingbase, &gokb.Error{Code: "55P03", Message: "由于锁超时取消语句"}, true},
 		{"金仓上 pgx 类型的错误", dialect.Kingbase, &pgconn.PgError{Code: "55P03"}, true},
 		{"openGauss statement_timeout 到期", dialect.OpenGauss, &ogpq.Error{Code: "57014", Message: "canceling statement due to statement timeout"}, true},
+		{"openGauss 等行锁到期", dialect.OpenGauss, &ogpq.Error{Code: "YY003", Message: "lock wait timeout"}, true},
+		{"被包裹的 openGauss 等行锁到期", dialect.OpenGauss, fmt.Errorf("执行失败: %w", &ogpq.Error{Code: "YY003"}), true},
 		{"MySQL 等锁到期", dialect.MySQL, &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}, true},
 		{"达梦锁超时", dialect.Dameng, &dm8.DmError{ErrCode: -6407}, true},
 		{"被包裹的 PostgreSQL 等锁到期", dialect.PostgreSQL, fmt.Errorf("执行main 轨道的版本 2 失败: %w", &pgconn.PgError{Code: "55P03"}), true},
@@ -82,6 +84,7 @@ func TestIsLockWaitTimeout(t *testing.T) {
 		{"记录不存在", dialect.MySQL, gorm.ErrRecordNotFound, false},
 		{"PostgreSQL 上被取消的语句不算等锁到期", dialect.PostgreSQL, &pgconn.PgError{Code: "57014"}, false},
 		{"openGauss 上的 55P03 不算等锁到期", dialect.OpenGauss, &ogpq.Error{Code: "55P03"}, false},
+		{"PostgreSQL 上的 YY003 不算等锁到期", dialect.PostgreSQL, &pgconn.PgError{Code: "YY003"}, false},
 		{"PostgreSQL 死锁", dialect.PostgreSQL, &pgconn.PgError{Code: "40P01"}, false},
 		{"MySQL 死锁", dialect.MySQL, &mysql.MySQLError{Number: 1213}, false},
 		{"MySQL 唯一键冲突", dialect.MySQL, &mysql.MySQLError{Number: 1062}, false},
@@ -92,6 +95,30 @@ func TestIsLockWaitTimeout(t *testing.T) {
 	for _, c := range cases {
 		if got := IsLockWaitTimeout(c.kind, c.err); got != c.want {
 			t.Errorf("%s: IsLockWaitTimeout = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestIsRowLockWaitTimeout 只有 openGauss 上等行锁到达实例参数 update_lockwait_timeout 上限的错误（SQLSTATE YY003）
+// 算等行锁到期：语句时限到期的 57014、别的数据库上同码的错误、被包装过的 YY003 各按此判定。
+func TestIsRowLockWaitTimeout(t *testing.T) {
+	rowLock := &ogpq.Error{Code: "YY003", Message: "lock wait timeout"}
+	cases := []struct {
+		name string
+		kind dialect.Kind
+		err  error
+		want bool
+	}{
+		{"openGauss 等行锁到期", dialect.OpenGauss, rowLock, true},
+		{"被包装的 openGauss 等行锁到期", dialect.OpenGauss, fmt.Errorf("执行失败: %w", rowLock), true},
+		{"openGauss 语句时限到期", dialect.OpenGauss, &ogpq.Error{Code: "57014"}, false},
+		{"PostgreSQL 上的同码错误", dialect.PostgreSQL, &pgconn.PgError{Code: "YY003"}, false},
+		{"MySQL 等锁到期", dialect.MySQL, &mysql.MySQLError{Number: 1205}, false},
+		{"没有错误", dialect.OpenGauss, nil, false},
+	}
+	for _, c := range cases {
+		if got := IsRowLockWaitTimeout(c.kind, c.err); got != c.want {
+			t.Errorf("%s: IsRowLockWaitTimeout = %v, want %v", c.name, got, c.want)
 		}
 	}
 }

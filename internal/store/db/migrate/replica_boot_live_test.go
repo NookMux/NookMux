@@ -23,7 +23,9 @@ import (
 //   - 版本号相同而名称不同：从节点拒绝启动（TestLiveInitDBAsSlaveRejectsRenamedVersion）；
 //   - 存量库打基线并迁移完成之后从节点的比对通过，基线行不参与比较（TestLiveInitDBAsSlavePassesOnUpgradedLegacyDatabase）；
 //   - 主节点迁移到一半时从节点等待，超过等待上限之后拒绝启动，错误里只写明缺少的版本；主节点完成之后通过
-//     （TestLiveInitDBAsSlaveWaitsForRemainingVersions）。
+//     （TestLiveInitDBAsSlaveWaitsForRemainingVersions）；
+//   - 主节点在执行不向后兼容的结构版本时中途退出，库里有状态为 running 的版本行：从节点把它按缺少处理，同样等待并在
+//     上限之后拒绝启动（TestLiveInitDBAsSlaveWaitsForRunningVersion）。
 
 // futureVersion 是往版本表里写入「程序里没有的版本」时用的版本号与名称。
 const (
@@ -266,5 +268,47 @@ func TestLiveInitDBAsSlaveWaitsForRemainingVersions(t *testing.T) {
 	bootAsSlave(t)
 	if err := InitDB(); err != nil {
 		t.Fatalf("主节点完成剩下的版本之后从节点的启动被拒绝: %v", err)
+	}
+}
+
+// TestLiveInitDBAsSlaveWaitsForRunningVersion 是主节点在执行不向后兼容的结构版本时中途退出的库（MySQL 与达梦）：库里有
+// 这个版本状态为 running 的版本行。从节点把它按缺少处理，等到上限之后拒绝启动，错误里写明这个版本；主节点重新启动、
+// 把这个版本执行完之后，从节点的核对通过。
+func TestLiveInitDBAsSlaveWaitsForRunningVersion(t *testing.T) {
+	if kind := storetest.Current(t).Kind; kind != dialect.MySQL && kind != dialect.Dameng {
+		t.Skip("只有 MySQL 与达梦上结构版本的语句逐条生效，不向后兼容的版本执行到一半时退出才留下 running 的版本行")
+	}
+	target := storetest.Boot(t)
+	useStartupScripts(t, startupScriptsWithUnsafeProbe)
+	point := scriptPoint{track: dbschema.TrackMain, version: unsafeProbeVersionNumber, index: 1}
+	assertExitedAfter(t, startBootChild(t, target, bootChildOptions{exitAfter: &point, scripts: bootScriptsUnsafeProbe}), point)
+	handle := openBootHandle(t, target)
+	kind := handle.Kind()
+	assertVersionRows(t, handle, dbschema.TrackMain, kind, unsafeProbeScriptsRows(unsafeProbeRunningRow))
+
+	shortenReplicaWait(t, 300*time.Millisecond, 20*time.Millisecond)
+	bootAsSlave(t)
+	trace := traceStartup(t)
+
+	err := InitDB()
+
+	running := fmt.Sprintf("main 轨道的版本 %d（%s）", unsafeProbeVersionNumber, unsafeProbeVersionName)
+	requireErrorContains(t, err, "从节点核对版本未通过：已等待", running)
+	if countLines(trace.sysLines(), "从节点等待主节点完成迁移") == 0 {
+		t.Errorf("从节点等待期间应记下写明缺少的版本的日志，系统日志：%q", trace.sysLines())
+	}
+	closeMainPool(t)
+
+	useStartupScripts(t, startupScriptsWithUnsafeProbe)
+	bootAsMaster(t)
+	if err := InitDB(); err != nil {
+		t.Fatalf("主节点把执行到一半的版本执行完失败: %v", err)
+	}
+	assertVersionRows(t, dbstore.DB, dbschema.TrackMain, kind, unsafeProbeScriptsRows(unsafeProbeRow))
+	closeMainPool(t)
+
+	bootAsSlave(t)
+	if err := InitDB(); err != nil {
+		t.Fatalf("主节点完成之后从节点的启动被拒绝: %v", err)
 	}
 }

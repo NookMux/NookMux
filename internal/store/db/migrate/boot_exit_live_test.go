@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"slices"
@@ -352,4 +353,171 @@ func assertAppStructureWithoutProbe(t *testing.T, handle *dbstore.Handle, canoni
 
 	structure := withoutInitTable(readInitStructure(t, handle.DB, handle.Kind()), probeTable)
 	assertSameStructure(t, "应用表的结构与全新安装的结构", canonical, withoutInitTable(structure, dbschema.MigrationsTable))
+}
+
+// 只供测试的结构版本 boot_unsafe_probe：主库轨道的版本 9，排在 lock_probe 之后，不向后兼容。它建出表 boot_unsafe、在
+// 表上建索引、再删掉表的一列；后两条语句处在守卫之内。MySQL 与达梦上执行器在它开始执行之前写入状态为 running 的
+// 版本行，进程在它执行到一半时退出之后这一行留在库里（见 TestLiveBootResumesAfterUnsafeVersionExit）。
+const (
+	unsafeProbeVersionNumber = 9
+	unsafeProbeVersionName   = "boot_unsafe_probe"
+	unsafeProbeScriptName    = "0009_boot_unsafe_probe.sql"
+	unsafeProbeTable         = "boot_unsafe"
+	unsafeProbeIndex         = "idx_boot_unsafe_note"
+	unsafeProbeColumn        = "extra"
+)
+
+// unsafeProbeScript 是结构版本 boot_unsafe_probe 的脚本，四个方言家族的目录里是同一份。
+const unsafeProbeScript = "-- @rollback_safe false\n" +
+	"\n" +
+	"-- 建表：CREATE TABLE IF NOT EXISTS，表已经存在时不产生作用。\n" +
+	"-- @statement\n" +
+	"CREATE TABLE IF NOT EXISTS boot_unsafe (id INTEGER PRIMARY KEY, note varchar(32), extra varchar(32))\n" +
+	"\n" +
+	"-- 建索引：整条语句处在守卫之内，索引已经存在时不下发。\n" +
+	"-- @statement\n" +
+	"{{- if not (hasIndex \"boot_unsafe\" \"idx_boot_unsafe_note\")}}\n" +
+	"CREATE INDEX idx_boot_unsafe_note ON boot_unsafe (note)\n" +
+	"{{- end }}\n" +
+	"\n" +
+	"-- 删列：整条语句处在守卫之内，列已经不存在时不下发。删列让这个版本不向后兼容。\n" +
+	"-- @statement\n" +
+	"{{- if hasColumn \"boot_unsafe\" \"extra\"}}\n" +
+	"ALTER TABLE boot_unsafe DROP COLUMN extra\n" +
+	"{{- end }}\n"
+
+// startupScriptsWithUnsafeProbe 给出带上结构版本 boot_probe、lock_probe 与 boot_unsafe_probe 的启动脚本目录。
+func startupScriptsWithUnsafeProbe() (fs.FS, error) {
+	return startupScriptsWith(map[string]string{
+		probeScriptName:       probeScript,
+		lockProbeScriptName:   lockProbeScript,
+		unsafeProbeScriptName: unsafeProbeScript,
+	})
+}
+
+// unsafeProbeRow 是结构版本 boot_unsafe_probe 执行完之后的版本行；unsafeProbeRunningRow 是它开始执行、还没有执行完时
+// 的版本行。校验和是脚本的 SHA-256。
+var (
+	unsafeProbeRow        = wantApplied{version: unsafeProbeVersionNumber, name: unsafeProbeVersionName, checksum: scriptChecksum(unsafeProbeScript), unsafe: true}
+	unsafeProbeRunningRow = wantApplied{version: unsafeProbeVersionNumber, name: unsafeProbeVersionName, checksum: scriptChecksum(unsafeProbeScript), unsafe: true, state: dbschema.StateRunning}
+)
+
+// unsafeProbeScriptsRows 是启动脚本目录带上三个只供测试的结构版本时，主库轨道在全新库上启动之后的版本行。
+func unsafeProbeScriptsRows(last wantApplied) []wantApplied {
+	return append(freshRows(dbschema.TrackMain), probeRow, lockProbeRow, last)
+}
+
+// unsafeProbeStructureLines 读出表 boot_unsafe 的结构文本行。
+func unsafeProbeStructureLines(t *testing.T, handle *dbstore.Handle) []string {
+	t.Helper()
+	return initLinesOfTable(readInitStructure(t, handle.DB, handle.Kind()), unsafeProbeTable)
+}
+
+// assertUnsafeProbeStructure 断言表 boot_unsafe 的结构：hasIndex 说明有没有索引 idx_boot_unsafe_note，hasColumn 说明
+// 有没有列 extra。
+func assertUnsafeProbeStructure(t *testing.T, lines []string, hasIndex, hasColumn bool) {
+	t.Helper()
+
+	if !fixtureHasLine(lines, initTableLine(unsafeProbeTable)) {
+		t.Fatalf("用例前提：读出的结构里应当有表 %s：%q", unsafeProbeTable, lines)
+	}
+	if got := hasUnsafeProbeIndex(lines); got != hasIndex {
+		t.Errorf("表 %s 有索引 %s = %v, want %v；结构 %q", unsafeProbeTable, unsafeProbeIndex, got, hasIndex, lines)
+	}
+	if got := hasUnsafeProbeColumn(lines); got != hasColumn {
+		t.Errorf("表 %s 有列 %s = %v, want %v；结构 %q", unsafeProbeTable, unsafeProbeColumn, got, hasColumn, lines)
+	}
+}
+
+// hasUnsafeProbeIndex 与 hasUnsafeProbeColumn 报告结构文本行里有没有索引 idx_boot_unsafe_note 与列 extra。
+func hasUnsafeProbeIndex(lines []string) bool {
+	return fixtureHasLine(lines, fixtureIndexPrefix(unsafeProbeTable, unsafeProbeIndex))
+}
+
+func hasUnsafeProbeColumn(lines []string) bool {
+	return fixtureHasLine(lines, "列 "+unsafeProbeTable+"."+unsafeProbeColumn+" ")
+}
+
+// TestLiveBootResumesAfterUnsafeVersionExit 是 MySQL 与达梦上不向后兼容的结构版本执行到一半时进程退出，再次启动之后的
+// 版本行与结构：执行器在版本 boot_unsafe_probe 开始执行之前写入状态为 running 的版本行，进程退出之后这一行留在库里；
+// 只认识前面版本的程序（上一版程序）对着这个库启动时拒绝启动，错误写明版本号与名称；认识这个版本的程序从第一条语句
+// 重新执行，已经生效的语句由 IF NOT EXISTS 或守卫跳过，库里只有这一行并且改成 done，结构等于完整执行的结果。
+func TestLiveBootResumesAfterUnsafeVersionExit(t *testing.T) {
+	if kind := storetest.Current(t).Kind; kind != dialect.MySQL && kind != dialect.Dameng {
+		t.Skip("只有 MySQL 与达梦上结构版本的语句逐条生效，不向后兼容的版本执行到一半时退出才留下 running 的版本行")
+	}
+	// 参照：结构版本完整执行一次之后应用表的结构与表 boot_unsafe 的结构。
+	var referenceApp, reference []string
+	t.Run("完整执行一次", func(t *testing.T) {
+		target := storetest.Boot(t)
+		useStartupScripts(t, startupScriptsWithUnsafeProbe)
+		storetest.RunAsMaster(t)
+		trace := traceStartup(t)
+		if err := InitDB(); err != nil {
+			t.Fatalf("带着结构版本 boot_unsafe_probe 的启动失败: %v", err)
+		}
+		if got := scriptIndexes(trace.statements(), dbschema.TrackMain, unsafeProbeVersionNumber); !slices.Equal(got, []int{1, 2, 3}) {
+			t.Errorf("全新库上的启动为结构版本 boot_unsafe_probe 下发的语句序号 = %v, want [1 2 3]", got)
+		}
+		handle := openBootHandle(t, target)
+		kind := handle.Kind()
+		assertVersionRows(t, handle, dbschema.TrackMain, kind, unsafeProbeScriptsRows(unsafeProbeRow))
+		assertVersionRows(t, handle, dbschema.TrackLog, kind, freshRows(dbschema.TrackLog))
+		reference = unsafeProbeStructureLines(t, handle)
+		assertUnsafeProbeStructure(t, reference, true, false)
+		referenceApp = readAppStructure(t, handle.DB, kind)
+	})
+	if reference == nil {
+		t.Fatal("没有取得结构版本完整执行之后的结构")
+	}
+
+	// 第 k 条语句执行成功之后进程退出：k 为 1 时表已建出、索引还没有建；k 为 2 时索引已经建好、列还没有删。
+	for _, k := range []int{1, 2} {
+		t.Run(fmt.Sprintf("第 %d 条语句执行成功之后退出", k), func(t *testing.T) {
+			target := storetest.Boot(t)
+			useStartupScripts(t, startupScriptsWithUnsafeProbe)
+			point := scriptPoint{track: dbschema.TrackMain, version: unsafeProbeVersionNumber, index: k}
+			assertExitedAfter(t, startBootChild(t, target, bootChildOptions{exitAfter: &point, scripts: bootScriptsUnsafeProbe}), point)
+
+			handle := openBootHandle(t, target)
+			kind := handle.Kind()
+			// 这个版本开始执行时写入了 running 行；它前面的版本都已有版本行；日志库轨道排在主库轨道之后，还没有版本行。
+			assertVersionRows(t, handle, dbschema.TrackMain, kind, unsafeProbeScriptsRows(unsafeProbeRunningRow))
+			assertVersionRows(t, handle, dbschema.TrackLog, kind, nil)
+			lines := unsafeProbeStructureLines(t, handle)
+			assertUnsafeProbeStructure(t, lines, k >= 2, true)
+
+			// 上一版程序：只认识版本 8 之前的版本，读到这个不向后兼容的版本时拒绝启动，库不被动用。
+			useStartupScripts(t, startupScriptsWithLockProbe)
+			storetest.RunAsMaster(t)
+			err := InitDB()
+			if !errors.Is(err, dbschema.ErrUnknownVersion) {
+				t.Fatalf("只登记到前一个版本的程序对着有 running 行的库启动，返回 %v, want 包装 dbschema.ErrUnknownVersion 的错误", err)
+			}
+			requireErrorContains(t, err, fmt.Sprintf("版本 %d（%s）", unsafeProbeVersionNumber, unsafeProbeVersionName))
+			assertVersionRows(t, handle, dbschema.TrackMain, kind, unsafeProbeScriptsRows(unsafeProbeRunningRow))
+			assertUnsafeProbeStructure(t, unsafeProbeStructureLines(t, handle), k >= 2, true)
+
+			// 认识这个版本的程序：从第一条语句重新执行，建表语句靠 IF NOT EXISTS 不产生作用，已经生效的语句由守卫跳过。
+			useStartupScripts(t, startupScriptsWithUnsafeProbe)
+			trace := traceStartup(t)
+			if err := InitDB(); err != nil {
+				t.Fatalf("结构版本执行到一半之后再次启动失败: %v", err)
+			}
+			var want []int
+			if k == 1 {
+				want = []int{1, 2, 3}
+			} else {
+				want = []int{1, 3}
+			}
+			if got := scriptIndexes(trace.statements(), dbschema.TrackMain, unsafeProbeVersionNumber); !slices.Equal(got, want) {
+				t.Errorf("再次启动时为结构版本 boot_unsafe_probe 下发的语句序号 = %v, want %v", got, want)
+			}
+			assertVersionRows(t, handle, dbschema.TrackMain, kind, unsafeProbeScriptsRows(unsafeProbeRow))
+			assertVersionRows(t, handle, dbschema.TrackLog, kind, freshRows(dbschema.TrackLog))
+			assertUnsafeProbeStructure(t, unsafeProbeStructureLines(t, handle), true, false)
+			assertSameStructure(t, "再次启动之后表 boot_unsafe 的结构与完整执行之后的结构", reference, unsafeProbeStructureLines(t, handle))
+			assertSameStructure(t, "再次启动之后应用表的结构与完整执行之后的结构", referenceApp, readAppStructure(t, handle.DB, kind))
+		})
+	}
 }

@@ -50,14 +50,17 @@ const (
 	bootHelperExitAfter = "NOOKMUX_BOOT_HELPER_EXIT_AFTER"
 	// bootHelperLockWait 是子进程等迁移锁的上限（毫秒），为空时取执行器的默认值。
 	bootHelperLockWait = "NOOKMUX_BOOT_HELPER_LOCK_WAIT_MS"
-	// bootHelperScripts 是子进程的启动迁移带上的只供测试的脚本目录，取值为 bootScriptsProbe 或 bootScriptsLockProbe。
+	// bootHelperScripts 是子进程的启动迁移带上的只供测试的脚本目录，取值为 bootScriptsProbe、bootScriptsLockProbe 或
+	// bootScriptsUnsafeProbe。
 	bootHelperScripts = "NOOKMUX_BOOT_HELPER_SCRIPTS"
 )
 
-// 只供测试的脚本目录：probe 带上结构版本 boot_probe；lock-probe 带上 boot_probe 与 lock_probe。
+// 只供测试的脚本目录：probe 带上结构版本 boot_probe；lock-probe 带上 boot_probe 与 lock_probe；unsafe-probe 带上
+// boot_probe、lock_probe 与 boot_unsafe_probe。
 const (
-	bootScriptsProbe     = "probe"
-	bootScriptsLockProbe = "lock-probe"
+	bootScriptsProbe       = "probe"
+	bootScriptsLockProbe   = "lock-probe"
+	bootScriptsUnsafeProbe = "unsafe-probe"
 )
 
 // 子进程的退出码：启动成功为 0；启动以错误终止为 bootHelperFailureCode；在指定的语句之后退出为
@@ -113,6 +116,8 @@ func TestLiveBootHelperProcess(t *testing.T) {
 		startupScriptFS = startupScriptsWithProbe
 	case bootScriptsLockProbe:
 		startupScriptFS = startupScriptsWithLockProbe
+	case bootScriptsUnsafeProbe:
+		startupScriptFS = startupScriptsWithUnsafeProbe
 	}
 	if ms := os.Getenv(bootHelperLockWait); ms != "" {
 		n, err := strconv.Atoi(ms)
@@ -191,7 +196,7 @@ type bootChildOptions struct {
 	exitAfter *scriptPoint
 	// lockWait 是子进程等迁移锁的上限，零值取执行器的默认值。
 	lockWait time.Duration
-	// scripts 给出子进程的启动迁移带上的只供测试的脚本目录（bootScriptsProbe 或 bootScriptsLockProbe），为空时用
+	// scripts 给出子进程的启动迁移带上的只供测试的脚本目录（bootScriptsProbe、bootScriptsLockProbe 或 bootScriptsUnsafeProbe），为空时用
 	// 内嵌的脚本目录。
 	scripts string
 }
