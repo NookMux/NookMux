@@ -42,23 +42,24 @@ func openLive(t *testing.T) (*dbstore.Handle, dialect.Kind) {
 }
 
 // openNeighbor 打开同一个实例上另一个库（PostgreSQL 系与 MySQL）或另一个模式（达梦）的句柄：database
-// 非空时替换连接串里的库名，schema 非空时替换达梦连接串里的当前模式。测试结束时关闭。
+// 非空时替换连接串里的库名，schema 非空时替换达梦连接串里 schema 参数的值。测试结束时关闭。
 func openNeighbor(t *testing.T, kind dialect.Kind, database, schema string) *dbstore.Handle {
 	t.Helper()
 	target := storetest.Current(t)
-	u, err := url.Parse(target.DSN)
-	if err != nil {
-		t.Fatalf("解析 %s 库的连接串失败: %v", kind, err)
+	dsn := target.DSN
+	if kind == dialect.Dameng {
+		dsn = withDamengSchema(t, dsn, schema)
+	} else {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatalf("解析 %s 库的连接串失败: %v", kind, err)
+		}
+		if database != "" {
+			u.Path = "/" + database
+		}
+		dsn = u.String()
 	}
-	if database != "" {
-		u.Path = "/" + database
-	}
-	if schema != "" {
-		query := u.Query()
-		query.Set("schema", schema)
-		u.RawQuery = query.Encode()
-	}
-	handle, err := dbstore.Open(kind, u.String())
+	handle, err := dbstore.Open(kind, dsn)
 	if err != nil {
 		t.Fatalf("打开同一实例上的另一个库或模式失败: %v", err)
 	}
@@ -68,6 +69,30 @@ func openNeighbor(t *testing.T, kind dialect.Kind, database, schema string) *dbs
 		}
 	})
 	return handle
+}
+
+// withDamengSchema 把达梦连接串里 schema 参数的值换成 schema，连接串的其余部分按原样保留。达梦驱动不做
+// percent-decode，口令里的 @ 按字面值写在连接串里，所以不经过 URL 的解析与拼接（URL 会把它编码成 %40）；
+// 与驱动一样，以最后一个 ? 之后的参数段为准。
+func withDamengSchema(t *testing.T, dsn, schema string) string {
+	t.Helper()
+
+	question := strings.LastIndex(dsn, "?")
+	if question < 0 {
+		t.Fatalf("达梦的连接串里没有参数段，找不到 schema 参数")
+	}
+	params := strings.Split(dsn[question+1:], "&")
+	replaced := false
+	for i, param := range params {
+		if name, _, ok := strings.Cut(param, "="); ok && name == "schema" {
+			params[i] = "schema=" + schema
+			replaced = true
+		}
+	}
+	if !replaced {
+		t.Fatalf("达梦的连接串里没有 schema 参数")
+	}
+	return dsn[:question+1] + strings.Join(params, "&")
 }
 
 // livePool 返回 handle 的连接池。
