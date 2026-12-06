@@ -7,6 +7,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
+	"gorm.io/gorm/clause"
 )
 
 // SeedUser 以 map 行写入一个启用的普通用户：用户名、占位口令、默认分组与
@@ -39,7 +40,7 @@ func UserIDByUsername(t testing.TB, username string) int {
 	t.Helper()
 
 	var ids []int
-	if err := dbstore.DB.Model(&userstore.User{}).Where("username = ?", username).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回用户 %s 的主键失败: %v", username, err)
 	}
 	if len(ids) != 1 {
@@ -53,7 +54,7 @@ func LoadUser(t testing.TB, id int) (userstore.User, bool) {
 	t.Helper()
 
 	var users []userstore.User
-	if err := dbstore.DB.Where("id = ?", id).Find(&users).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Find(&users).Error; err != nil {
 		t.Fatalf("读回用户 %d 失败: %v", id, err)
 	}
 	if len(users) == 0 {
@@ -67,7 +68,7 @@ func CountUsers(t testing.TB, column string, value any) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Model(&userstore.User{}).Where(column+" = ?", value).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: column}, Value: value}).Count(&count).Error; err != nil {
 		t.Fatalf("统计 %s = %v 的用户失败: %v", column, value, err)
 	}
 	return count
@@ -95,7 +96,7 @@ func SeedVendor(t testing.TB, name string) int {
 	}
 
 	var ids []int
-	if err := dbstore.DB.Model(&vendormetastore.Vendor{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&vendormetastore.Vendor{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回供应商 %s 的主键失败: %v", name, err)
 	}
 	if len(ids) != 1 {
