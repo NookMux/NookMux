@@ -130,9 +130,9 @@ jobs:
       - name: Test
         run: go test -race ./...
 
-  # 真实数据库测试：SQLite、MySQL 8.4、PostgreSQL 17 各起一个 go test 进程（scripts/live-db-test.sh），
-  # 跑 ./internal/... 里依赖真实库的测试。三种数据库是矩阵里的三个并行作业。openGauss、金仓、达梦在
-  # 本机实例上运行，跑法见 internal/store/AGENTS.md。
+  # 真实数据库测试：SQLite、MySQL 8.4、PostgreSQL 17、openGauss 各起一个 go test 进程（scripts/live-db-test.sh），
+  # 跑 ./internal/... 里依赖真实库的测试，共四个并行的作业：前三种数据库是矩阵里的三个作业，openGauss 是单独的
+  # 作业 go-live-db-opengauss（定义在 go-live-db 之后）。金仓、达梦在本机实例上运行，跑法见 internal/store/AGENTS.md。
   go-live-db:
     name: Go live DB tests (${{ matrix.kind }})
     needs: web-build
@@ -202,14 +202,25 @@ jobs:
           name: web-dist
           path: web/dist
 
-      # 授权依据：真实库测试只在 nmlx_test 里建表、改表、建索引、删表与读写数据（查询 information_schema 不需要额外权限）。
+      # 授权依据：真实库测试只在 nmlx_test 里建表、改表、建索引、建外键、删表与读写数据（查询 information_schema
+      # 不需要额外权限）；建外键要求账号对父表有 REFERENCES 权限。
+      # 专项夹具用的四个库对测试账号做同样的授权：默认排序规则是 utf8mb4_0900_bin 的库、字符集是 utf8mb3 与 gbk 的库、
+      # 以 utf8mb4_bin 建立的库。
       - name: Create MySQL database and account
         run: |
           # root 的口令取自容器自身的环境变量
           docker exec -i "${{ job.services.mysql.id }}" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot' <<SQL
           CREATE DATABASE nmlx_test;
+          CREATE DATABASE nmlx_test_coll0900bin COLLATE utf8mb4_0900_bin;
+          CREATE DATABASE nmlx_test_utf8mb3 CHARACTER SET utf8mb3;
+          CREATE DATABASE nmlx_test_gbk CHARACTER SET gbk;
+          CREATE DATABASE nmlx_test_collutf8mb4bin COLLATE utf8mb4_bin;
           CREATE USER 'nmlx'@'%' IDENTIFIED BY '${TEST_DB_PASSWORD}';
-          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER ON nmlx_test.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_coll0900bin.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_utf8mb3.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_gbk.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_collutf8mb4bin.* TO 'nmlx'@'%';
           SQL
 
       # 授权依据：真实库测试只在 nmlx_test 的 public schema 里建表、改表、建索引、删表与读写数据，不建 schema。
@@ -224,21 +235,165 @@ jobs:
           SQL
 
       # scripts/live-db-test.sh 按 NOOKMUX_TEST_DSN_<KIND> 取连接串。两个都导出：「主库与日志库不同种类」
-      # 的测试从其余库的连接串里挑日志库。
+      # 的测试从其余库的连接串里挑日志库。专项夹具用的四个 MySQL 库各有自己的连接串，用到它们的用例按各自的环境变量取。
       - name: Export live DB DSNs
         run: |
           {
             echo "NOOKMUX_TEST_DSN_MYSQL=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test?charset=utf8mb4&parseTime=true"
             echo "NOOKMUX_TEST_DSN_POSTGRES=postgres://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:5432/nmlx_test?sslmode=disable"
+            echo "NOOKMUX_TEST_DSN_MYSQL_COLL_0900_BIN=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_coll0900bin?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_MYSQL_UTF8MB3=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_utf8mb3?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_MYSQL_GBK=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_gbk?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_MYSQL_UTF8MB4_BIN=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_collutf8mb4bin?charset=utf8mb4&parseTime=true"
           } >> "$GITHUB_ENV"
 
       # 带 -race 时单包最长约 19 分钟（本机实测），超过 go test 默认的单包超时（10 分钟），因此每个包给 60 分钟。
       - name: Live DB tests (${{ matrix.kind }})
         run: scripts/live-db-test.sh ${{ matrix.kind }} ${{ matrix.race }} -timeout 60m ./internal/...
 
+  # openGauss 单独一个作业：它的整包用时明显长于另外三个库，并且需要自己的服务容器与初始化步骤。
+  go-live-db-opengauss:
+    name: Go live DB tests (opengauss)
+    needs: web-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      # 测试账号的口令：CI 一次性容器里的口令，不是密钥。openGauss 要求账号口令至少含大写字母、小写字母、
+      # 数字、特殊符号中的三类，所以取值与 go-live-db 作业不同；只含字母、数字与连字符，写进 DSN 不需要转义。
+      TEST_DB_PASSWORD: Ci-db-passw0rd
+      # openGauss 初始用户 omm 的口令，与下面服务容器的 GS_PASSWORD 相同：镜像要求长度不少于 8 个字符，
+      # 并且同时含大写字母、小写字母、数字与特殊符号。
+      OG_ADMIN_PASSWORD: Nmlx-ci-db-passw0rd
+    services:
+      # MySQL 供「主库与日志库不同种类」的用例挑选日志库，定义与 go-live-db 作业相同。
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      opengauss:
+        # 镜像按摘要固定版本（标签 7.0.0-RC3.B025）：同名标签可以被覆盖。
+        image: opengauss/opengauss@sha256:f4687b8fe4a49ce66fc1cce65d04938984c1e2878d11f9df57b4b618faf051f9
+        env:
+          GS_PASSWORD: Nmlx-ci-db-passw0rd
+        ports:
+          - 5433:5432
+    steps:
+      # 带健康检查的服务容器（MySQL）通过健康检查后才开始执行步骤；这里再确认发布到宿主机的两个端口可连，
+      # 连不上时在这一步报错，不留到测试里以连接失败出现。openGauss 是否就绪由后面的 Wait for openGauss 一步判定。
+      - name: Check database ports
+        run: |
+          for port in 3306 5433; do
+            if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+              echo "::error::127.0.0.1:$port 无法连接"
+              exit 1
+            fi
+            echo "127.0.0.1:$port 可连接"
+          done
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # web/embed.go 的 //go:embed dist 要求产物真实存在，httpapi 的真实库测试要用到它。
+      - name: Download dist artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      # 授权依据：真实库测试只在 nmlx_test 里建表、改表、建索引、建外键、删表与读写数据（查询 information_schema
+      # 不需要额外权限）；建外键要求账号对父表有 REFERENCES 权限。
+      # 专项夹具用的四个库对测试账号做同样的授权：默认排序规则是 utf8mb4_0900_bin 的库、字符集是 utf8mb3 与 gbk 的库、
+      # 以 utf8mb4_bin 建立的库。
+      - name: Create MySQL database and account
+        run: |
+          # root 的口令取自容器自身的环境变量
+          docker exec -i "${{ job.services.mysql.id }}" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot' <<SQL
+          CREATE DATABASE nmlx_test;
+          CREATE DATABASE nmlx_test_coll0900bin COLLATE utf8mb4_0900_bin;
+          CREATE DATABASE nmlx_test_utf8mb3 CHARACTER SET utf8mb3;
+          CREATE DATABASE nmlx_test_gbk CHARACTER SET gbk;
+          CREATE DATABASE nmlx_test_collutf8mb4bin COLLATE utf8mb4_bin;
+          CREATE USER 'nmlx'@'%' IDENTIFIED BY '${TEST_DB_PASSWORD}';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_coll0900bin.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_utf8mb3.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_gbk.* TO 'nmlx'@'%';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES ON nmlx_test_collutf8mb4bin.* TO 'nmlx'@'%';
+          SQL
+
+      # 镜像初始化数据目录时先起一个临时服务，初始化结束后换成正式服务：临时服务只监听套接字或回环地址，
+      # 正式服务监听全部地址。经 TCP 带口令查询成功并且 listen_addresses 含通配地址，才说明正式服务已经启动。
+      # 初始用户只能经回环地址登录。gsql 运行时从 openGauss 的 lib 目录加载共享库，经 docker exec 运行时要带上
+      # LD_LIBRARY_PATH。
+      - name: Wait for openGauss
+        run: |
+          og_container="${{ job.services.opengauss.id }}"
+          probe_error="$(mktemp)"
+          for i in $(seq 1 60); do
+            listen_addresses="$(docker exec -e LD_LIBRARY_PATH=/usr/local/opengauss/lib "$og_container" \
+              /usr/local/opengauss/bin/gsql -h 127.0.0.1 -p 5432 -U omm -W "$OG_ADMIN_PASSWORD" \
+              -d postgres -tAc "show listen_addresses" 2>"$probe_error")" || listen_addresses=""
+            case "$listen_addresses" in
+              *'*'*|*0.0.0.0*)
+                echo "openGauss 就绪（listen_addresses: $listen_addresses）"
+                exit 0
+                ;;
+            esac
+            sleep 5
+          done
+          echo "::error::openGauss 在 5 分钟内没有就绪"
+          echo "最后一次探测的报错："
+          cat "$probe_error"
+          docker logs "$og_container"
+          exit 1
+
+      # NookMux 要求库以 PG 兼容模式创建；镜像自带的可选建库变量 GS_DB 建库时不指定兼容模式，所以在这里建库。
+      - name: Create openGauss database and account
+        run: |
+          og_container="${{ job.services.opengauss.id }}"
+          gsql() {
+            docker exec -i -e LD_LIBRARY_PATH=/usr/local/opengauss/lib "$og_container" /usr/local/opengauss/bin/gsql \
+              -h 127.0.0.1 -p 5432 -U omm -W "$OG_ADMIN_PASSWORD" -v ON_ERROR_STOP=1 "$@"
+          }
+          gsql -d postgres <<SQL
+          CREATE ROLE nmlx LOGIN PASSWORD '${TEST_DB_PASSWORD}';
+          CREATE DATABASE nmlx_test DBCOMPATIBILITY 'PG' OWNER nmlx;
+          SQL
+          gsql -d nmlx_test -c "GRANT CREATE, USAGE ON SCHEMA public TO nmlx"
+
+      # scripts/live-db-test.sh 按 NOOKMUX_TEST_DSN_<KIND> 取连接串。两个都导出：「主库与日志库不同种类」
+      # 的测试从其余库的连接串里挑日志库。专项夹具用的四个 MySQL 库各有自己的连接串，用到它们的用例按各自的环境变量取。
+      - name: Export live DB DSNs
+        run: |
+          {
+            echo "NOOKMUX_TEST_DSN_MYSQL=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_OPENGAUSS=opengauss://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:5433/nmlx_test?sslmode=disable"
+            echo "NOOKMUX_TEST_DSN_MYSQL_COLL_0900_BIN=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_coll0900bin?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_MYSQL_UTF8MB3=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_utf8mb3?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_MYSQL_GBK=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_gbk?charset=utf8mb4&parseTime=true"
+            echo "NOOKMUX_TEST_DSN_MYSQL_UTF8MB4_BIN=mysql://nmlx:${TEST_DB_PASSWORD}@127.0.0.1:3306/nmlx_test_collutf8mb4bin?charset=utf8mb4&parseTime=true"
+          } >> "$GITHUB_ENV"
+
+      # openGauss 上 internal/store/db/migrate 的用例明显更慢（本机实测 25 到 45 分钟），超过 go test 默认的单包超时
+      # （10 分钟），因此每个包给 150 分钟。
+      - name: Live DB tests (opengauss)
+        run: scripts/live-db-test.sh opengauss -timeout 150m ./internal/...
+
   trigger-docker:
     name: Trigger docker publish
-    needs: [web-checks, web-build, go-checks, go-live-db]
+    needs: [web-checks, web-build, go-checks, go-live-db, go-live-db-opengauss]
     # 仅发布分支与标签在 CI 全绿后派发 Docker 发布；其余分支只做检查。
     if: >-
       github.event_name == 'push' && (
@@ -291,7 +446,7 @@ jobs:
   #   Secrets → FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_USER_ID
   notify_feishu:
     name: Notify Feishu
-    needs: [web-checks, web-build, go-checks, go-live-db]
+    needs: [web-checks, web-build, go-checks, go-live-db, go-live-db-opengauss]
     # 被取消的 run（concurrency 抢占）不打扰。
     if: ${{ always() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     continue-on-error: true
