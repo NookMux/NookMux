@@ -894,7 +894,7 @@ func ValidateAccessToken(authorization string) (user *User, err error) {
 		return nil, dbstore.ErrTokenInvalid
 	}
 	user = &User{}
-	result := dbstore.DB.Where("? = ? AND ? <> ''", clause.Column{Name: "access_token"}, token, clause.Column{Name: "access_token"}, "").Limit(1).Find(user)
+	result := dbstore.DB.Where("? = ? AND ? <> ''", clause.Column{Name: "access_token"}, token, clause.Column{Name: "access_token"}).Limit(1).Find(user)
 	if result.Error != nil {
 		return nil, fmt.Errorf("%w: %v", dbstore.ErrDatabase, result.Error)
 	}

@@ -44,7 +44,7 @@ func migrateLogPlatforms(ctx dbschema.Context) error {
 				Select("id", "ua", "x_title", "http_referer").
 				Where("? > ? AND ? <= ? AND ? = '' AND (? <> '-' OR ? <> '-' OR ? <> '-')",
 					clause.Column{Name: "id"}, maxId, clause.Column{Name: "id"}, high, clause.Column{Name: "platform"},
-					clause.Column{Name: "ua"}, clause.Column{Name: "x_title"}, clause.Column{Name: "http_referer"}, "", "-", "-", "-").
+					clause.Column{Name: "ua"}, clause.Column{Name: "x_title"}, clause.Column{Name: "http_referer"}).
 				Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 				Limit(logBackfillBatchSize).
 				Find(&rows).Error

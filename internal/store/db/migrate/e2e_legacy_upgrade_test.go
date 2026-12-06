@@ -106,7 +106,7 @@ func createLegacyTokensTable(t *testing.T, db *gorm.DB, flavor string) {
 		t.Fatalf("create legacy tokens table (%s): %v", flavor, err)
 	}
 	if err := db.Exec(
-		"INSERT INTO ? (?, ?, ?, ?, ?) VALUES (?, ?, ?, ?, ?)",
+		"INSERT INTO ? (?, ?, ?, ?) VALUES (?, ?, ?, ?)",
 		table, col("user_id"), col("key"), col("name"), col("model_limits"),
 		1, legacyTokenKey, "legacy", legacyModelLimits,
 	).Error; err != nil {

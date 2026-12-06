@@ -40,7 +40,7 @@ func migrateLogClientHeaders(ctx dbschema.Context) error {
 			var rows []logOtherRow
 			err := ctx.DB().Model(&logstore.Log{}).
 				Select("id", "other").
-				Where("? > ? AND ? <= ? AND ? <> ''", clause.Column{Name: "id"}, maxId, clause.Column{Name: "id"}, high, clause.Column{Name: "other"}, "").
+				Where("? > ? AND ? <= ? AND ? <> ''", clause.Column{Name: "id"}, maxId, clause.Column{Name: "id"}, high, clause.Column{Name: "other"}).
 				Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 				Limit(logBackfillBatchSize).
 				Find(&rows).Error
