@@ -261,7 +261,7 @@ jobs:
       # 测试账号的口令：CI 一次性容器里的口令，不是密钥。openGauss 要求账号口令至少含大写字母、小写字母、
       # 数字、特殊符号中的三类，所以取值与 go-live-db 作业不同；只含字母、数字与连字符，写进 DSN 不需要转义。
       TEST_DB_PASSWORD: Ci-db-passw0rd
-      # openGauss 初始用户 omm 的口令，与下面服务容器的 GS_PASSWORD 相同：镜像要求长度不少于 8 个字符，
+      # openGauss 初始用户 omm 的口令，与下面启动容器时传入的 GS_PASSWORD 相同：镜像要求长度不少于 8 个字符，
       # 并且同时含大写字母、小写字母、数字与特殊符号。
       OG_ADMIN_PASSWORD: Nmlx-ci-db-passw0rd
     services:
@@ -277,16 +277,27 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
-      opengauss:
-        # 官方文档《容器镜像安装》所用的镜像，按摘要固定版本（标签 7.0.0-RC3.B025-openEuler22.03）：同名标签可以被覆盖。
-        image: opengauss/opengauss-server@sha256:d554be1b8b08165a8b19348f0ca236b5d61a4832ffadac0340ded973c34f38e4
-        env:
-          GS_PASSWORD: Nmlx-ci-db-passw0rd
-        ports:
-          - 5433:5432
-        # 官方文档《容器镜像安装》的启动命令带 --privileged=true。
-        options: --privileged
     steps:
+      # openGauss 7.0.0 的镜像按官方文档《容器镜像安装》第 2 节取得：从官网下载镜像包后载入。Docker Hub 上的
+      # opengauss/opengauss-server 只发布到 7.0.0 的候选版，候选版执行 INSERT … ON CONFLICT 时报语法错误，
+      # 而 NookMux 在 PostgreSQL 系的库上按唯一键写入时使用这条语句。容器按该文档的启动命令以特权方式启动。
+      - name: Start openGauss
+        run: |
+          image_tar="$(mktemp /tmp/opengauss-XXXXXX.tar)"
+          curl -fsSL --retry 3 --connect-timeout 20 -o "$image_tar" \
+            "https://opengauss.obs.cn-south-1.myhuaweicloud.com/7.0.0/openEuler24.03/x86/openGauss-Docker-7.0.0-x86_64.tar"
+          sha256sum "$image_tar"
+          # docker load 对载入的每个镜像名输出一行「Loaded image: 镜像名」，镜像包里只有一个镜像。
+          loaded="$(docker load -i "$image_tar" | sed -n 's/^Loaded image: //p')"
+          rm -f "$image_tar"
+          if [ -z "$loaded" ] || [ "$(printf '%s\n' "$loaded" | wc -l)" -ne 1 ]; then
+            echo "::error::镜像包载入之后得到的镜像名不是恰好一个：$loaded"
+            exit 1
+          fi
+          echo "镜像：$loaded"
+          # 容器的 5432 端口发布到宿主机的 5433。
+          docker run --name opengauss --privileged -d -e GS_PASSWORD="$OG_ADMIN_PASSWORD" -p 5433:5432 "$loaded"
+
       # 带健康检查的服务容器（MySQL）通过健康检查后才开始执行步骤；这里再确认发布到宿主机的端口可连，
       # 连不上时在这一步报错，不留到测试里以连接失败出现。openGauss 的容器要先初始化数据目录，就绪与端口在后面两步分别确认。
       - name: Check MySQL port
@@ -339,7 +350,7 @@ jobs:
       # 容器内连接数据库不需要口令。
       - name: Wait for openGauss
         run: |
-          og_container="${{ job.services.opengauss.id }}"
+          og_container=opengauss
           probe_error="$(mktemp)"
           for i in $(seq 1 120); do
             listen_addresses="$(docker exec "$og_container" su - omm -c \
@@ -358,10 +369,14 @@ jobs:
           docker logs "$og_container"
           exit 1
 
+      # 服务器版本写进日志：真实库用例的结果以它为依据。
+      - name: Show openGauss version
+        run: docker exec opengauss su - omm -c 'gsql -d postgres -p 5432 -tAc "select version()"'
+
       # 测试经宿主机的 5433 端口连接 openGauss：服务就绪之后再确认这个端口可连，连不上时打印端口映射与容器日志。
       - name: Check openGauss port
         run: |
-          og_container="${{ job.services.opengauss.id }}"
+          og_container=opengauss
           for i in $(seq 1 12); do
             if (exec 3<>"/dev/tcp/127.0.0.1/5433") 2>/dev/null; then
               echo "127.0.0.1:5433 可连接"
@@ -377,7 +392,7 @@ jobs:
       # NookMux 要求库以 PG 兼容模式创建；镜像自带的可选建库变量 GS_DB 建库时不指定兼容模式，所以在这里建库。
       - name: Create openGauss database and account
         run: |
-          og_container="${{ job.services.opengauss.id }}"
+          og_container=opengauss
           gsql() {
             docker exec -i "$og_container" su - omm -c "gsql -p 5432 -v ON_ERROR_STOP=1 -d $1"
           }
