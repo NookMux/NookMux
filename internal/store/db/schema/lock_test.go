@@ -313,6 +313,8 @@ func (c *lockScriptConn) QueryContext(ctx context.Context, query string, args []
 		return &scriptRows{values: []driver.Value{nil}}, nil
 	case strings.HasPrefix(query, "SELECT CONNECTION_ID()"):
 		return &scriptRows{values: []driver.Value{int64(77)}}, nil
+	case strings.HasPrefix(query, mysqlReadSQLMode):
+		return &scriptRows{values: []driver.Value{"STRICT_TRANS_TABLES"}}, nil
 	case strings.HasPrefix(query, "SELECT RELEASE_LOCK("):
 		return &scriptRows{values: []driver.Value{int64(1)}}, nil
 	case strings.HasPrefix(query, "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"):

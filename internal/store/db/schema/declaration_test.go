@@ -39,10 +39,13 @@ func loadFiles(files map[string]string) error {
 // 时长与 -- @foreign_key_checks off；声明的名字与取值之间空格、制表符都可以，取值前后的空白不算取值的一部分。
 func TestLoadRecordsDeclarations(t *testing.T) {
 	scripts, err := LoadScripts(fstest.MapFS{
+		// opengauss 目录里的脚本代替 postgres 目录里的同一个版本，带着自己的 -- @statement_timeout 声明。
 		scriptPath("opengauss", TrackMain, 2, "change"): &fstest.MapFile{Data: []byte(
-			"-- @only postgres, opengauss\n-- @rollback_safe false\n-- @statement_timeout 45m\n-- @foreign_key_checks off\n-- @statement\n" + dropGuarded + "\n")},
+			"-- @only postgres, opengauss\n-- @rollback_safe false\n-- @statement_timeout 45m\n-- @statement\n" + dropGuarded + "\n")},
 		scriptPath("postgres", TrackMain, 2, "change"): &fstest.MapFile{Data: []byte(
 			"-- @rollback_safe false\n-- @only\tpostgres,   opengauss \n-- @statement\n" + dropGuarded + "\n")},
+		scriptPath("mysql", TrackMain, 2, "change"): &fstest.MapFile{Data: []byte(
+			"-- @rollback_safe false\n-- @foreign_key_checks off\n-- @statement\n" + dropGuarded + "\n")},
 	})
 	if err != nil {
 		t.Fatalf("加载失败: %v", err)
@@ -54,8 +57,8 @@ func TestLoadRecordsDeclarations(t *testing.T) {
 	if s.StatementTimeout != 45*time.Minute {
 		t.Errorf("opengauss 脚本的 statement_timeout = %v, want 45m", s.StatementTimeout)
 	}
-	if !s.ForeignKeyChecksOff {
-		t.Errorf("opengauss 脚本没有记下 -- @foreign_key_checks off")
+	if s.ForeignKeyChecksOff {
+		t.Errorf("opengauss 脚本记下了 -- @foreign_key_checks off，want 没有这个声明")
 	}
 	if s.RollbackSafe {
 		t.Errorf("opengauss 脚本的 rollback_safe = true, want false")
@@ -74,6 +77,13 @@ func TestLoadRecordsDeclarations(t *testing.T) {
 	}
 	if base.StatementTimeout != 0 || base.ForeignKeyChecksOff {
 		t.Errorf("postgres 脚本没有声明 statement_timeout 与 foreign_key_checks：statement_timeout = %v, foreign_key_checks off = %v", base.StatementTimeout, base.ForeignKeyChecksOff)
+	}
+	mysql := scripts.Script(dialect.MySQL, TrackMain, 2)
+	if !mysql.ForeignKeyChecksOff {
+		t.Errorf("mysql 脚本没有记下 -- @foreign_key_checks off")
+	}
+	if mysql.StatementTimeout != 0 || mysql.Only != nil {
+		t.Errorf("mysql 脚本没有声明 statement_timeout 与 -- @only：statement_timeout = %v, -- @only = %v", mysql.StatementTimeout, mysql.Only)
 	}
 
 	// 没有声明 -- @only 的脚本对全部数据库执行，Only 为 nil；声明了全部六个种类时对全部数据库执行，先后不计。
@@ -102,9 +112,10 @@ func TestLoadRecordsDeclarations(t *testing.T) {
 	}
 }
 
-// TestLoadAcceptsDeclarations 是三种声明可以出现的场合：-- @foreign_key_checks off 只出现在声明 rollback_safe false
-// 的脚本里；-- @statement_timeout 出现在声明 rollback_safe false 的脚本里，或者 opengauss 目录里主库轨道版本 8
-// add_structure 的脚本里，其它目录里的声明不生效但可以写出；只有文件头的脚本可以带任何声明。
+// TestLoadAcceptsDeclarations 是三种声明可以出现的场合：-- @statement_timeout 写在 opengauss 目录或 postgres 目录的
+// 脚本里，-- @foreign_key_checks off 写在 mysql 目录的脚本里，两者都只出现在声明 rollback_safe false 的脚本里；
+// statement_timeout 另可以出现在 opengauss 目录里主库轨道版本 8 add_structure 的脚本里。只有文件头的脚本可以带任何
+// 声明。
 func TestLoadAcceptsDeclarations(t *testing.T) {
 	// indexGuard 是一条处在守卫之内的建索引语句：版本 8 的脚本里的语句。
 	const indexGuard = "{{- if not (hasIndex \"t\" \"i\")}}\nCREATE INDEX IF NOT EXISTS i ON t (a)\n{{- end }}"
@@ -114,29 +125,34 @@ func TestLoadAcceptsDeclarations(t *testing.T) {
 		body string
 	}{
 		{"foreign_key_checks off", scriptPath("mysql", TrackMain, 2, "change"), withDeclaration("false", "-- @foreign_key_checks off", dropGuarded)},
-		{"foreign_key_checks off 在其它目录的脚本里", scriptPath("postgres", TrackMain, 2, "change"), withDeclaration("false", "-- @foreign_key_checks off", dropGuarded)},
 		{"statement_timeout", scriptPath("opengauss", TrackMain, 2, "change"), withDeclaration("false", "-- @statement_timeout 30m", dropGuarded)},
 		{"statement_timeout 刚好是上限", scriptPath("opengauss", TrackMain, 2, "change"), withDeclaration("false", "-- @statement_timeout 60m", dropGuarded)},
-		{"statement_timeout 在其它目录的脚本里", scriptPath("mysql", TrackMain, 2, "change"), withDeclaration("false", "-- @statement_timeout 90s", dropGuarded)},
+		{"statement_timeout 在 postgres 目录的脚本里", scriptPath("postgres", TrackMain, 2, "change"), withDeclaration("false", "-- @statement_timeout 90s", dropGuarded)},
 		{"版本 8 的 opengauss 脚本带 statement_timeout", scriptPath("opengauss", TrackMain, 8, "add_structure"), withDeclaration("true", "-- @statement_timeout 30m", indexGuard)},
 		{"版本 8 的 opengauss 脚本带 -- @only 与 statement_timeout", scriptPath("opengauss", TrackMain, 8, "add_structure"), withDeclaration("true", "-- @only opengauss\n-- @statement_timeout 30m", indexGuard)},
-		{"三种声明写在同一个脚本里", scriptPath("opengauss", TrackMain, 9, "backfill"), withDeclaration("false", "-- @only postgres, opengauss, kingbase\n-- @statement_timeout 1h\n-- @foreign_key_checks off", dropGuarded)},
+		{"-- @only 与 statement_timeout 写在同一个脚本里", scriptPath("opengauss", TrackMain, 9, "backfill"), withDeclaration("false", "-- @only postgres, opengauss, kingbase\n-- @statement_timeout 1h", dropGuarded)},
+		{"-- @only 与 foreign_key_checks off 写在同一个脚本里", scriptPath("mysql", TrackMain, 9, "backfill"), withDeclaration("false", "-- @only mysql, sqlite\n-- @foreign_key_checks off", dropGuarded)},
 		{"只有文件头的脚本声明 rollback_safe false", scriptPath("sqlite", TrackMain, 2, "change"), "-- @rollback_safe false\n"},
 		{"只有文件头的脚本声明 rollback_safe true", scriptPath("sqlite", TrackMain, 2, "change"), "-- @rollback_safe true\n"},
 		{"只有文件头的脚本带 -- @only", scriptPath("mysql", TrackMain, 2, "change"), "-- @only sqlite\n-- @rollback_safe false\n-- 说明：不在列表里的数据库所用的这一份只有文件头。\n"},
 		{"只有文件头的脚本带 statement_timeout", scriptPath("opengauss", TrackMain, 2, "change"), "-- @rollback_safe false\n-- @statement_timeout 30m\n"},
+		{"只有文件头的 postgres 脚本带 statement_timeout", scriptPath("postgres", TrackMain, 2, "change"), "-- @rollback_safe false\n-- @statement_timeout 30m\n"},
 		{"只有文件头的版本 8 脚本带 statement_timeout", scriptPath("opengauss", TrackMain, 8, "add_structure"), "-- @rollback_safe true\n-- @statement_timeout 30m\n"},
+		{"只有文件头的脚本带 foreign_key_checks off", scriptPath("mysql", TrackMain, 2, "change"), "-- @rollback_safe false\n-- @foreign_key_checks off\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			files := map[string]string{c.path: c.body}
-			// opengauss、kingbase 目录里的脚本以 postgres 目录里同一个版本的脚本为基础，声明相同，只是不放宽时限。
+			// opengauss、kingbase 目录里的脚本以 postgres 目录里同一个版本的脚本为基础：rollback_safe 与 -- @only 的
+			// 声明相同，只是不带 statement_timeout 的声明。
 			if dir, _, _ := splitScriptPath(c.path); dir == kindDirs[dialect.OpenGauss] || dir == kindDirs[dialect.Kingbase] {
-				base := c.body
-				for _, line := range []string{"-- @statement_timeout 30m\n", "-- @statement_timeout 1h\n", "-- @foreign_key_checks off\n"} {
-					base = strings.Replace(base, line, "", 1)
+				var base []string
+				for _, line := range strings.Split(c.body, "\n") {
+					if !strings.HasPrefix(line, "-- @statement_timeout ") {
+						base = append(base, line)
+					}
 				}
-				files[kindDirs[dialect.PostgreSQL]+"/"+c.path[len(dir)+1:]] = base
+				files[kindDirs[dialect.PostgreSQL]+"/"+c.path[len(dir)+1:]] = strings.Join(base, "\n")
 			}
 			if err := loadFiles(files); err != nil {
 				t.Fatalf("脚本被拒绝：%v", err)
@@ -145,10 +161,16 @@ func TestLoadAcceptsDeclarations(t *testing.T) {
 	}
 }
 
-// TestLoadRejectsDeclarations 是三种声明的取值无效、声明的场合不对、同一种声明出现两次时的反例。
+// TestLoadRejectsDeclarations 是三种声明的取值无效、声明的场合不对、声明写在了它不能生效的数据库的目录里、同一种声明
+// 出现两次时的反例。
 func TestLoadRejectsDeclarations(t *testing.T) {
+	// pgChange 是 postgres 目录里主库轨道版本 2 的脚本路径，mysqlChange 是 mysql 目录里的：-- @statement_timeout 只能
+	// 写在 postgres 目录的脚本里，-- @foreign_key_checks off 只能写在 mysql 目录的脚本里，它们的取值与 rollback_safe
+	// 声明的反例因此分别放在这两个路径上，报错才只出自被核对的那一条规则。
 	const (
-		change          = "sqlite/main/0002_change.sql"
+		pgChange        = "postgres/main/0002_change.sql"
+		mysqlChange     = "mysql/main/0002_change.sql"
+		sqliteChange    = "sqlite/main/0002_change.sql"
 		onlyInvalid     = "写出一个或几个数据库种类，用逗号分隔，种类取 postgres、opengauss、kingbase、mysql、sqlite、dameng"
 		timeoutValue    = "时长用 Go 的写法，例如 30m"
 		notRollbackSafe = "只用于不向后兼容的脚本，它必须声明 -- @rollback_safe false"
@@ -166,7 +188,7 @@ func TestLoadRejectsDeclarations(t *testing.T) {
 		{"逗号后面没有种类", "postgres,"},
 		{"两个逗号之间没有种类", "postgres,, mysql"},
 	} {
-		cases = append(cases, scriptCase{"-- @only " + c.name, change, withDeclaration("false", "-- @only "+c.value, dropGuarded), onlyInvalid})
+		cases = append(cases, scriptCase{"-- @only " + c.name, sqliteChange, withDeclaration("false", "-- @only "+c.value, dropGuarded), onlyInvalid})
 	}
 	// -- @statement_timeout 的取值：用 Go 的写法的时长，不超过 60m。
 	for _, c := range []struct{ name, value, want string }{
@@ -176,29 +198,45 @@ func TestLoadRejectsDeclarations(t *testing.T) {
 		{"时长是负数", "-5m", timeoutValue},
 		{"超过上限", "60m1s", "超过上限 1h0m0s"},
 	} {
-		cases = append(cases, scriptCase{"-- @statement_timeout " + c.name, change, withDeclaration("false", "-- @statement_timeout "+c.value, dropGuarded), c.want})
+		cases = append(cases, scriptCase{"-- @statement_timeout " + c.name, pgChange, withDeclaration("false", "-- @statement_timeout "+c.value, dropGuarded), c.want})
+	}
+	// -- @statement_timeout 只在 openGauss 上生效：sqlite、mysql、dameng、kingbase 目录的脚本里不能写，openGauss 使用
+	// postgres 目录的脚本，所以它也可以写在 postgres 目录里。
+	for _, dir := range []string{"sqlite", "mysql", "dameng", "kingbase"} {
+		cases = append(cases, scriptCase{"statement_timeout 写在 " + dir + " 目录的脚本里", dir + "/main/0002_change.sql", withDeclaration("false", "-- @statement_timeout 30m", dropGuarded), "不能写在 " + dir + " 目录的脚本里"})
+	}
+	// -- @foreign_key_checks off 只在 MySQL 上生效：sqlite、postgres、opengauss、kingbase、dameng 目录的脚本里不能写。
+	for _, dir := range []string{"sqlite", "postgres", "opengauss", "kingbase", "dameng"} {
+		cases = append(cases, scriptCase{"foreign_key_checks off 写在 " + dir + " 目录的脚本里", dir + "/main/0002_change.sql", withDeclaration("false", "-- @foreign_key_checks off", dropGuarded), "不能写在 " + dir + " 目录的脚本里"})
+	}
+	// 写错了目录的声明不论 rollback_safe 的取值都是加载错误，报错出自目录这一条规则。
+	for _, c := range []struct{ name, path, declaration, want string }{
+		{"kingbase 目录里主库轨道版本 8 的 add_structure", "kingbase/main/0008_add_structure.sql", "-- @statement_timeout 30m", "不能写在 kingbase 目录的脚本里"},
+		{"版本 8 的 opengauss 脚本", "opengauss/main/0008_add_structure.sql", "-- @foreign_key_checks off", "不能写在 opengauss 目录的脚本里"},
+		{"只有文件头的可回退脚本", "mysql/main/0002_change.sql", "-- @statement_timeout 30m", "不能写在 mysql 目录的脚本里"},
+	} {
+		cases = append(cases, scriptCase{"声明写在不能生效的目录里：" + c.name, c.path, "-- @rollback_safe true\n" + c.declaration + "\n", c.want})
 	}
 	// -- @statement_timeout 只允许出现在 rollback_safe false 的脚本里：唯一的例外是 opengauss 目录里主库轨道版本 8
 	// 的 add_structure，按目录、轨道与版本号识别。
 	for _, c := range []struct{ name, path, body string }{
-		{"可回退的脚本", change, withDeclaration("true", "-- @statement_timeout 30m", createTable)},
+		{"可回退的脚本", pgChange, withDeclaration("true", "-- @statement_timeout 30m", createTable)},
 		{"opengauss 目录里主库轨道版本 8 的其它脚本", "opengauss/main/0008_other.sql", withDeclaration("true", "-- @statement_timeout 30m", createTable)},
 		{"opengauss 目录里主库轨道版本 9 的 add_structure", "opengauss/main/0009_add_structure.sql", withDeclaration("true", "-- @statement_timeout 30m", createTable)},
 		{"opengauss 目录里日志库轨道版本 8 的 add_structure", "opengauss/log/0008_add_structure.sql", withDeclaration("true", "-- @statement_timeout 30m", createTable)},
-		{"kingbase 目录里主库轨道版本 8 的 add_structure", "kingbase/main/0008_add_structure.sql", withDeclaration("true", "-- @statement_timeout 30m", createTable)},
 		{"postgres 目录里主库轨道版本 8 的 add_structure", "postgres/main/0008_add_structure.sql", withDeclaration("true", "-- @statement_timeout 30m", createTable)},
-		{"只有文件头的可回退脚本", change, "-- @rollback_safe true\n-- @statement_timeout 30m\n"},
+		{"只有文件头的可回退脚本", pgChange, "-- @rollback_safe true\n-- @statement_timeout 30m\n"},
 	} {
 		cases = append(cases, scriptCase{"statement_timeout 出现在" + c.name, c.path, c.body, "放宽语句时限" + notRollbackSafe})
 	}
 	// -- @foreign_key_checks 的取值只有 off，它只允许出现在 rollback_safe false 的脚本里。
 	for _, c := range []struct{ name, path, body, want string }{
-		{"foreign_key_checks 没有取值", change, withDeclaration("false", "-- @foreign_key_checks", dropGuarded), "只认识 -- @foreign_key_checks off"},
-		{"foreign_key_checks 的取值是 on", change, withDeclaration("false", "-- @foreign_key_checks on", dropGuarded), "只认识 -- @foreign_key_checks off"},
-		{"foreign_key_checks 的取值是大写", change, withDeclaration("false", "-- @foreign_key_checks OFF", dropGuarded), "只认识 -- @foreign_key_checks off"},
-		{"foreign_key_checks off 出现在可回退的脚本里", change, withDeclaration("true", "-- @foreign_key_checks off", createTable), "关闭外键检查" + notRollbackSafe},
-		{"foreign_key_checks off 出现在版本 8 的 opengauss 脚本里", "opengauss/main/0008_add_structure.sql", withDeclaration("true", "-- @foreign_key_checks off", createTable), "关闭外键检查" + notRollbackSafe},
-		{"foreign_key_checks off 出现在只有文件头的可回退脚本里", change, "-- @rollback_safe true\n-- @foreign_key_checks off\n", "关闭外键检查" + notRollbackSafe},
+		{"foreign_key_checks 没有取值", mysqlChange, withDeclaration("false", "-- @foreign_key_checks", dropGuarded), "只认识 -- @foreign_key_checks off"},
+		{"foreign_key_checks 的取值是 on", mysqlChange, withDeclaration("false", "-- @foreign_key_checks on", dropGuarded), "只认识 -- @foreign_key_checks off"},
+		{"foreign_key_checks 的取值是大写", mysqlChange, withDeclaration("false", "-- @foreign_key_checks OFF", dropGuarded), "只认识 -- @foreign_key_checks off"},
+		{"foreign_key_checks off 出现在可回退的脚本里", mysqlChange, withDeclaration("true", "-- @foreign_key_checks off", createTable), "关闭外键检查" + notRollbackSafe},
+		{"foreign_key_checks off 出现在版本 8 的 mysql 脚本里", "mysql/main/0008_add_structure.sql", withDeclaration("true", "-- @foreign_key_checks off", createTable), "关闭外键检查" + notRollbackSafe},
+		{"foreign_key_checks off 出现在只有文件头的可回退脚本里", mysqlChange, "-- @rollback_safe true\n-- @foreign_key_checks off\n", "关闭外键检查" + notRollbackSafe},
 	} {
 		cases = append(cases, scriptCase{c.name, c.path, c.body, c.want})
 	}
@@ -208,7 +246,7 @@ func TestLoadRejectsDeclarations(t *testing.T) {
 		{"statement_timeout", "-- @statement_timeout 30m", "重复声明了 statement_timeout"},
 		{"foreign_key_checks", "-- @foreign_key_checks off", "重复声明了 foreign_key_checks"},
 	} {
-		cases = append(cases, scriptCase{"重复声明 " + c.name, change, withDeclaration("false", c.declaration+"\n"+c.declaration, dropGuarded), c.want})
+		cases = append(cases, scriptCase{"重复声明 " + c.name, pgChange, withDeclaration("false", c.declaration+"\n"+c.declaration, dropGuarded), c.want})
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

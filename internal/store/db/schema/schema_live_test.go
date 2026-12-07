@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	osexec "os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1416,7 +1417,7 @@ func sessionSettings(t *testing.T, conn *sql.Conn, kind dialect.Kind) string {
 		}
 		return strings.Join(parts, ",")
 	case kind == dialect.MySQL:
-		return liveString(t, conn, "SELECT concat(@@session.lock_wait_timeout, ',', @@session.innodb_lock_wait_timeout, ',', @@session.wait_timeout)")
+		return liveString(t, conn, "SELECT concat(@@session.lock_wait_timeout, ',', @@session.innodb_lock_wait_timeout, ',', @@session.wait_timeout, ',', @@session.sql_mode)")
 	case kind == dialect.Dameng:
 		return liveString(t, conn, "SELECT SF_GET_SESSION_PARA_VALUE('DDL_WAIT_TIME') FROM DUAL") + "," +
 			liveString(t, conn, "SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT') FROM DUAL")
@@ -1439,7 +1440,7 @@ func pooledSettings(t *testing.T, pool *sql.DB, kind dialect.Kind) []string {
 }
 
 // TestLiveSettingsRestoredAfterRun 是执行器在连接上设置的会话级参数在迁移结束后全部复原：一次迁移用到
-// 两条连接（取迁移锁的连接与执行迁移语句的连接），迁移前后它们上面的设置相同。
+// 两条连接（取迁移锁的连接与执行迁移语句的连接），迁移前后它们上面的设置相同（MySQL 上包括会话的 sql_mode）。
 func TestLiveSettingsRestoredAfterRun(t *testing.T) {
 	handle, kind := openLive(t)
 	pool := livePool(t, handle)
@@ -1451,6 +1452,189 @@ func TestLiveSettingsRestoredAfterRun(t *testing.T) {
 	after := pooledSettings(t, pool, kind)
 	if !slices.Equal(before, after) {
 		t.Errorf("迁移之后连接上的设置没有复原：迁移前 %q，迁移后 %q", before, after)
+	}
+}
+
+// pooledSQLModes 同时取出 pool 里的两条连接，返回它们各自的会话级 sql_mode（排序之后）。
+func pooledSQLModes(t *testing.T, pool *sql.DB) []string {
+	t.Helper()
+	first, second := liveConn(t, pool), liveConn(t, pool)
+	defer first.Close()
+	defer second.Close()
+	modes := []string{liveString(t, first, mysqlReadSQLMode), liveString(t, second, mysqlReadSQLMode)}
+	slices.Sort(modes)
+	return modes
+}
+
+// setPooledSQLModes 把 pool 里的两条连接的会话级 sql_mode 都设成 sqlMode。
+func setPooledSQLModes(t *testing.T, pool *sql.DB, sqlMode string) {
+	t.Helper()
+	first, second := liveConn(t, pool), liveConn(t, pool)
+	defer first.Close()
+	defer second.Close()
+	for _, conn := range []*sql.Conn{first, second} {
+		liveExec(t, conn, mysqlRestoreSQLMode(sqlMode))
+	}
+}
+
+// liveWarnings 给出 conn 上最近一条语句产生的警告，每一条写成 "级别 代码 文本"。
+func liveWarnings(t *testing.T, conn *sql.Conn) []string {
+	t.Helper()
+	rows, err := conn.QueryContext(context.Background(), "SHOW WARNINGS")
+	if err != nil {
+		t.Fatalf("读取警告失败: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var level, message string
+		var code int
+		if err := rows.Scan(&level, &code, &message); err != nil {
+			t.Fatalf("读取警告失败: %v", err)
+		}
+		out = append(out, fmt.Sprintf("%s %d %s", level, code, message))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("读取警告失败: %v", err)
+	}
+	return out
+}
+
+// checkStrictSQLMode 核对迁移期间读出的 sql_mode：含 STRICT_TRANS_TABLES，起始取值 original 的各项仍在，没有重复，
+// 除 STRICT_TRANS_TABLES 之外没有多出的项。不断言取值的字符串形式：服务器读回时按固定的次序排列各项。
+func checkStrictSQLMode(t *testing.T, during, original string) {
+	t.Helper()
+	seen, want := map[string]bool{}, map[string]bool{}
+	for _, mode := range strings.Split(during, ",") {
+		if mode == "" {
+			continue
+		}
+		if seen[mode] {
+			t.Errorf("迁移期间的 sql_mode %q 里 %s 出现了两次", during, mode)
+		}
+		seen[mode] = true
+	}
+	for _, mode := range strings.Split(original, ",") {
+		if mode != "" {
+			want[mode] = true
+		}
+	}
+	want["STRICT_TRANS_TABLES"] = true
+	for mode := range want {
+		if !seen[mode] {
+			t.Errorf("迁移期间的 sql_mode %q 缺少 %s（迁移之前是 %q）", during, mode, original)
+		}
+	}
+	for mode := range seen {
+		if !want[mode] {
+			t.Errorf("迁移期间的 sql_mode %q 多出了 %s（迁移之前是 %q）", during, mode, original)
+		}
+	}
+}
+
+// TestLiveMySQLSessionSQLMode 是 MySQL 上执行迁移语句的连接的 sql_mode：取到迁移锁之后、执行第一条迁移语句之前，
+// 这条连接的 sql_mode 含 STRICT_TRANS_TABLES，原有各项仍在、没有重复；全部脚本执行期间保持不变（日志库轨道的一个
+// 结构脚本版本前后各读一次）；迁移成功或失败之后，连接池里两条连接的 sql_mode 都恢复成迁移之前读出的取值。起始取值
+// 分别取含严格模式的、不含严格模式的与空串三种。起始取值含 NO_ZERO_DATE 等三个旧模式之一而不含严格模式时，把它写回
+// 会话的恢复语句带着警告 3135 执行，迁移照样成功：执行器只以语句是否报错判断成败。
+func TestLiveMySQLSessionSQLMode(t *testing.T) {
+	for _, c := range []struct {
+		name, start string
+		// restoreWarns 为 true 的起始取值上核对用例前提：把 sql_mode 设回这个取值的语句带着一条警告 3135 执行。
+		restoreWarns bool
+	}{
+		{"含严格模式的取值", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION", false},
+		{"不含严格模式的取值", "ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE", true},
+		{"空串", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			handle, kind := openLive(t)
+			if kind != dialect.MySQL {
+				t.Skipf("迁移连接上设置严格模式的是 MySQL，当前是 %s", kind)
+			}
+			pool := livePool(t, handle)
+			pool.SetMaxOpenConns(2)
+			// 用例前提：恢复 sql_mode 的语句可以带着警告执行。起始取值含 NO_ZERO_DATE、NO_ZERO_IN_DATE、
+			// ERROR_FOR_DIVISION_BY_ZERO 之一而不含严格模式时（这三个模式应当与严格模式一起使用），把它写回会话的语句
+			// 有一条警告 3135。核对用的连接取自另一个句柄：连接池的两条连接留给执行器。
+			if c.restoreWarns {
+				verify := liveConn(t, openRival(t, kind))
+				liveExec(t, verify, mysqlRestoreSQLMode(c.start))
+				if got := liveWarnings(t, verify); len(got) != 1 || !strings.HasPrefix(got[0], "Warning 3135 ") {
+					t.Fatalf("用例前提：把 sql_mode 设成 %q 时服务器的警告 = %q, want 一条 3135", c.start, got)
+				}
+			}
+			setPooledSQLModes(t, pool, c.start)
+			before := pooledSQLModes(t, pool)
+			if len(before) != 2 || before[0] != before[1] {
+				t.Fatalf("迁移之前连接池里两条连接的 sql_mode = %q, want 相同", before)
+			}
+
+			// probe 读出执行迁移语句的连接上的 sql_mode；beforeScript 与 afterScript 是日志库轨道版本 2 的结构脚本前后的
+			// 两个探针。主库轨道与日志库轨道同库，日志库轨道的版本排在主库轨道的版本之后，所以 beforeScript 放在主库轨道上。
+			probe := func(track Track, number int, into *string) GoVersion {
+				return GoVersion{Track: track, Number: number, Name: "probe", Kind: KindDataTx, RollbackSafe: RollbackSafeYes, Run: func(c Context) error {
+					return c.DB().Raw(mysqlReadSQLMode).Scan(into).Error
+				}}
+			}
+			var beforeScript, afterScript string
+			// change 给日志表加上一列再删掉它：两条语句各处在守卫之内，声明为 rollback_safe false。
+			const change = "-- @rollback_safe false\n" +
+				"-- @statement\n{{- if not (hasColumn \"sample_logs\" \"note\")}}\nALTER TABLE sample_logs ADD COLUMN note varchar(16)\n{{- end }}\n" +
+				"-- @statement\n{{- if hasColumn \"sample_logs\" \"note\"}}\nALTER TABLE sample_logs DROP COLUMN note\n{{- end }}\n"
+			// 这个脚本放在日志库轨道的版本 2 上，四个脚本目录各放一份（PostgreSQL 系三个数据库共用 postgres 目录的那一份）；
+			// 主库轨道只留版本 1 的脚本，两个探针才能排在它的前后。
+			files := map[string]string{}
+			for _, dir := range []string{"mysql", "postgres", "sqlite", "dameng"} {
+				files[dir+"/log/0002_change.sql"] = change
+			}
+			scripts, ok := sampleScriptsWith(t, files).(fstest.MapFS)
+			if !ok {
+				t.Fatalf("示例脚本的文件系统不是内存文件系统")
+			}
+			for name := range scripts {
+				if path.Base(name) == "0002_sample_guarded.sql" {
+					delete(scripts, name)
+				}
+			}
+			plan, err := NewPlan(scripts, []GoVersion{probe(TrackMain, 2, &beforeScript), probe(TrackLog, 3, &afterScript)})
+			if err != nil {
+				t.Fatalf("构造计划失败: %v", err)
+			}
+			if err := Run(context.Background(), plan, handle, liveOptions(handle)); err != nil {
+				t.Fatalf("执行迁移失败: %v", err)
+			}
+			for _, during := range []string{beforeScript, afterScript} {
+				checkStrictSQLMode(t, during, before[0])
+			}
+			if beforeScript != afterScript {
+				t.Errorf("结构脚本版本前后的 sql_mode 不同：之前 %q，之后 %q", beforeScript, afterScript)
+			}
+			if got := pooledSQLModes(t, pool); !slices.Equal(got, before) {
+				t.Errorf("迁移之后连接上的 sql_mode = %q, want %q", got, before)
+			}
+
+			// 迁移中途失败之后同样恢复。
+			boom := errors.New("模拟的迁移失败")
+			var duringFailure string
+			failing := GoVersion{Track: TrackMain, Number: 3, Name: "failing", Kind: KindDataTx, RollbackSafe: RollbackSafeYes, Run: func(c Context) error {
+				if err := c.DB().Raw(mysqlReadSQLMode).Scan(&duringFailure).Error; err != nil {
+					return err
+				}
+				return boom
+			}}
+			failingPlan, err := NewPlan(scripts, []GoVersion{probe(TrackMain, 2, &beforeScript), probe(TrackLog, 3, &afterScript), failing})
+			if err != nil {
+				t.Fatalf("构造计划失败: %v", err)
+			}
+			if err := Run(context.Background(), failingPlan, handle, liveOptions(handle)); !errors.Is(err, boom) {
+				t.Fatalf("让迁移中途失败：报错 = %v, want 包装注入的错误", err)
+			}
+			checkStrictSQLMode(t, duringFailure, before[0])
+			if got := pooledSQLModes(t, pool); !slices.Equal(got, before) {
+				t.Errorf("迁移失败之后连接上的 sql_mode = %q, want %q", got, before)
+			}
+		})
 	}
 }
 
@@ -2539,6 +2723,82 @@ func TestLiveColumnAndConstraintGuards(t *testing.T) {
 		liveExec(t, conn, "ALTER TABLE sample_guard_cols ADD CONSTRAINT pk_sample_guard_cols PRIMARY KEY (id)")
 		name, err = guards.PrimaryKeyName("sample_guard_cols")
 		check("primaryKeyName sample_guard_cols（重建之后）", name, "pk_sample_guard_cols", err)
+	}
+}
+
+// TestLiveDamengEmptyStringDefaultDisplay 是达梦上空串默认值在系统视图里的显示形式与 columnDefault 的返回值：
+// 文本列带 DEFAULT ” 时，ALL_TAB_COLUMNS.DATA_DEFAULT 的原文经归一化之后是带引号的两个单引号，去默认值的守卫成立；
+// 用 ALTER COLUMN … DROP DEFAULT 去掉默认值之后返回空字符串，守卫不再成立。列的类型取阶段 2 的脚本里带空串默认值的
+// 两种写法（VARCHAR(n CHAR) 与 varchar(n)）。
+func TestLiveDamengEmptyStringDefaultDisplay(t *testing.T) {
+	handle, kind := openLive(t)
+	if kind != dialect.Dameng {
+		t.Skip("空串默认值的显示形式由达梦的系统视图决定，这个用例只在达梦上执行")
+	}
+	const table = "sample_empty_default"
+	pool := livePool(t, handle)
+	conn := liveConn(t, pool)
+	liveExec(t, conn, strings.Join([]string{
+		"CREATE TABLE " + quoteIdent(kind, table) + " (",
+		"\t\"id\" BIGINT PRIMARY KEY,",
+		"\t\"label_char\" VARCHAR(255 CHAR) DEFAULT '',",
+		"\t\"label_byte\" varchar(255) DEFAULT '',",
+		"\t\"word\" VARCHAR(255 CHAR) DEFAULT 'x',",
+		"\t\"note\" VARCHAR(255 CHAR)",
+		")",
+	}, "\n"))
+	guards, err := newGuards(context.Background(), kind, conn)
+	if err != nil {
+		t.Fatalf("构造守卫失败: %v", err)
+	}
+	// rawDefault 读出这一列在 ALL_TAB_COLUMNS 里的 DATA_DEFAULT 原文。
+	rawDefault := func(column string) sql.NullString {
+		t.Helper()
+		var value sql.NullString
+		err := conn.QueryRowContext(context.Background(),
+			"SELECT data_default FROM all_tab_columns WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = ? AND column_name = ?",
+			table, column).Scan(&value)
+		if err != nil {
+			t.Fatalf("读取 %s.%s 的 DATA_DEFAULT 失败: %v", table, column, err)
+		}
+		return value
+	}
+	// columnDefault 是 columnDefault 在这一列上的返回值；guard 是去默认值的守卫（返回值不等于空字符串）。
+	columnDefault := func(column string) string {
+		t.Helper()
+		def, err := guards.ColumnDefault(table, column)
+		if err != nil {
+			t.Fatalf("读取 %s.%s 的默认值失败: %v", table, column, err)
+		}
+		return def
+	}
+	for _, c := range []struct{ column, want string }{
+		{"label_char", "''"}, {"label_byte", "''"}, {"word", "x"}, {"note", ""},
+	} {
+		def := columnDefault(c.column)
+		if def != c.want {
+			t.Errorf("columnDefault %s.%s = %q, want %q", table, c.column, def, c.want)
+		}
+		raw := rawDefault(c.column)
+		t.Logf("U37|%s.%s|DATA_DEFAULT 原文 %q（是空值 %v）|columnDefault %q", table, c.column, raw.String, !raw.Valid, def)
+	}
+	// 去默认值的守卫在带默认值的列上成立（返回值不等于空字符串），在没有默认值的列上不成立。
+	for _, column := range []string{"label_char", "label_byte", "word"} {
+		if columnDefault(column) == "" {
+			t.Errorf("带默认值的列 %s 上去默认值的守卫不成立", column)
+		}
+	}
+	if columnDefault("note") != "" {
+		t.Errorf("没有默认值的列 note 上去默认值的守卫成立")
+	}
+	for _, column := range []string{"label_char", "label_byte"} {
+		liveExec(t, conn, "ALTER TABLE "+quoteIdent(kind, table)+" ALTER COLUMN "+quoteIdent(kind, column)+" DROP DEFAULT")
+		if def := columnDefault(column); def != "" {
+			t.Errorf("去掉默认值之后 columnDefault %s.%s = %q, want 空字符串", table, column, def)
+		}
+		if raw := rawDefault(column); raw.Valid {
+			t.Logf("U37|%s.%s|DROP DEFAULT 之后 DATA_DEFAULT 原文 %q", table, column, raw.String)
+		}
 	}
 }
 

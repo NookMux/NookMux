@@ -176,45 +176,61 @@ func TestColumnGuardsOnSQLite(t *testing.T) {
 // 去掉默认值之后留下的文本 NULL，SQLite、PostgreSQL 系上 DEFAULT NULL 的列在字典里的文本 NULL（PostgreSQL 系可以带类型
 // 转换）；MySQL 的字典里字符串默认值不带引号，文本 NULL 是默认值为字符串 NULL；默认值是空串的列返回两个单引号，与
 // 没有默认值的列分得开。原文取自各库的字典视图。
+//
+// 去默认值的守卫是 columnDefault 的返回值不等于空字符串：默认值是空串的列上成立（要执行去默认值），没有默认值的列上
+// 不成立。加空串默认值的守卫是返回值不等于两个单引号，与它相反。六种基本输入连同两个守卫的结果一并列出：
+//
+//	''::text、''::character varying、''、空值、'x'::text、'0'::integer
 func TestNormalizeDefault(t *testing.T) {
 	text := func(s string) sql.NullString { return sql.NullString{String: s, Valid: true} }
 	cases := []struct {
 		kind dialect.Kind
 		raw  sql.NullString
 		want string
+		// dropDefault 是去默认值的守卫在这个输入上的结果，setEmptyDefault 是加空串默认值的守卫的结果。
+		dropDefault, setEmptyDefault bool
 	}{
-		{dialect.PostgreSQL, text("'Done'::pg_catalog.varchar"), "done"},
-		{dialect.PostgreSQL, text("''::pg_catalog.varchar"), "''"},
-		{dialect.PostgreSQL, text("nextval('tokens_id_seq'::regclass)"), "nextval('tokens_id_seq'::regclass)"},
-		{dialect.PostgreSQL, text("2"), "2"},
-		{dialect.PostgreSQL, text("FALSE"), "false"},
-		{dialect.PostgreSQL, text("NULL"), ""},
-		{dialect.PostgreSQL, text("NULL::character varying"), ""},
-		{dialect.PostgreSQL, text("'NULL'::text"), "null"},
-		{dialect.PostgreSQL, sql.NullString{}, ""},
-		{dialect.OpenGauss, text("''::character varying"), "''"},
-		{dialect.Kingbase, text("'[]'::pg_catalog.jsonb"), "[]"},
-		{dialect.MySQL, text(""), "''"},
-		{dialect.MySQL, text("Done"), "done"},
-		{dialect.MySQL, text("2"), "2"},
-		{dialect.MySQL, text("NULL"), "null"},
-		{dialect.MySQL, sql.NullString{}, ""},
-		{dialect.Dameng, text("'Done'"), "done"},
-		{dialect.Dameng, text("''"), "''"},
-		{dialect.Dameng, text("2"), "2"},
-		{dialect.Dameng, text("NULL"), ""},
-		{dialect.Dameng, text("'NULL'"), "null"},
-		{dialect.Dameng, sql.NullString{}, ""},
-		{dialect.SQLite, text("'Done'"), "done"},
-		{dialect.SQLite, text("''"), "''"},
-		{dialect.SQLite, text("NULL"), ""},
-		{dialect.SQLite, text("'NULL'"), "null"},
-		{dialect.SQLite, text("2"), "2"},
-		{dialect.SQLite, sql.NullString{}, ""},
+		{dialect.PostgreSQL, text("''::text"), "''", true, false},
+		{dialect.PostgreSQL, text("''::character varying"), "''", true, false},
+		{dialect.Dameng, text("''"), "''", true, false},
+		{dialect.PostgreSQL, sql.NullString{}, "", false, true},
+		{dialect.PostgreSQL, text("'x'::text"), "x", true, true},
+		{dialect.PostgreSQL, text("'0'::integer"), "0", true, true},
+		{dialect.PostgreSQL, text("'Done'::pg_catalog.varchar"), "done", true, true},
+		{dialect.PostgreSQL, text("''::pg_catalog.varchar"), "''", true, false},
+		{dialect.PostgreSQL, text("nextval('tokens_id_seq'::regclass)"), "nextval('tokens_id_seq'::regclass)", true, true},
+		{dialect.PostgreSQL, text("2"), "2", true, true},
+		{dialect.PostgreSQL, text("FALSE"), "false", true, true},
+		{dialect.PostgreSQL, text("NULL"), "", false, true},
+		{dialect.PostgreSQL, text("NULL::character varying"), "", false, true},
+		{dialect.PostgreSQL, text("'NULL'::text"), "null", true, true},
+		{dialect.OpenGauss, text("''::character varying"), "''", true, false},
+		{dialect.Kingbase, text("'[]'::pg_catalog.jsonb"), "[]", true, true},
+		{dialect.MySQL, text(""), "''", true, false},
+		{dialect.MySQL, text("Done"), "done", true, true},
+		{dialect.MySQL, text("2"), "2", true, true},
+		{dialect.MySQL, text("NULL"), "null", true, true},
+		{dialect.MySQL, sql.NullString{}, "", false, true},
+		{dialect.Dameng, text("'Done'"), "done", true, true},
+		{dialect.Dameng, text("2"), "2", true, true},
+		{dialect.Dameng, text("NULL"), "", false, true},
+		{dialect.Dameng, text("'NULL'"), "null", true, true},
+		{dialect.Dameng, sql.NullString{}, "", false, true},
+		{dialect.SQLite, text("'Done'"), "done", true, true},
+		{dialect.SQLite, text("''"), "''", true, false},
+		{dialect.SQLite, text("NULL"), "", false, true},
+		{dialect.SQLite, text("'NULL'"), "null", true, true},
+		{dialect.SQLite, text("2"), "2", true, true},
+		{dialect.SQLite, sql.NullString{}, "", false, true},
 	}
 	for _, c := range cases {
-		if got := normalizeDefault(c.kind, c.raw); got != c.want {
+		got := normalizeDefault(c.kind, c.raw)
+		if got != c.want {
 			t.Errorf("normalizeDefault(%s, %q) = %q, want %q", c.kind, c.raw.String, got, c.want)
+			continue
+		}
+		if drop, set := got != "", got != emptyDefault; drop != c.dropDefault || set != c.setEmptyDefault {
+			t.Errorf("columnDefault 在 %s 的原文 %q 上的守卫：去默认值 = %v, 加空串默认值 = %v, want %v, %v", c.kind, c.raw.String, drop, set, c.dropDefault, c.setEmptyDefault)
 		}
 	}
 }

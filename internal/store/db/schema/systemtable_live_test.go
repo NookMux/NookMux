@@ -184,8 +184,8 @@ func mysqlMigrationsCollations(t *testing.T, conn *sql.Conn) []string {
 
 // TestLiveSystemTableUpgrade 是系统表的自升级：库里的系统表还是阶段 2 的结构（没有 state 列）并带着版本行时，读取
 // 版本行的入口把每一行都按 done 返回，不报列不存在；启动迁移时执行器给系统表补上 state 列，原有的行都是 done，表名
-// 与列名都是小写，MySQL 上表与每个字符列的排序规则是 utf8mb4_0900_bin，这次启动不执行任何版本；之后再启动一次，
-// 没有针对系统表的 DDL。六个数据库上各做一次。
+// 与列名都是小写，MySQL 上系统表由一条多子句的 ALTER TABLE 升级，表与每个字符列的排序规则是 utf8mb4_0900_bin，
+// 这次启动不执行任何版本；之后再启动一次，没有针对系统表的 DDL。六个数据库上各做一次。
 func TestLiveSystemTableUpgrade(t *testing.T) {
 	handle, kind := openLive(t)
 	pool := livePool(t, handle)
@@ -226,6 +226,20 @@ func TestLiveSystemTableUpgrade(t *testing.T) {
 	}
 	if after := systemTableStamp(t, pool, kind); after == before {
 		t.Errorf("第一次启动没有改动系统表：印记前后都是 %q", before)
+	}
+	// MySQL 上升级系统表恰好是一条多子句的 ALTER TABLE：这次启动在迁移用的两条连接上只多出一次改表，没有建表与删表。
+	if kind == dialect.MySQL {
+		// MySQL 上系统表的印记是迁移用的两条连接上建表、改表、删表语句的条数之和。
+		digits := func(stamp string) int64 {
+			n, err := strconv.ParseInt(stamp, 10, 64)
+			if err != nil {
+				t.Fatalf("MySQL 上的系统表印记 %q 不是整数: %v", stamp, err)
+			}
+			return n
+		}
+		if delta := digits(systemTableStamp(t, pool, kind)) - digits(before); delta != 1 {
+			t.Errorf("第一次启动在迁移用的两条连接上执行的建表、改表、删表语句共 %d 条, want 1 条", delta)
+		}
 	}
 	if want := "迁移：系统表 " + MigrationsTable + " 还没有 " + stateColumn + " 列，升级系统表"; !hasLineWith(logs, want) {
 		t.Errorf("进度日志里没有以 %q 开头的一行；日志：%q", want, logs)

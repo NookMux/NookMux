@@ -57,8 +57,9 @@ func TestReadAppliedReturnsRowStates(t *testing.T) {
 var systemTableKinds = []dialect.Kind{dialect.SQLite, dialect.MySQL, dialect.PostgreSQL, dialect.OpenGauss, dialect.Kingbase, dialect.Dameng}
 
 // TestMigrationsTableStatements 核对六个数据库上建系统表与升级系统表的语句。建表语句里的表名、列名与主键约束名都是
-// 小写并按数据库加引号，带状态列 state 与它的默认值 done；MySQL 上另带表选项。升级语句补上 state 列，MySQL 上另把
-// 三个字符列改成按字节比较的排序规则 utf8mb4_0900_bin，并写出表的默认字符集与排序规则。
+// 小写并按数据库加引号，带状态列 state 与它的默认值 done；MySQL 上另带表选项。每个数据库上的升级语句恰好一条：
+// 补上 state 列；MySQL 上是一条多子句的 ALTER TABLE，另把三个字符列逐个改成带排序规则 utf8mb4_0900_bin 的完整
+// 定义，并写出表的默认字符集与排序规则。
 func TestMigrationsTableStatements(t *testing.T) {
 	for _, kind := range systemTableKinds {
 		t.Run(string(kind), func(t *testing.T) {
@@ -95,25 +96,27 @@ func TestMigrationsTableStatements(t *testing.T) {
 				t.Errorf("建表语句的结尾不对（表选项 %q）：%s", options, ddl)
 			}
 
-			upgrade := migrationsTableUpgrade(kind)
-			var want []string
 			state := quoteIdent(kind, stateColumn)
-			switch kind {
-			case dialect.MySQL:
-				want = []string{"ALTER TABLE `schema_migrations` ADD COLUMN `state` varchar(8) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT 'done'", "ALTER TABLE `schema_migrations`\n  MODIFY COLUMN `track` varchar(16) COLLATE utf8mb4_0900_bin NOT NULL,\n  MODIFY COLUMN `name` varchar(255) COLLATE utf8mb4_0900_bin NOT NULL,\n  MODIFY COLUMN `checksum` varchar(64) COLLATE utf8mb4_0900_bin NOT NULL,\n  DEFAULT CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_bin"}
-			case dialect.SQLite:
-				want = []string{"ALTER TABLE " + quoteIdent(kind, MigrationsTable) + " ADD COLUMN " + state + " text NOT NULL DEFAULT '" + StateDone + "'"}
-			case dialect.Dameng:
-				want = []string{"ALTER TABLE " + quoteIdent(kind, MigrationsTable) + " ADD COLUMN " + state + " varchar(8 CHAR) NOT NULL DEFAULT '" + StateDone + "'"}
-			default:
-				want = []string{"ALTER TABLE " + quoteIdent(kind, MigrationsTable) + " ADD COLUMN " + state + " varchar(8) NOT NULL DEFAULT '" + StateDone + "'"}
+			upgrade := migrationsTableUpgrade(kind)
+			want := "ALTER TABLE " + quoteIdent(kind, MigrationsTable) + " ADD COLUMN " + state + " " + stateType + " NOT NULL DEFAULT '" + StateDone + "'"
+			if kind == dialect.MySQL {
+				want = "ALTER TABLE `schema_migrations`\n" +
+					"  ADD COLUMN `state` varchar(8) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT 'done',\n" +
+					"  MODIFY COLUMN `track` varchar(16) COLLATE utf8mb4_0900_bin NOT NULL,\n" +
+					"  MODIFY COLUMN `name` varchar(255) COLLATE utf8mb4_0900_bin NOT NULL,\n" +
+					"  MODIFY COLUMN `checksum` varchar(64) COLLATE utf8mb4_0900_bin NOT NULL,\n" +
+					"  DEFAULT CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_bin"
 			}
-			if !slices.Equal(upgrade, want) {
+			if upgrade != want {
 				t.Errorf("升级语句 = %q, want %q", upgrade, want)
+			}
+			// 升级恰好是一条语句：里面没有分号，只出现一次 ALTER TABLE。
+			if strings.Contains(upgrade, ";") || strings.Count(upgrade, "ALTER TABLE") != 1 {
+				t.Errorf("升级系统表应当恰好是一条语句，得到 %q", upgrade)
 			}
 
 			// 语句里引用的名字都是小写。
-			for _, name := range quotedNames(kind, ddl+" "+strings.Join(upgrade, " ")) {
+			for _, name := range quotedNames(kind, ddl+" "+upgrade) {
 				if name != strings.ToLower(name) {
 					t.Errorf("%s 的语句里引用的名字 %q 不是小写", kind, name)
 				}
@@ -135,8 +138,9 @@ func quotedNames(kind dialect.Kind, text string) []string {
 	return names
 }
 
-// TestEnsureMigrationsTable 是系统表的自升级：表不存在时建表；表存在而缺少 state 列时执行升级语句；表已经是当前
-// 结构时不发出任何语句。升级语句出错、确认 state 列是否存在的查询出错时返回写明步骤的错误，出错之后不再执行语句。
+// TestEnsureMigrationsTable 是系统表的自升级：表不存在时建表；表存在而缺少 state 列时执行升级语句，六个数据库上升级
+// 都恰好是一条语句；表已经是当前结构时不发出任何语句。升级语句出错、确认 state 列是否存在的查询出错时返回写明
+// 步骤的错误，出错之后不再执行语句。
 func TestEnsureMigrationsTable(t *testing.T) {
 	for _, kind := range systemTableKinds {
 		t.Run(string(kind), func(t *testing.T) {
@@ -186,14 +190,12 @@ func TestEnsureMigrationsTable(t *testing.T) {
 				if err := ensureMigrationsTable(context.Background(), x, guards, logs.logf, classify); err != nil {
 					t.Fatalf("升级系统表失败: %v", err)
 				}
+				// 确认表存在、确认 state 列这两条查询之后只执行一条语句：升级系统表恰好是一条语句，MySQL 上也是。
 				got := systemStatements(d)
-				if len(got) != 2+len(migrationsTableUpgrade(kind)) {
-					t.Fatalf("执行的语句 = %q, want 两条确认查询加 %d 条升级语句", got, len(migrationsTableUpgrade(kind)))
+				if want := []string{migrationsTableUpgrade(kind)}; len(got) != 3 || !slices.Equal(got[2:], want) {
+					t.Fatalf("执行的语句 = %q, want 两条确认查询之后恰好是一条升级语句 %q", got, want)
 				}
-				if !slices.Equal(got[2:], migrationsTableUpgrade(kind)) {
-					t.Errorf("升级语句 = %q, want %q", got[2:], migrationsTableUpgrade(kind))
-				}
-				wantLog := fmt.Sprintf("迁移：系统表 %s 还没有 %s 列，升级系统表（%d 条语句）", MigrationsTable, stateColumn, len(migrationsTableUpgrade(kind)))
+				wantLog := fmt.Sprintf("迁移：系统表 %s 还没有 %s 列，升级系统表", MigrationsTable, stateColumn)
 				if !slices.Equal(logs.lines, []string{wantLog}) {
 					t.Errorf("进度日志 = %q, want %q", logs.lines, wantLog)
 				}
@@ -206,8 +208,8 @@ func TestEnsureMigrationsTable(t *testing.T) {
 				injected := errors.New("模拟的升级失败")
 				d.setFailure("ALTER TABLE", injected)
 				err := ensureMigrationsTable(context.Background(), x, guards, logs.logf, classify)
-				if !errors.Is(err, injected) || !strings.Contains(err.Error(), "升级系统表 "+MigrationsTable+" 的第 1 条语句失败") {
-					t.Fatalf("报错 = %v, want 写明升级系统表的第 1 条语句失败并包装注入的错误", err)
+				if !errors.Is(err, injected) || !strings.Contains(err.Error(), "升级系统表 "+MigrationsTable+"失败") {
+					t.Fatalf("报错 = %v, want 写明升级系统表失败并包装注入的错误", err)
 				}
 				if got := systemStatements(d); len(got) != 3 {
 					t.Errorf("第一条升级语句出错之后又执行了语句：%q", got)
@@ -307,7 +309,8 @@ func applyScriptRecorded(t *testing.T, kind dialect.Kind, v Version, d *lockScri
 // TestRunningRowStatements 是不向后兼容、又不能随一个事务回滚的结构脚本的版本行：MySQL 与达梦上在第一条语句之前
 // 写入状态为 running 的版本行，执行完之后把这一行改成 done；执行失败时没有改成 done 的语句，running 行留在库里；
 // 库里已经有这个版本的 running 行时（上一次执行没有完成）改写这一行，不另外插入；声明为 rollback_safe true 的脚本
-// 只在执行完之后写入 done 的版本行。PostgreSQL 系上脚本与版本行在同一个事务里提交，不写 running 行。
+// 只在执行完之后写入 done 的版本行。PostgreSQL 系上脚本与版本行在同一个事务里提交，不写 running 行；SQLite 上整次
+// 迁移在一个写事务里，同样不写：版本行在脚本执行完之后写入，脚本执行失败时不写入任何版本行。
 func TestRunningRowStatements(t *testing.T) {
 	unsafe := "-- @rollback_safe false\n-- @statement\n" + dropGuarded + "\n"
 	for _, kind := range []dialect.Kind{dialect.MySQL, dialect.Dameng} {
@@ -380,6 +383,34 @@ func TestRunningRowStatements(t *testing.T) {
 				t.Errorf("%s 上连接上执行的语句 = %q, want 在 BEGIN 与 COMMIT 之间只写入 done 的版本行", kind, got)
 			}
 		}
+	})
+	t.Run("SQLite 上脚本不写 running 行", func(t *testing.T) {
+		kind := dialect.SQLite
+		hasTable, _ := guardPrefixes(kind)
+		t.Run("第一次执行", func(t *testing.T) {
+			d := &lockScriptDriver{}
+			d.setAnswer(hasTable, int64(1))
+			if err := applyScriptRecorded(t, kind, scriptVersion(t, kind, unsafe), d, &versionRecord{}); err != nil {
+				t.Fatalf("SQLite 上执行版本失败: %v", err)
+			}
+			got := d.statements()
+			rows := versionRowStatements(kind, got)
+			if len(rows) != 1 || !strings.HasPrefix(rows[0], insertRowPrefix(kind)) || slices.Index(got, rows[0]) < slices.Index(got, "DROP TABLE t") {
+				t.Errorf("SQLite 上连接上执行的语句 = %q, want 脚本的语句执行完之后只写入一条版本行，之前不写 running 行", got)
+			}
+		})
+		t.Run("执行失败时不写入版本行", func(t *testing.T) {
+			d := &lockScriptDriver{}
+			d.setAnswer(hasTable, int64(1))
+			injected := errors.New("模拟的删表失败")
+			d.setFailure("DROP TABLE t", injected)
+			if err := applyScriptRecorded(t, kind, scriptVersion(t, kind, unsafe), d, &versionRecord{}); !errors.Is(err, injected) {
+				t.Fatalf("报错 = %v, want 包装注入的错误", err)
+			}
+			if rows := versionRowStatements(kind, d.statements()); len(rows) != 0 {
+				t.Errorf("SQLite 上版本表的语句 = %q, want 执行失败时不写入任何版本行", rows)
+			}
+		})
 	})
 }
 
