@@ -117,29 +117,23 @@ func migrationsTableDDL(kind dialect.Kind) string {
 	return "CREATE TABLE " + quoteIdent(kind, MigrationsTable) + " (\n" + strings.Join(lines, ",\n") + "\n)" + options
 }
 
-// migrationsTableUpgrade 给出 kind 这个数据库上把系统表升级到当前结构的语句，按执行的先后排列。它只在表里没有
-// state 列时执行：补上 state 列，已有的列保持建表时的类型；MySQL 上另把三个字符列逐个改成带排序规则的完整定义并
-// 写出表选项，不用 CONVERT TO CHARACTER SET（它会把 TEXT 改成 MEDIUMTEXT）。
-func migrationsTableUpgrade(kind dialect.Kind) []string {
+// migrationsTableUpgrade 给出 kind 这个数据库上把系统表升级到当前结构的语句，每个数据库上恰好一条。它只在表里没有
+// state 列时执行：补上 state 列，已有的行得到状态 done，已有的列保持建表时的类型。MySQL 上是一条多子句的
+// ALTER TABLE：加 state 列，把三个字符列逐个改成带排序规则的完整定义，并写出表选项，不用 CONVERT TO CHARACTER SET
+// （它会把 TEXT 改成 MEDIUMTEXT）。这条语句整条生效或者整条不生效：没有完整执行成功时 state 列仍然不存在，下一次
+// 启动时守卫仍然成立，整条语句重新执行。
+func migrationsTableUpgrade(kind dialect.Kind) string {
 	table, state := quoteIdent(kind, MigrationsTable), quoteIdent(kind, stateColumn)
 	defaultValue := " NOT NULL DEFAULT '" + StateDone + "'"
-	switch kind {
-	case dialect.MySQL:
-		var columns []string
+	if kind == dialect.MySQL {
+		clauses := []string{"ADD COLUMN " + state + " " + stateColumnType(kind) + " COLLATE " + mysqlMigrationsCollation + defaultValue}
 		for _, name := range mysqlMigrationsCharColumns {
-			columns = append(columns, "MODIFY COLUMN "+quoteIdent(kind, name)+" "+columnType(kind, name)+" COLLATE "+mysqlMigrationsCollation+" NOT NULL")
+			clauses = append(clauses, "MODIFY COLUMN "+quoteIdent(kind, name)+" "+columnType(kind, name)+" COLLATE "+mysqlMigrationsCollation+" NOT NULL")
 		}
-		return []string{
-			"ALTER TABLE " + table + " ADD COLUMN " + state + " varchar(8) COLLATE " + mysqlMigrationsCollation + defaultValue,
-			"ALTER TABLE " + table + "\n  " + strings.Join(columns, ",\n  ") + ",\n  DEFAULT CHARACTER SET = utf8mb4 COLLATE = " + mysqlMigrationsCollation,
-		}
-	case dialect.SQLite:
-		return []string{"ALTER TABLE " + table + " ADD COLUMN " + state + " text" + defaultValue}
-	case dialect.Dameng:
-		return []string{"ALTER TABLE " + table + " ADD COLUMN " + state + " varchar(8 CHAR)" + defaultValue}
-	default:
-		return []string{"ALTER TABLE " + table + " ADD COLUMN " + state + " varchar(8)" + defaultValue}
+		clauses = append(clauses, "DEFAULT CHARACTER SET = utf8mb4 COLLATE = "+mysqlMigrationsCollation)
+		return "ALTER TABLE " + table + "\n  " + strings.Join(clauses, ",\n  ")
 	}
+	return "ALTER TABLE " + table + " ADD COLUMN " + state + " " + stateColumnType(kind) + defaultValue
 }
 
 // ensureMigrationsTable 让系统表处于当前的结构：表不存在时按 migrationsTableDDL 建出它；表存在而没有 state 列
@@ -166,12 +160,9 @@ func ensureMigrationsTable(ctx context.Context, x execer, guards *guardQueries, 
 	if hasState {
 		return nil
 	}
-	upgrade := migrationsTableUpgrade(guards.kind)
-	logf("迁移：系统表 %s 还没有 %s 列，升级系统表（%d 条语句）", MigrationsTable, stateColumn, len(upgrade))
-	for i, statement := range upgrade {
-		if _, err := x.ExecContext(ctx, statement); err != nil {
-			return failed(fmt.Sprintf("升级系统表 %s 的第 %d 条语句", MigrationsTable, i+1), err)
-		}
+	logf("迁移：系统表 %s 还没有 %s 列，升级系统表", MigrationsTable, stateColumn)
+	if _, err := x.ExecContext(ctx, migrationsTableUpgrade(guards.kind)); err != nil {
+		return failed("升级系统表 "+MigrationsTable, err)
 	}
 	return nil
 }

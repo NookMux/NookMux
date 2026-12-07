@@ -33,14 +33,16 @@
 //	-- @rollback_safe true|false  这个版本应用之后，只认识更早版本的程序能否对这个库启动
 //	-- @only 种类,种类            只对列出的数据库种类执行这个脚本，其余数据库不执行、直接把这个版本记为已应用
 //	-- @statement_timeout 时长    这个版本里每条语句的执行时限，只在 openGauss 上生效，上限 60m
-//	-- @foreign_key_checks off    执行这个脚本期间关闭执行迁移语句的连接上的外键检查，只在 MySQL 上生效
+//	-- @foreign_key_checks off    MySQL 上执行这个脚本期间关闭执行迁移语句的连接上的外键检查
 //
-// statement_timeout 与 foreign_key_checks 只允许出现在声明 rollback_safe false 的脚本里，statement_timeout
-// 唯一的例外是 opengauss 目录里主库轨道版本 8 的脚本。脚本含破坏性语句（删表、改表名、改列名、改列类型、改列
-// 定义、删列、删索引、加非空、加去默认值、加删约束、改主键约束名、改序列名，以及多子句 ALTER TABLE、搬运
-// 数据与保留自增计数）时必须声明 rollback_safe false，声明 false 的脚本必须含破坏性语句；只有文件头的脚本不做
-// 这项核对。每条语句以顶格、单独一行的 -- @statement 开始，到下一条标记或文件末尾结束；一条语句整体执行，不带
-// 末尾分号；行注释 -- 的后面必须跟空白（换行也算）或者到行尾。
+// 只对部分数据库生效的两种声明只能写在它能生效的数据库的脚本目录里：statement_timeout 写在 opengauss 目录里，
+// 或者 postgres 目录里（openGauss 没有自己的同名脚本时使用 postgres 目录的脚本）；foreign_key_checks off 写在
+// mysql 目录里，写在别的目录里是加载错误。statement_timeout 与 foreign_key_checks 只允许出现在声明 rollback_safe
+// false 的脚本里，statement_timeout 唯一的例外是 opengauss 目录里主库轨道版本 8 的脚本。脚本含破坏性语句（删表、
+// 改表名、改列名、改列类型、改列定义、删列、删索引、加非空、加去默认值、加删约束、改主键约束名、改序列名，以及
+// 多子句 ALTER TABLE、搬运数据与保留自增计数）时必须声明 rollback_safe false，声明 false 的脚本必须含破坏性语句；
+// 只有文件头的脚本不做这项核对。每条语句以顶格、单独一行的 -- @statement 开始，到下一条标记或文件末尾结束；一条
+// 语句整体执行，不带末尾分号；行注释 -- 的后面必须跟空白（换行也算）或者到行尾。
 //
 // 每个语句块是一个 Go 的 text/template，只允许 if、else、end 与十个守卫函数：hasTable、hasColumn、hasIndex、
 // hasConstraint、columnNullable、hasSequence 的调用直接作条件，columnType、columnDefault、columnCollation、

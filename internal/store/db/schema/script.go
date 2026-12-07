@@ -76,8 +76,9 @@ type Script struct {
 	// StatementTimeout 是 -- @statement_timeout 声明的这个版本里每条语句的执行时限，只在 openGauss 上生效；没有声明
 	// 时为 0，语句受执行器设置的时限约束。
 	StatementTimeout time.Duration
-	// ForeignKeyChecksOff 表示脚本声明了 -- @foreign_key_checks off：执行这个脚本期间关闭执行迁移语句的连接上的
-	// 外键检查，只在 MySQL 上生效。
+	// ForeignKeyChecksOff 表示脚本声明了 -- @foreign_key_checks off。MySQL 上执行器按它在执行这个脚本期间关闭执行
+	// 迁移语句的连接上的外键检查，脚本结束时恢复。这个声明只能写在 mysql 目录的脚本里（见 scriptDeclarations 的
+	// check）：SQLite 上整次迁移期间外键检查本来就是关闭的，与声明无关。
 	ForeignKeyChecksOff bool
 
 	// blocks 是按标记行切分出的语句块原文，templates 是各个语句块解析成的模板。
@@ -151,9 +152,9 @@ func splitScriptPath(p string) (string, string, string) {
 	return parts[0], parts[1], parts[2]
 }
 
-// LoadScripts 从 fsys 读取全部脚本并做加载时的核对：回车字符、文件名、文件头的声明、按标记行切分、模板写法的
-// 白名单（按语法树核对，对全部版本执行），以及版本 2 起的语句块的可重复执行核对与破坏性语句和 rollback_safe
-// 声明的核对。读取之后为六个数据库种类各解析出实际执行的脚本序列（种类目录里没有的脚本取方言家族目录里的那
+// LoadScripts 从 fsys 读取全部脚本并做加载时的核对：回车字符、文件名、文件头的声明（取值，以及只对部分数据库生效的
+// 声明是否写在它能生效的数据库的目录里）、按标记行切分、模板写法的白名单（按语法树核对，对全部版本执行），以及
+// 版本 2 起的语句块的可重复执行核对与破坏性语句和 rollback_safe 声明的核对。读取之后为六个数据库种类各解析出实际执行的脚本序列（种类目录里没有的脚本取方言家族目录里的那
 // 一份），并核对同一个版本号在各个目录里的名称相同，opengauss、kingbase 目录里的每个脚本在 postgres 目录里都有
 // 同一个版本的脚本且 rollback_safe 与 -- @only 的声明相同。任何一项不成立都返回错误，错误里写明脚本与位置。
 func LoadScripts(fsys fs.FS) (*Scripts, error) {
@@ -493,11 +494,14 @@ func parseForeignKeyChecks(p, line, value string, decl *scriptDeclarations) erro
 	return nil
 }
 
-// check 核对声明之间以及声明与脚本身份的关系：statement_timeout 与 foreign_key_checks 只允许出现在声明为
-// rollback_safe false 的脚本里。statement_timeout 的唯一例外是 opengauss 目录里主库轨道版本 8 的 add_structure：
-// 它新建的索引在行数多的存量库上会超过默认的语句时限，而它的语句都处在守卫之内或带 IF NOT EXISTS，中断之后
-// 重新执行时跳过已经生效的部分。
+// check 核对文件头的声明：只对部分数据库生效的声明写在它能生效的数据库的目录里（见 checkDirectory）；
+// statement_timeout 与 foreign_key_checks 只允许出现在声明为 rollback_safe false 的脚本里。statement_timeout 的
+// 唯一例外是 opengauss 目录里主库轨道版本 8 的 add_structure：它新建的索引在行数多的存量库上会超过默认的语句
+// 时限，而它的语句都处在守卫之内或带 IF NOT EXISTS，中断之后重新执行时跳过已经生效的部分。
 func (d scriptDeclarations) check(p string, s *Script) error {
+	if err := d.checkDirectory(p, s.Dir); err != nil {
+		return err
+	}
 	if d.rollbackSafe == RollbackSafeNo {
 		return nil
 	}
@@ -507,6 +511,20 @@ func (d scriptDeclarations) check(p string, s *Script) error {
 		return fmt.Errorf("脚本 %s 声明了 -- @rollback_safe true，又声明了 -- @statement_timeout：放宽语句时限只用于不向后兼容的脚本，它必须声明 -- @rollback_safe false（主库轨道版本 8 add_structure 在 opengauss 目录里的脚本除外）", p)
 	case d.foreignKeyChecksOff:
 		return fmt.Errorf("脚本 %s 声明了 -- @rollback_safe true，又声明了 -- @foreign_key_checks off：关闭外键检查只用于不向后兼容的脚本，它必须声明 -- @rollback_safe false", p)
+	}
+	return nil
+}
+
+// checkDirectory 核对只对部分数据库生效的声明写在它能生效的数据库的脚本目录 dir 里，写在别的目录里时它不会起任何
+// 作用，是加载错误。-- @statement_timeout 只在 openGauss 上生效：可以写在 opengauss 目录里，也可以写在 postgres
+// 目录里（openGauss 没有自己的同名脚本时使用 postgres 目录的脚本）。-- @foreign_key_checks off 只在 MySQL 上生效，
+// 只能写在 mysql 目录里。
+func (d scriptDeclarations) checkDirectory(p, dir string) error {
+	switch {
+	case d.statementTimeout > 0 && !dirIs(dir, dialect.PostgreSQL, dialect.OpenGauss):
+		return fmt.Errorf("脚本 %s 声明了 -- @statement_timeout，它只在 openGauss 上生效，只能写在 opengauss 目录或 postgres 目录的脚本里（openGauss 没有自己的同名脚本时使用 postgres 目录的脚本），不能写在 %s 目录的脚本里", p, dir)
+	case d.foreignKeyChecksOff && !dirIs(dir, dialect.MySQL):
+		return fmt.Errorf("脚本 %s 声明了 -- @foreign_key_checks off，它只在 MySQL 上生效，只能写在 mysql 目录的脚本里，不能写在 %s 目录的脚本里", p, dir)
 	}
 	return nil
 }

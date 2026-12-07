@@ -65,6 +65,14 @@ const applicationNameLimit = 63
 // 取更长的上限。它取值与等迁移锁上限的默认值相同：被别的会话一直挡住时，持锁的迁移最多等这么久。
 const mysqlRowLockWait = 10 * time.Minute
 
+// mysqlReadSQLMode 读出 MySQL 上一条连接的会话级 sql_mode。
+const mysqlReadSQLMode = "SELECT @@session.sql_mode"
+
+// mysqlStrictSQLMode 让 MySQL 上一条连接的会话级 sql_mode 含 STRICT_TRANS_TABLES：取值里已经有时保持不变，没有时在
+// 末尾追加这一项，取值是空串时结果只有这一项。执行迁移语句的连接上用它让改字符集、改类型的语句遇到坏值时整条语句
+// 不生效并报错（见 migrationRun 的 pinWorkConn）。
+const mysqlStrictSQLMode = "SET SESSION sql_mode = IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@session.sql_mode), @@session.sql_mode, CONCAT_WS(',', NULLIF(@@session.sql_mode, ''), 'STRICT_TRANS_TABLES'))"
+
 // migrationApplicationName 给出写进 PostgreSQL 系 application_name 的标识：程序名、主机名、进程号与启动时间，
 // 总长不超过 63 个字符；放不下时缩短主机名（保留末尾）。等待方与运维凭它在数据库里找出持锁会话。
 func migrationApplicationName(host string, pid int, started time.Time) string {
@@ -247,28 +255,31 @@ func (r *migrationRun) discardWork() {
 	_ = r.work.Raw(func(any) error { return driver.ErrBadConn })
 }
 
-// pinWorkConn 取出执行迁移语句的连接，在它上面设置迁移语句的等锁上限；达梦上另把会话级参数 ALTER_TABLE_OPT 设成 3，
-// 让脚本里的加列只改数据字典、不重建表：先读出并记住这条连接上它的取值，收尾时恢复（见 releaseWorkConn）。这是取到
+// pinWorkConn 取出执行迁移语句的连接，在它上面设置本次迁移用到的会话级参数：等锁上限；达梦上的 ALTER_TABLE_OPT，
+// 让脚本里的加列只改数据字典、不重建表；MySQL 上的 sql_mode，让会话含严格模式 STRICT_TRANS_TABLES（见
+// mysqlStrictSQLMode），改字符集、改类型的语句遇到坏值时整条语句不生效并报错，而不是把值改成 ? 或者截到类型的
+// 上限、只给出警告。ALTER_TABLE_OPT 与 sql_mode 是先读出并记住这条连接上的取值再设置，收尾时恢复成记住的取值
+// （见 releaseWorkConn）。这些设置只对执行迁移语句的这一条连接生效，程序的其余连接保持服务器的设置。这是取到
 // 迁移锁之后的第一个步骤，早于任何版本的语句：各条语句的出错经 stepFailure 归类，调用方取消了这次迁移时按调用方
-// 取消报告。
+// 取消报告。设置语句与恢复语句之后数据库给出的警告不算出错（例如 sql_mode 里严格模式与 NO_ZERO_DATE 等三个旧模式
+// 只出现其一时，设置它的语句带着警告 3135 执行），只以语句是否报错判断成败。
 func (r *migrationRun) pinWorkConn() error {
 	conn, err := r.pool.Conn(r.runCtx)
 	if err != nil {
 		return r.stepFailure("取出执行迁移语句的连接", err)
 	}
 	r.work = conn
-	set := func(statement string) error {
+	// set 在连接上执行一条设置语句，what 说明设置的是什么，出错时写进错误。
+	set := func(what, statement string) error {
 		if _, err := conn.ExecContext(r.runCtx, statement); err != nil {
-			return r.stepFailure(fmt.Sprintf("在执行迁移语句的连接上设置等锁上限（%s）", statement), err)
+			return r.stepFailure(fmt.Sprintf("在执行迁移语句的连接上设置%s（%s）", what, statement), err)
 		}
 		return nil
 	}
-	setSession := func(statement string) error {
-		if _, err := conn.ExecContext(r.runCtx, statement); err != nil {
-			return r.stepFailure(fmt.Sprintf("在执行迁移语句的连接上设置会话级参数（%s）", statement), err)
-		}
-		return nil
-	}
+	const (
+		lockWait   = "等锁上限"
+		sessionPar = "会话级参数"
+	)
 	waitSeconds := int64(math.Ceil(r.opts.StatementWait.Seconds()))
 	switch {
 	case isPostgresFamily(r.kind):
@@ -278,7 +289,7 @@ func (r *migrationRun) pinWorkConn() error {
 			setting = "statement_timeout"
 		}
 		r.workResets = []string{"RESET " + setting}
-		if err := set(fmt.Sprintf("SET %s = %d", setting, r.opts.StatementWait.Milliseconds())); err != nil {
+		if err := set(lockWait, fmt.Sprintf("SET %s = %d", setting, r.opts.StatementWait.Milliseconds())); err != nil {
 			r.discardWork()
 			return err
 		}
@@ -290,17 +301,29 @@ func (r *migrationRun) pinWorkConn() error {
 		// 等元数据锁的上限是 StatementWait，等行锁的上限是较长的 mysqlRowLockWait；两个都是会话级设置，收尾时
 		// 设回默认值。
 		r.workResets = []string{"SET SESSION lock_wait_timeout = DEFAULT", "SET SESSION innodb_lock_wait_timeout = DEFAULT"}
-		if err := set(fmt.Sprintf("SET SESSION lock_wait_timeout = %d", waitSeconds)); err != nil {
+		if err := set(lockWait, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", waitSeconds)); err != nil {
 			r.discardWork()
 			return err
 		}
-		if err := set(fmt.Sprintf("SET SESSION innodb_lock_wait_timeout = %d", int64(mysqlRowLockWait.Seconds()))); err != nil {
+		if err := set(lockWait, fmt.Sprintf("SET SESSION innodb_lock_wait_timeout = %d", int64(mysqlRowLockWait.Seconds()))); err != nil {
 			r.discardWork()
 			return err
 		}
 		if err := conn.QueryRowContext(r.runCtx, "SELECT CONNECTION_ID()").Scan(&r.connID); err != nil {
 			r.discardWork()
 			return r.stepFailure("读取执行迁移语句的 MySQL 连接号", err)
+		}
+		// 会话的 sql_mode 设成含严格模式，对全部脚本生效（见 mysqlStrictSQLMode）：先读出并记住这条连接上的取值，收尾时
+		// 恢复成它。
+		var sqlMode string
+		if err := conn.QueryRowContext(r.runCtx, mysqlReadSQLMode).Scan(&sqlMode); err != nil {
+			r.discardWork()
+			return r.stepFailure("读取执行迁移语句的连接的 sql_mode", err)
+		}
+		r.workResets = append(r.workResets, mysqlRestoreSQLMode(sqlMode))
+		if err := set("会话的 sql_mode", mysqlStrictSQLMode); err != nil {
+			r.discardWork()
+			return err
 		}
 	case r.kind == dialect.Dameng:
 		var schema string
@@ -315,7 +338,7 @@ func (r *migrationRun) pinWorkConn() error {
 			return r.stepFailure("读取达梦 DDL_WAIT_TIME 的取值", err)
 		}
 		r.workResets = []string{fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', %s)", strings.TrimSpace(original))}
-		if err := set(fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', %d)", waitSeconds)); err != nil {
+		if err := set(lockWait, fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('DDL_WAIT_TIME', %d)", waitSeconds)); err != nil {
 			r.discardWork()
 			return err
 		}
@@ -327,7 +350,7 @@ func (r *migrationRun) pinWorkConn() error {
 			return r.stepFailure("读取达梦 ALTER_TABLE_OPT 的取值", err)
 		}
 		r.workResets = append(r.workResets, fmt.Sprintf("CALL SF_SET_SESSION_PARA_VALUE('ALTER_TABLE_OPT', %s)", strings.TrimSpace(alterTableOpt)))
-		if err := setSession("CALL SF_SET_SESSION_PARA_VALUE('ALTER_TABLE_OPT', 3)"); err != nil {
+		if err := set(sessionPar, "CALL SF_SET_SESSION_PARA_VALUE('ALTER_TABLE_OPT', 3)"); err != nil {
 			r.discardWork()
 			return err
 		}
@@ -335,8 +358,14 @@ func (r *migrationRun) pinWorkConn() error {
 	return nil
 }
 
-// releaseWorkConn 复原执行迁移语句的连接上的设置，再把它归还连接池；设置复原不了时丢弃这条连接。这条连接
-// 已经关闭时（discardWork 丢弃过它，或者执行迁移语句时驱动报告它不可再用）它上面的设置随连接一起消失：不需要
+// mysqlRestoreSQLMode 给出把会话级 sql_mode 恢复成 sqlMode 的语句：取值写在字符串字面量里，取值里的单引号写成两个。
+func mysqlRestoreSQLMode(sqlMode string) string {
+	return "SET SESSION sql_mode = '" + strings.ReplaceAll(sqlMode, "'", "''") + "'"
+}
+
+// releaseWorkConn 复原执行迁移语句的连接上的设置，再把它归还连接池；设置复原不了时丢弃这条连接。迁移成功或
+// 失败都走到这里，MySQL 上的 sql_mode 与达梦上的会话级参数都恢复成 pinWorkConn 记住的取值。这条连接已经关闭时
+// （discardWork 丢弃过它，或者执行迁移语句时驱动报告它不可再用）它上面的设置随连接一起消失：不需要
 // 复原，它也不会回到连接池。驱动也可能到复原的第一条语句才报告连接不可再用：openGauss 的驱动在上下文被取消
 // 时关闭连接，正在执行的语句已经以取消报错，随后在这条连接上执行的语句才报告 driver.ErrBadConn。
 func (r *migrationRun) releaseWorkConn() error {
@@ -748,8 +777,9 @@ func versionRow(v Version, started time.Time) rowValue {
 // applyScript 执行一个结构 SQL 版本。
 //
 // PostgreSQL、openGauss、金仓、SQLite 上，一个版本的全部语句与记录它的版本行在同一个事务里执行（SQLite
-// 上是外层写事务），出错即回滚。MySQL 与达梦的 DDL 不随事务回滚，所以逐条执行，版本行在这个版本全部
-// 执行完之后写入；声明为 rollback_safe false 的脚本在第一条语句之前先写入状态为 running 的版本行。守卫在每条语句执行之前求值，渲染之后只剩空白或注释的语句不下发。求值守卫的查询与语句本身
+// 上是外层写事务），出错即回滚，不写 running 行。MySQL 与达梦的 DDL 不随事务回滚，所以逐条执行，版本行在这个
+// 版本全部执行完之后写入；声明为 rollback_safe false 的脚本在第一条语句之前先写入状态为 running 的版本行。
+// 守卫在每条语句执行之前求值，渲染之后只剩空白或注释的语句不下发。求值守卫的查询与语句本身
 // 出错时按同一个规则归类：迁移锁丢失、调用方结束了这次迁移时先按这两种情形归类，其余出错写明求值守卫失败。
 //
 // 脚本的 -- @statement_timeout 与 -- @foreign_key_checks 声明在开始执行之前落到执行迁移语句的连接上，这个版本
@@ -786,8 +816,9 @@ func (r *migrationRun) applyScript(track Track, v Version, started time.Time, re
 	defer func() { err = errors.Join(err, restoreChecks()) }()
 
 	// MySQL 与达梦上脚本的语句逐条自动提交：声明为 rollback_safe false 的脚本在第一条语句之前写入 running 行（见
-	// writeRunning）。PostgreSQL 系上脚本与版本行在同一个事务里提交，失败时一起回滚，不写。
-	if !transactional && !v.RollbackSafe {
+	// writeRunning）。PostgreSQL 系上脚本与版本行在同一个事务里提交，失败时一起回滚；SQLite 上整次迁移在一个写
+	// 事务里，脚本、版本行与它前面的版本一起回滚。这两种情形都不写 running 行。
+	if r.kind != dialect.SQLite && !transactional && !v.RollbackSafe {
 		if err := r.writeRunning(track, v, rec, started); err != nil {
 			return err
 		}
