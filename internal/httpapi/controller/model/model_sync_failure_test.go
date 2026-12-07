@@ -15,6 +15,7 @@ import (
 	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 )
 
 // syncModelsWithBody 以 body 为请求体请求同步上游。
@@ -63,7 +64,7 @@ func latestModelAudit(t *testing.T) (syncAuditData, bool) {
 
 	runtime.WaitRelayTasks()
 	var logs []auditstore.AuditLog
-	if err := dbstore.DB.Where("module = ?", auditstore.AuditModuleModel).Order("id desc").Limit(1).Find(&logs).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "module"}, Value: auditstore.AuditModuleModel}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(1).Find(&logs).Error; err != nil {
 		t.Fatalf("读取审计记录失败: %v", err)
 	}
 	if len(logs) == 0 {

@@ -1088,7 +1088,7 @@ func TestLiveDialectTimeParam(t *testing.T) {
 		t.Fatalf("准备数据失败: %v", err)
 	}
 	var n int64
-	if err := e.db.Model(&contractRow{}).Where("seen_at <= ?", seenAt).Count(&n).Error; err != nil {
+	if err := e.db.Model(&contractRow{}).Where("? <= ?", clause.Column{Name: "seen_at"}, seenAt).Count(&n).Error; err != nil {
 		t.Fatalf("按时间参数查询失败: %v", err)
 	}
 	if n != 1 {

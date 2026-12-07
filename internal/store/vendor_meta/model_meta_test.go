@@ -6,6 +6,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
@@ -48,7 +49,7 @@ func TestModelInsertKeepsZeroStatus(t *testing.T) {
 		t.Errorf("内存里的模型被改写: status=%d sync_official=%d", model.Status, model.SyncOfficial)
 	}
 	var loaded Model
-	if err := dbstore.DB.First(&loaded, "id = ?", model.Id).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: model.Id}).First(&loaded).Error; err != nil {
 		t.Fatalf("读回模型失败: %v", err)
 	}
 	if loaded.Status != 0 || loaded.SyncOfficial != 0 {
@@ -72,7 +73,7 @@ func TestModelInsertKeepsGivenStatus(t *testing.T) {
 		t.Fatalf("Insert: %v", err)
 	}
 	var loaded Model
-	if err := dbstore.DB.First(&loaded, "id = ?", model.Id).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: model.Id}).First(&loaded).Error; err != nil {
 		t.Fatalf("读回模型失败: %v", err)
 	}
 	if loaded.Status != 2 || loaded.SyncOfficial != 1 {

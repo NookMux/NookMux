@@ -100,7 +100,7 @@ func requireTypeCounts(t *testing.T, label string, got, want map[int64]int64) {
 func rankChannel(t *testing.T, channelID int, priority, weight int) {
 	t.Helper()
 
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("id = ?", channelID).
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: channelID}).
 		Updates(map[string]any{"priority": priority, "weight": weight}).Error; err != nil {
 		t.Fatalf("设置渠道 %d 的优先级与权重失败: %v", channelID, err)
 	}
@@ -376,7 +376,7 @@ func TestLiveChannelInListsAreChunked(t *testing.T) {
 		t.Fatalf("写入 %d 个渠道失败: %v", total, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Order("id").Pluck("id", &ids).Error; err != nil || len(ids) != total {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("id", &ids).Error; err != nil || len(ids) != total {
 		t.Fatalf("读回渠道主键: 个数 = %d, err = %v, want %d 个", len(ids), err, total)
 	}
 	const wantStatements = 2
@@ -473,7 +473,7 @@ func TestLiveAddAbilitiesKeepsExistingRows(t *testing.T) {
 	}
 	var priorities []int64
 	if err := dbstore.DB.Model(&channelstore.Ability{}).
-		Where("channel_id = ? AND ? = ? AND ? = ?", channel.Id, clause.Column{Name: "group"}, "default", clause.Column{Name: "model"}, "keep-a").
+		Where("? = ? AND ? = ? AND ? = ?", clause.Column{Name: "channel_id"}, channel.Id, clause.Column{Name: "group"}, "default", clause.Column{Name: "model"}, "keep-a").
 		Pluck("priority", &priorities).Error; err != nil {
 		t.Fatalf("读回已有能力行的优先级失败: %v", err)
 	}

@@ -470,11 +470,11 @@ func TestLiveRunningRowOfBatchVersion(t *testing.T) {
 			for i, id := range []int{101, 102, 103} {
 				if err := c.Batch(func(c Context) error {
 					if i == 0 {
-						if err := c.DB().Exec("DELETE FROM sample_tokens WHERE id BETWEEN 101 AND 103").Error; err != nil {
+						if err := c.DB().Exec("DELETE FROM ? WHERE ? BETWEEN 101 AND 103", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}).Error; err != nil {
 							return err
 						}
 					}
-					return c.DB().Exec("INSERT INTO sample_tokens (id, "+c.DB().Dialect.Quote("key")+") VALUES (?, 'k')", id).Error
+					return c.DB().Exec("INSERT INTO ? (?, ?) VALUES (?, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}, id).Error
 				}); err != nil {
 					return err
 				}
@@ -636,7 +636,7 @@ func TestLiveDamengAddColumnKeepsRowsInPlace(t *testing.T) {
 	const addColumn = "-- @rollback_safe true\n-- @statement\n{{- if not (hasColumn \"zz_big\" \"note\")}}\nALTER TABLE zz_big ADD COLUMN note varchar(16) DEFAULT 'x'\n{{- end }}\n"
 	var during string
 	probe := GoVersion{Track: TrackMain, Number: 3, Name: "probe", Kind: KindDataTx, RollbackSafe: RollbackSafeYes, Run: func(c Context) error {
-		if err := c.DB().Raw("SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT') FROM DUAL").Scan(&during).Error; err != nil {
+		if err := c.DB().Raw("SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT') FROM ?", clause.Table{Name: "DUAL"}).Scan(&during).Error; err != nil {
 			return err
 		}
 		return nil
@@ -681,7 +681,7 @@ func TestLiveDamengAddColumnKeepsRowsInPlace(t *testing.T) {
 	}
 	boom := errors.New("模拟的迁移失败")
 	failing := GoVersion{Track: TrackMain, Number: 4, Name: "failing", Kind: KindDataTx, RollbackSafe: RollbackSafeYes, Run: func(c Context) error {
-		if err := c.DB().Raw("SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT') FROM DUAL").Scan(&during).Error; err != nil {
+		if err := c.DB().Raw("SELECT SF_GET_SESSION_PARA_VALUE('ALTER_TABLE_OPT') FROM ?", clause.Table{Name: "DUAL"}).Scan(&during).Error; err != nil {
 			return err
 		}
 		return boom

@@ -45,8 +45,10 @@ func removeChatPlaygroundData(ctx dbschema.Context) error {
 		for {
 			var users []frozenmodels.User
 			if err := ctx.DB().Select("id", "setting").
-				Where("id > ? AND id <= ? AND setting <> '' AND setting LIKE ?", lastID, high, "%sidebar_modules%").
-				Order("id").
+				Where("? > ? AND ? <= ? AND ? <> '' AND ? LIKE ?",
+					clause.Column{Name: "id"}, lastID, clause.Column{Name: "id"}, high,
+					clause.Column{Name: "setting"}, clause.Column{Name: "setting"}, "%sidebar_modules%").
+				Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 				Limit(rowCleanupBatchSize).
 				Find(&users).Error; err != nil {
 				return fmt.Errorf("chat playground cleanup: query users with id in (%d, %d] failed: %w", lastID, high, err)
@@ -74,7 +76,7 @@ func removeChatPlaygroundData(ctx dbschema.Context) error {
 			if len(changed) > 0 {
 				if err := ctx.Batch(func(c dbschema.Context) error {
 					for _, u := range changed {
-						if err := c.DB().Model(&frozenmodels.User{}).Where("id = ?", u.Id).Update("setting", u.Setting).Error; err != nil {
+						if err := c.DB().Model(&frozenmodels.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: u.Id}).Update("setting", u.Setting).Error; err != nil {
 							return fmt.Errorf("chat playground cleanup: update user %d setting failed: %w", u.Id, err)
 						}
 					}

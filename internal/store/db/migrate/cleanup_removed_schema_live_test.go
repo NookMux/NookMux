@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/usedata"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // TestLiveBootCleansRemovedLegacySchema 旧版本的库留着已下线功能的结构时，主节点走一遍
@@ -259,7 +260,7 @@ func assertRemovedLegacySchemaCleaned(t *testing.T) {
 	assertQuotaDataCacheColumnsDropped(t, dbstore.DB.DB)
 
 	var quotas []int
-	if err := dbstore.DB.Table("users").Where("username = ?", legacyUsername).Pluck("quota", &quotas).Error; err != nil {
+	if err := dbstore.DB.Table("users").Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: legacyUsername}).Pluck("quota", &quotas).Error; err != nil {
 		t.Fatalf("读回 users 失败: %v", err)
 	}
 	if len(quotas) != 1 || quotas[0] != 7 {

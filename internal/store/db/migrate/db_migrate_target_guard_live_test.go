@@ -17,6 +17,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实数据库上验证迁移目标库的检查，与 db_migrate_target_guard_test.go 共用数据准备与断言：
@@ -685,12 +686,12 @@ func guardResetLogSchema(t *testing.T, main *dbstore.Handle) {
 	t.Helper()
 
 	drop := func() error {
-		return main.Exec("DROP SCHEMA IF EXISTS " + guardLogSchema + " CASCADE").Error
+		return main.Exec("DROP SCHEMA IF EXISTS ? CASCADE", clause.Column{Name: guardLogSchema}).Error
 	}
 	if err := drop(); err != nil {
 		t.Fatalf("删除模式 %s 失败: %v", guardLogSchema, err)
 	}
-	if err := main.Exec("CREATE SCHEMA " + guardLogSchema).Error; err != nil {
+	if err := main.Exec("CREATE SCHEMA ?", clause.Column{Name: guardLogSchema}).Error; err != nil {
 		t.Fatalf("建模式 %s 失败: %v", guardLogSchema, err)
 	}
 	t.Cleanup(func() {
@@ -754,10 +755,10 @@ func requireSeparateLogSchema(t *testing.T, main *dbstore.Handle, logHandle *dbs
 func guardCreateUnrelatedTable(t *testing.T, handle *gorm.DB, note string) {
 	t.Helper()
 
-	if err := handle.Exec("CREATE TABLE unrelated_table (id integer primary key, note text)").Error; err != nil {
+	if err := handle.Exec("CREATE TABLE ? (? integer primary key, ? text)", clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}, clause.Column{Name: "note"}).Error; err != nil {
 		t.Fatalf("建不属于本应用的表失败: %v", err)
 	}
-	if err := handle.Exec("INSERT INTO unrelated_table (id, note) VALUES (1, ?)", note).Error; err != nil {
+	if err := handle.Exec("INSERT INTO ? (?, ?) VALUES (1, ?)", clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}, clause.Column{Name: "note"}, note).Error; err != nil {
 		t.Fatalf("写入不属于本应用的表失败: %v", err)
 	}
 }
@@ -770,7 +771,7 @@ func guardRequireUnrelatedRow(t *testing.T, handle *gorm.DB, note string) {
 		t.Fatal("不属于本应用的表 unrelated_table 应保持不动，它已不在")
 	}
 	var got string
-	if err := handle.Raw("SELECT note FROM unrelated_table WHERE id = 1").Row().Scan(&got); err != nil {
+	if err := handle.Raw("SELECT ? FROM ? WHERE ? = 1", clause.Column{Name: "note"}, clause.Table{Name: "unrelated_table"}, clause.Column{Name: "id"}).Row().Scan(&got); err != nil {
 		t.Fatalf("读取不属于本应用的表失败: %v", err)
 	}
 	if got != note {

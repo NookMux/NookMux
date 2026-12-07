@@ -32,6 +32,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/NookMux/NookMux/internal/store/voice"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"os"
 	"strings"
 	"time"
@@ -285,9 +286,8 @@ func alterChannelColumnToTextIfJSON(dbHandle *gorm.DB, tableName string, columnN
 		return nil
 	}
 	// USING 子句把现有 JSON 值转换为 text；NULL 保持 NULL。
-	// 表名/列名来自常量，不拼接外部输入，避免 SQL 注入。
-	stmt := fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN %s TYPE text USING %s::text`, tableName, columnName, columnName)
-	if err := dbHandle.Exec(stmt).Error; err != nil {
+	if err := dbHandle.Exec("ALTER TABLE ? ALTER COLUMN ? TYPE text USING ?::text",
+		clause.Table{Name: tableName}, clause.Column{Name: columnName}, clause.Column{Name: columnName}).Error; err != nil {
 		return fmt.Errorf("failed to migrate channel column %s.%s from JSON to TEXT: %w", tableName, columnName, err)
 	}
 	common.SysLog(fmt.Sprintf("migrated channel column %s.%s from JSON to TEXT", tableName, columnName))
@@ -317,9 +317,8 @@ func alterLegacyTokenModelLimitsToText(h *dbstore.Handle) error {
 	if strings.EqualFold(dataType, "text") {
 		return nil
 	}
-	// 表名/列名来自常量，不拼接外部输入，避免 SQL 注入。
-	stmt := `ALTER TABLE tokens ALTER COLUMN model_limits TYPE text`
-	if err := h.Exec(stmt).Error; err != nil {
+	if err := h.Exec("ALTER TABLE ? ALTER COLUMN ? TYPE text",
+		clause.Table{Name: "tokens"}, clause.Column{Name: "model_limits"}).Error; err != nil {
 		return fmt.Errorf("failed to migrate tokens.model_limits to text: %w", err)
 	}
 	common.SysLog("migrated tokens.model_limits to text")

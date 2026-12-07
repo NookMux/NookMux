@@ -119,10 +119,10 @@ func chainCases() []chainCase {
 		{"Distinct", func(db *gorm.DB) *gorm.DB { return db.Model(&handleRow{}).Distinct("key") },
 			func(h *dbstore.Handle) *dbstore.Handle { return h.Model(&handleRow{}).Distinct("key") }},
 		{"Select", func(db *gorm.DB) *gorm.DB {
-			return db.Model(&handleRow{}).Select("?, COUNT(*) AS total", clause.Column{Name: "group"})
+			return db.Model(&handleRow{}).Select("?, COUNT(*) AS ?", clause.Column{Name: "group"}, clause.Column{Name: "total"})
 		},
 			func(h *dbstore.Handle) *dbstore.Handle {
-				return h.Model(&handleRow{}).Select("?, COUNT(*) AS total", clause.Column{Name: "group"})
+				return h.Model(&handleRow{}).Select("?, COUNT(*) AS ?", clause.Column{Name: "group"}, clause.Column{Name: "total"})
 			}},
 		{"Omit", func(db *gorm.DB) *gorm.DB { return db.Model(&handleRow{}).Omit("data") },
 			func(h *dbstore.Handle) *dbstore.Handle { return h.Model(&handleRow{}).Omit("data") }},
@@ -139,9 +139,9 @@ func chainCases() []chainCase {
 				return h.Model(&handleRow{}).Where("key = ?", "a").Or("key = ?", "b")
 			}},
 		{"Joins", func(db *gorm.DB) *gorm.DB {
-			return db.Model(&handleRow{}).Joins("JOIN dbstore_handle_peers ON dbstore_handle_peers.id = dbstore_handle_rows.id")
+			return db.Model(&handleRow{}).Joins("JOIN ? ON ? = ?", clause.Table{Name: "dbstore_handle_peers"}, clause.Column{Table: "dbstore_handle_peers", Name: "id"}, clause.Column{Table: "dbstore_handle_rows", Name: "id"})
 		}, func(h *dbstore.Handle) *dbstore.Handle {
-			return h.Model(&handleRow{}).Joins("JOIN dbstore_handle_peers ON dbstore_handle_peers.id = dbstore_handle_rows.id")
+			return h.Model(&handleRow{}).Joins("JOIN ? ON ? = ?", clause.Table{Name: "dbstore_handle_peers"}, clause.Column{Table: "dbstore_handle_peers", Name: "id"}, clause.Column{Table: "dbstore_handle_rows", Name: "id"})
 		}},
 		{"Having", func(db *gorm.DB) *gorm.DB { return db.Model(&handleRow{}).Having("COUNT(*) > ?", 1) },
 			func(h *dbstore.Handle) *dbstore.Handle { return h.Model(&handleRow{}).Having("COUNT(*) > ?", 1) }},
@@ -166,23 +166,23 @@ func chainCases() []chainCase {
 			return db.Model(&handleRow{}).
 				Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"}).
 				Not("key = ?", "a").
-				Select("?, COUNT(*) AS total", clause.Column{Name: "model"}).
+				Select("?, COUNT(*) AS ?", clause.Column{Name: "model"}, clause.Column{Name: "total"}).
 				Omit("data").
 				Group("model").
 				Having("COUNT(*) > ?", 1).
 				Order(clause.OrderByColumn{Column: clause.Column{Name: "model"}}).
-				Order("total DESC").
+				Order(clause.OrderByColumn{Column: clause.Column{Name: "total"}, Desc: true}).
 				Clauses(clause.Limit{Limit: intPtr(20), Offset: 3})
 		}, func(h *dbstore.Handle) *dbstore.Handle {
 			return h.Model(&handleRow{}).
 				Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"}).
 				Not("key = ?", "a").
-				Select("?, COUNT(*) AS total", clause.Column{Name: "model"}).
+				Select("?, COUNT(*) AS ?", clause.Column{Name: "model"}, clause.Column{Name: "total"}).
 				Omit("data").
 				Group("model").
 				Having("COUNT(*) > ?", 1).
 				Order(clause.OrderByColumn{Column: clause.Column{Name: "model"}}).
-				Order("total DESC").
+				Order(clause.OrderByColumn{Column: clause.Column{Name: "total"}, Desc: true}).
 				Clauses(clause.Limit{Limit: intPtr(20), Offset: 3})
 		}},
 	}
@@ -251,12 +251,12 @@ func TestHandleWithContextKeepsContext(t *testing.T) {
 }
 
 // TestHandleUnwrapsHandleUsedAsSubquery 句柄作子查询传给条件、表名与 Expr 时，生成的语句与
-// 直接传 GORM 连接相同。
+// 直接传 GORM 连接相同；GORM 连接上的子查询把列名经 ? 传入，与句柄给普通名字加引号的写法对应。
 func TestHandleUnwrapsHandleUsedAsSubquery(t *testing.T) {
 	for _, kind := range handleKinds {
 		session := openDryRun(t, kind).Session(&gorm.Session{DryRun: true})
 		handle := dbstore.NewHandle(session, kind)
-		bareSub := session.Table("dbstore_handle_rows").Select("id").Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"})
+		bareSub := session.Table("dbstore_handle_rows").Select("?", clause.Column{Name: "id"}).Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"})
 		handleSub := handle.Table("dbstore_handle_rows").Select("id").Where(clause.Eq{Column: clause.Column{Name: "group"}, Value: "g"})
 
 		cases := []struct {
@@ -265,17 +265,21 @@ func TestHandleUnwrapsHandleUsedAsSubquery(t *testing.T) {
 			wrap func() (string, []any)
 		}{
 			{"作 IN 的子查询", func() (string, []any) {
-				return buildStatement(t, session.Model(&handleRow{}).Where("at IN (?)", bareSub))
+				return buildStatement(t, session.Model(&handleRow{}).Where("? IN (?)", clause.Column{Name: "at"}, bareSub))
 			},
 				func() (string, []any) {
-					return buildStatement(t, handle.Model(&handleRow{}).Where("at IN (?)", handleSub).DB)
+					return buildStatement(t, handle.Model(&handleRow{}).Where("? IN (?)", clause.Column{Name: "at"}, handleSub).DB)
 				}},
-			{"作表名", func() (string, []any) { return buildStatement(t, session.Table("(?) AS peers", bareSub)) },
-				func() (string, []any) { return buildStatement(t, handle.Table("(?) AS peers", handleSub).DB) }},
+			{"作表名", func() (string, []any) {
+				return buildStatement(t, session.Table("(?) AS ?", bareSub, clause.Table{Name: "peers"}))
+			},
+				func() (string, []any) {
+					return buildStatement(t, handle.Table("(?) AS ?", handleSub, clause.Table{Name: "peers"}).DB)
+				}},
 			{"作比较条件的子查询", func() (string, []any) {
-				return buildStatement(t, session.Table("dbstore_handle_rows").Where("at < (?)", bareSub))
+				return buildStatement(t, session.Table("dbstore_handle_rows").Where("? < (?)", clause.Column{Name: "at"}, bareSub))
 			}, func() (string, []any) {
-				return buildStatement(t, handle.Table("dbstore_handle_rows").Where("at < (?)", handleSub).DB)
+				return buildStatement(t, handle.Table("dbstore_handle_rows").Where("? < (?)", clause.Column{Name: "at"}, handleSub).DB)
 			}},
 			{"经 Expr 作 EXISTS 的子查询", func() (string, []any) {
 				return buildStatement(t, session.Table("dbstore_handle_rows").Where(gorm.Expr("EXISTS (?)", bareSub)))
@@ -691,7 +695,7 @@ func TestGroupRejectsNonColumnArguments(t *testing.T) {
 	}
 	for _, c := range rejected {
 		t.Run(c.name, func(t *testing.T) {
-			err := handle.Model(&handleRow{}).Group(c.columns...).Where("key = ?", "a").Order("id").Find(&[]handleRow{}).Error
+			err := handle.Model(&handleRow{}).Group(c.columns...).Where("key = ?", "a").Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&[]handleRow{}).Error
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("Group 的错误 = %v, want 含 %q", err, c.want)
 			}

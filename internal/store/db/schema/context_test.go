@@ -11,6 +11,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 提交单元之外的句柄的连接池与事务的连接池只参照 dbstore.ConnPool 声明事务接口，dbschema 不导入 GORM。它们满足 GORM
@@ -52,7 +53,7 @@ func TestWorkPoolTransactionKeepsCallbackOnConnection(t *testing.T) {
 
 	if err := bound.Transaction(func(tx *dbstore.Handle) error {
 		checkMigrationHandle(t, tx, setting, "7123")
-		if err := tx.Exec("INSERT INTO callback_rows (id) VALUES (1)").Error; err != nil {
+		if err := tx.Exec("INSERT INTO ? (?) VALUES (1)", clause.Table{Name: "callback_rows"}, clause.Column{Name: "id"}).Error; err != nil {
 			return err
 		}
 		if got := rows(); got != "" {
@@ -61,7 +62,7 @@ func TestWorkPoolTransactionKeepsCallbackOnConnection(t *testing.T) {
 		// 回调里的嵌套 Transaction 是保存点：返回错误的嵌套 Transaction 被回滚，外层照常提交。
 		if err := tx.Transaction(func(inner *dbstore.Handle) error {
 			checkMigrationHandle(t, inner, setting, "7123")
-			if err := inner.Exec("INSERT INTO callback_rows (id) VALUES (2)").Error; err != nil {
+			if err := inner.Exec("INSERT INTO ? (?) VALUES (2)", clause.Table{Name: "callback_rows"}, clause.Column{Name: "id"}).Error; err != nil {
 				return err
 			}
 			return abort
@@ -78,7 +79,7 @@ func TestWorkPoolTransactionKeepsCallbackOnConnection(t *testing.T) {
 
 	if err := bound.Transaction(func(tx *dbstore.Handle) error {
 		checkMigrationHandle(t, tx, setting, "7123")
-		return errors.Join(tx.Exec("INSERT INTO callback_rows (id) VALUES (3)").Error, abort)
+		return errors.Join(tx.Exec("INSERT INTO ? (?) VALUES (3)", clause.Table{Name: "callback_rows"}, clause.Column{Name: "id"}).Error, abort)
 	}); !errors.Is(err, abort) {
 		t.Fatalf("返回错误的 Transaction = %v, want 包装 %v", err, abort)
 	}
@@ -87,7 +88,7 @@ func TestWorkPoolTransactionKeepsCallbackOnConnection(t *testing.T) {
 	}
 
 	// Transaction 结束之后这条连接回到逐条自动提交。
-	if err := bound.Exec("INSERT INTO callback_rows (id) VALUES (4)").Error; err != nil {
+	if err := bound.Exec("INSERT INTO ? (?) VALUES (4)", clause.Table{Name: "callback_rows"}, clause.Column{Name: "id"}).Error; err != nil {
 		t.Fatalf("Transaction 之后经句柄写入失败: %v", err)
 	}
 	if got := rows(); got != "1,4" {
@@ -96,7 +97,7 @@ func TestWorkPoolTransactionKeepsCallbackOnConnection(t *testing.T) {
 
 	if err := bound.Session(&gorm.Session{PrepareStmt: true}).Transaction(func(tx *dbstore.Handle) error {
 		checkMigrationHandle(t, tx, setting, "7123")
-		return tx.Exec("INSERT INTO callback_rows (id) VALUES (5)").Error
+		return tx.Exec("INSERT INTO ? (?) VALUES (5)", clause.Table{Name: "callback_rows"}, clause.Column{Name: "id"}).Error
 	}); err != nil {
 		t.Fatalf("开启预处理语句的会话里的 Transaction 失败: %v", err)
 	}

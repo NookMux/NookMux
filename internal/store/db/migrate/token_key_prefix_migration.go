@@ -43,9 +43,9 @@ func prefixTokenKeys(ctx dbschema.Context) error {
 		for {
 			var rows []tokenKeyRow
 			err := ctx.DB().Model(&frozenmodels.Token{}).
-				Select("id, ?", keyColumn).
-				Where("id > ? AND id <= ? AND ? NOT LIKE ?", maxId, high, keyColumn, "%-%").
-				Order("id asc").
+				Select("?, ?", clause.Column{Name: "id"}, keyColumn).
+				Where("? > ? AND ? <= ? AND ? NOT LIKE ?", clause.Column{Name: "id"}, maxId, clause.Column{Name: "id"}, high, keyColumn, "%-%").
+				Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 				Limit(tokenKeyPrefixBatchSize).
 				Find(&rows).Error
 			if err != nil {
@@ -59,7 +59,7 @@ func prefixTokenKeys(ctx dbschema.Context) error {
 			if err := ctx.Batch(func(c dbschema.Context) error {
 				for _, row := range rows {
 					if err := c.DB().Model(&frozenmodels.Token{}).
-						Where("id = ?", row.Id).
+						Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: row.Id}).
 						Update("key", operation.DefaultTokenKeyPrefix+row.Key).Error; err != nil {
 						return fmt.Errorf("migrateTokenKeyPrefixes: update id=%d failed: %w", row.Id, err)
 					}

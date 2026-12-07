@@ -35,6 +35,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestShouldRetryUsesNumericUpstreamErrorCode(t *testing.T) {
@@ -164,7 +165,7 @@ func TestProcessChannelError_PerAttemptDurationNotCumulative(t *testing.T) {
 	ProcessChannelError(c, channelError2, err2)
 
 	var logs []logstore.Log
-	require.NoError(t, testDB.Order("id asc").Find(&logs).Error)
+	require.NoError(t, testDB.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&logs).Error)
 	require.Len(t, logs, 2)
 
 	// Attempt 1 log
@@ -311,7 +312,7 @@ func TestRelay_RetryLoopPerAttemptDurationNotCumulative(t *testing.T) {
 	runtime.WaitRelayTasks()
 
 	var logs []logstore.Log
-	require.NoError(t, testDB.Order("id asc").Find(&logs).Error)
+	require.NoError(t, testDB.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&logs).Error)
 	require.Len(t, logs, 2)
 
 	require.Equal(t, 1, logs[0].ChannelId)

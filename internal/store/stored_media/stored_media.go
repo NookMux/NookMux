@@ -47,13 +47,13 @@ func queryStoredMedia(ctx context.Context, userId int, startTimestamp, endTimest
 
 	tx := dbstore.DB.WithContext(ctx).Model(&StoredMedia{})
 	if userId > 0 {
-		tx = tx.Where("user_id = ?", userId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId})
 	}
 	if startTimestamp > 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Name: "created_at"}, startTimestamp)
 	}
 	if endTimestamp > 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Name: "created_at"}, endTimestamp)
 	}
 
 	var total int64
@@ -64,8 +64,8 @@ func queryStoredMedia(ctx context.Context, userId int, startTimestamp, endTimest
 	var items []StoredMediaListItem
 	if err := tx.
 		Select("media_type", "id", "user_id", "channel_id", "created_at", "mime_type", "size_bytes", "sha256").
-		Order("created_at desc").
-		Order("id desc").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}, Desc: true}).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).
 		Limit(pageSize).
 		Offset(startIdx).
 		Find(&items).Error; err != nil {
@@ -84,7 +84,8 @@ type MediaConvertStats struct {
 // GetMediaConvertStatsByUserId 按用户和时间范围统计转URL数量
 func GetMediaConvertStatsByUserId(userId int, startTime, endTime int64) (MediaConvertStats, error) {
 	var stats MediaConvertStats
-	query := dbstore.DB.Model(&StoredMedia{}).Where("user_id = ? AND created_at >= ? AND created_at <= ?", userId, startTime, endTime)
+	query := dbstore.DB.Model(&StoredMedia{}).Where("? = ? AND ? >= ? AND ? <= ?",
+		clause.Column{Name: "user_id"}, userId, clause.Column{Name: "created_at"}, startTime, clause.Column{Name: "created_at"}, endTime)
 	err := countMediaConvert(&stats, query)
 	return stats, err
 }
@@ -92,7 +93,7 @@ func GetMediaConvertStatsByUserId(userId int, startTime, endTime int64) (MediaCo
 // GetAllMediaConvertStats 按时间范围统计所有用户的转URL数量
 func GetAllMediaConvertStats(startTime, endTime int64) (MediaConvertStats, error) {
 	var stats MediaConvertStats
-	query := dbstore.DB.Model(&StoredMedia{}).Where("created_at >= ? AND created_at <= ?", startTime, endTime)
+	query := dbstore.DB.Model(&StoredMedia{}).Where("? >= ? AND ? <= ?", clause.Column{Name: "created_at"}, startTime, clause.Column{Name: "created_at"}, endTime)
 	err := countMediaConvert(&stats, query)
 	return stats, err
 }
@@ -104,7 +105,7 @@ func countMediaConvert(stats *MediaConvertStats, query *dbstore.Handle) error {
 		Cnt       int64
 	}
 	if err := query.
-		Select("media_type, count(1) as cnt").
+		Select("?, count(1) as ?", clause.Column{Name: "media_type"}, clause.Column{Name: "cnt"}).
 		Group("media_type").
 		Scan(&rows).Error; err != nil {
 		return err
@@ -220,8 +221,8 @@ func GetStoredMediaByUserAndSha(ctx context.Context, userId int, mediaType strin
 	}
 	var m StoredMedia
 	if err := dbstore.DB.WithContext(ctx).
-		Where("user_id = ? AND media_type = ? AND sha256 = ?", userId, mediaType, sha256).
-		Order("created_at asc").
+		Where("? = ? AND ? = ? AND ? = ?", clause.Column{Name: "user_id"}, userId, clause.Column{Name: "media_type"}, mediaType, clause.Column{Name: "sha256"}, sha256).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).
 		First(&m).Error; err != nil {
 		return nil, err
 	}
@@ -240,9 +241,9 @@ func DeleteStoredMediaByIDs(ctx context.Context, ids []string, userId int) (int6
 	}
 	var deleted int64
 	for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
-		query := dbstore.DB.WithContext(ctx).Where("id IN ?", chunk)
+		query := dbstore.DB.WithContext(ctx).Where("? IN ?", clause.Column{Name: "id"}, chunk)
 		if userId > 0 {
-			query = query.Where("user_id = ?", userId)
+			query = query.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId})
 		}
 		result := query.Delete(&StoredMedia{})
 		if result.Error != nil {
@@ -271,12 +272,12 @@ func DeleteStoredMediaInRange(ctx context.Context, mediaType string, startTimest
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tx := dbstore.DB.WithContext(ctx).Model(&StoredMedia{}).Where("media_type = ?", mediaType)
+	tx := dbstore.DB.WithContext(ctx).Model(&StoredMedia{}).Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: mediaType})
 	if startTimestamp > 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
+		tx = tx.Where("? >= ?", clause.Column{Name: "created_at"}, startTimestamp)
 	}
 	if endTimestamp > 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
+		tx = tx.Where("? <= ?", clause.Column{Name: "created_at"}, endTimestamp)
 	}
 	return tx.DeleteInBatches(limit)
 }
@@ -309,8 +310,8 @@ func EnsureStoredMediaPoolLimit(ctx context.Context, mediaType string, maxBytes 
 
 		var totalBytes int64
 		if err := dbstore.DB.WithContext(ctx).Model(&StoredMedia{}).
-			Where("media_type = ?", mediaType).
-			Select("coalesce(sum(size_bytes),0)").Scan(&totalBytes).Error; err != nil {
+			Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: mediaType}).
+			Select("coalesce(sum(?),0)", clause.Column{Name: "size_bytes"}).Scan(&totalBytes).Error; err != nil {
 			return deleted, err
 		}
 		if totalBytes <= maxBytes {
@@ -319,9 +320,9 @@ func EnsureStoredMediaPoolLimit(ctx context.Context, mediaType string, maxBytes 
 
 		// 每轮删掉最旧的一批，再回到循环开头重新统计总字节数。
 		oldest := dbstore.DB.WithContext(ctx).Model(&StoredMedia{}).
-			Where("media_type = ?", mediaType).
-			Order("created_at asc").
-			Order("id asc")
+			Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: mediaType}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}})
 		affected, err := oldest.DeleteBatch(batchSize)
 		if err != nil {
 			return deleted, err

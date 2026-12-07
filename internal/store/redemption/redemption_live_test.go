@@ -12,6 +12,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // redemptionBatchSize 是清理失效兑换码时每条语句删除的行数上限。
@@ -53,7 +54,7 @@ func redemptionRows(firstSeq int, count, status int, expiredTime int64, deletedA
 func remainingRedemptionStatuses(t *testing.T) []int {
 	t.Helper()
 	var statuses []int
-	require.NoError(t, dbstore.DB.Model(&redemptionstore.Redemption{}).Order("id").Pluck("status", &statuses).Error)
+	require.NoError(t, dbstore.DB.Model(&redemptionstore.Redemption{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("status", &statuses).Error)
 	return statuses
 }
 
@@ -87,7 +88,7 @@ func TestLiveDeleteInvalidRedemptionsSoftDeletesInBoundedBatches(t *testing.T) {
 
 	var softDeleted int64
 	require.NoError(t, dbstore.DB.Unscoped().Model(&redemptionstore.Redemption{}).
-		Where("deleted_at IS NOT NULL").Count(&softDeleted).Error)
+		Where("? IS NOT NULL", clause.Column{Name: "deleted_at"}).Count(&softDeleted).Error)
 	assert.Equal(t, int64(275), softDeleted, "本次软删除 250 条，加上事先已软删除的 25 条")
 
 	// 再次清理没有可删的行：不发出任何删除语句。

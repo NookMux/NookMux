@@ -116,7 +116,7 @@ func transferAfterPeerRead(id, amount int, read chan<- struct{}, peer <-chan str
 
 	user.AffQuota -= amount
 	user.Quota += amount
-	if err := tx.Model(&userstore.User{}).Where("id = ?", user.Id).
+	if err := tx.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: user.Id}).
 		Updates(map[string]interface{}{"aff_quota": user.AffQuota, "quota": user.Quota}).Error; err != nil {
 		return fmt.Errorf("写入失败: %w", err)
 	}
@@ -214,7 +214,7 @@ func TestLiveSQLiteReadsRunWhileWriteLockHeld(t *testing.T) {
 
 			start := time.Now()
 			var quota int
-			if err := dbstore.DB.WithContext(ctx).Raw("SELECT quota FROM users WHERE id = ?", id).Scan(&quota).Error; err != nil {
+			if err := dbstore.DB.WithContext(ctx).Raw("SELECT ? FROM ? WHERE ? = ?", clause.Column{Name: "quota"}, clause.Table{Name: "users"}, clause.Column{Name: "id"}, id).Scan(&quota).Error; err != nil {
 				t.Fatalf("写锁被占用时读取失败: %v", err)
 			}
 			elapsed := time.Since(start)

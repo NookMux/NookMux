@@ -11,6 +11,7 @@ import (
 
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
+	"gorm.io/gorm/clause"
 )
 
 // damengSessionStatements 是达梦上取出执行迁移语句的连接时依次发出的语句：读取当前模式名，读出等锁上限
@@ -284,9 +285,13 @@ func TestMySQLSessionSettingsAcrossRun(t *testing.T) {
 	)
 	// versionWrite 是写入版本行的语句的开头。
 	versionWrite := "INSERT INTO " + quoteIdent(dialect.MySQL, MigrationsTable)
-	const update = "UPDATE t SET a = 1"
+	// update 是版本函数发出的更新语句在脚本连接上的样子：表名与列名经 ? 传入，脚本句柄底下的 GORM 连接是
+	// SQLite 的，名字带反引号。
+	update := "UPDATE `t` SET `a` = 1"
 	backfill := GoVersion{Track: TrackMain, Number: 1, Name: "backfill", Kind: KindDataTx, RollbackSafe: RollbackSafeNo,
-		Run: func(c Context) error { return c.DB().Exec(update).Error }}
+		Run: func(c Context) error {
+			return c.DB().Exec("UPDATE ? SET ? = 1", clause.Table{Name: "t"}, clause.Column{Name: "a"}).Error
+		}}
 	plan := &Plan{versions: map[dialect.Kind]map[Track][]Version{dialect.MySQL: {TrackMain: {goVersionOf(backfill)}}}}
 	run := func(t *testing.T, d *lockScriptDriver) error {
 		t.Helper()
@@ -374,9 +379,13 @@ func TestDamengSessionSettingsAcrossRun(t *testing.T) {
 	arrangeDamengSession(d, "1")
 	pool := scriptedLockPool(t, d)
 	target := scriptedHandle(t, pool, dialect.Dameng)
-	const update = "UPDATE t SET a = 1"
+	// update 是版本函数发出的更新语句在脚本连接上的样子：表名与列名经 ? 传入，脚本句柄底下的 GORM 连接是
+	// SQLite 的，名字带反引号。
+	update := "UPDATE `t` SET `a` = 1"
 	backfill := GoVersion{Track: TrackMain, Number: 1, Name: "backfill", Kind: KindDataTx, RollbackSafe: RollbackSafeNo,
-		Run: func(c Context) error { return c.DB().Exec(update).Error }}
+		Run: func(c Context) error {
+			return c.DB().Exec("UPDATE ? SET ? = 1", clause.Table{Name: "t"}, clause.Column{Name: "a"}).Error
+		}}
 	plan := &Plan{versions: map[dialect.Kind]map[Track][]Version{dialect.Dameng: {TrackMain: {goVersionOf(backfill)}}}}
 	d.setAnswer(versionsQueryPrefix(dialect.Dameng))
 	d.setAnswer(systemTable)

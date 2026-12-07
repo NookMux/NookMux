@@ -88,7 +88,7 @@ func (r *DynamicRatioRule) Validate() error {
 // GetDynamicRatioRules 获取所有规则
 func GetDynamicRatioRules() ([]*DynamicRatioRule, error) {
 	var rules []*DynamicRatioRule
-	err := dbstore.DB.Order("priority ASC, id ASC").Find(&rules).Error
+	err := dbstore.DB.Order(clause.OrderByColumn{Column: clause.Column{Name: "priority"}}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&rules).Error
 	return rules, err
 }
 
@@ -112,7 +112,7 @@ func CreateDynamicRatioRule(rule *DynamicRatioRule) error {
 // 规则不在库里时不写入任何行。
 func UpdateDynamicRatioRule(rule *DynamicRatioRule) error {
 	rule.UpdatedAt = time.Now().Unix()
-	return dbstore.DB.Model(&DynamicRatioRule{}).Where("id = ?", rule.Id).Updates(map[string]interface{}{
+	return dbstore.DB.Model(&DynamicRatioRule{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: rule.Id}).Updates(map[string]interface{}{
 		"enable":      rule.Enable,
 		"group":       rule.Group,
 		"models":      rule.Models,
@@ -135,7 +135,7 @@ func DeleteDynamicRatioRule(id int64) error {
 func ReorderDynamicRatioRules(ids []int64) error {
 	return dbstore.DB.Transaction(func(tx *dbstore.Handle) error {
 		for i, id := range ids {
-			if err := tx.Model(&DynamicRatioRule{}).Where("id = ?", id).Update("priority", i).Error; err != nil {
+			if err := tx.Model(&DynamicRatioRule{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: id}).Update("priority", i).Error; err != nil {
 				return err
 			}
 		}

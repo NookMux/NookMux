@@ -1,0 +1,18 @@
+# max: 17
+internal/store/channel/ability.go B5
+internal/store/channel/channel_api_type_select.go B5
+internal/store/channel/dynamic_ratio_cache_live_test.go B5
+internal/store/channel/dynamic_ratio_cache_test.go B5
+internal/store/db/handle_test.go B5
+internal/store/db/like_test.go B5
+internal/store/db/migrate/data_version_test.go B5
+internal/store/db/migrate/legacy_tokens_upgrade_test.go B5
+internal/store/option/option_test.go B5
+internal/store/redemption/redemption.go B5
+internal/store/token/token.go B5
+internal/store/token/token_model_mapping_test.go B5
+internal/store/topup/topup.go B5
+internal/store/usedata/usedata.go B5
+internal/store/usedata/usedata_live_test.go B5
+internal/store/usedata/usedata_rankings.go B5
+internal/store/user/user.go B5

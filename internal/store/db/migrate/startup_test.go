@@ -6,6 +6,7 @@ import (
 	"errors"
 	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
+	"gorm.io/gorm/clause"
 	"slices"
 	"strings"
 	"sync"
@@ -105,7 +106,7 @@ func shortenReplicaWait(t *testing.T, wait, interval time.Duration) {
 func deleteVersionRow(t *testing.T, handle *gorm.DB, track dbschema.Track, version int) {
 	t.Helper()
 
-	result := handle.Exec("DELETE FROM "+dbschema.MigrationsTable+" WHERE track = ? AND version = ?", string(track), version)
+	result := handle.Exec("DELETE FROM ? WHERE ? = ? AND ? = ?", clause.Table{Name: dbschema.MigrationsTable}, clause.Column{Name: "track"}, string(track), clause.Column{Name: "version"}, version)
 	if result.Error != nil {
 		t.Fatalf("删除 %s 轨道上版本 %d 的版本行失败: %v", track, version, result.Error)
 	}
@@ -526,8 +527,9 @@ func TestVerifyStartupVersionsStopsWhenContextCancelled(t *testing.T) {
 func TestVerifyStartupVersionsRejectsNameMismatch(t *testing.T) {
 	handle := openUpToDateStartupDB(t)
 	t.Setenv("LOG_SQL_DSN", "")
-	if err := handle.Exec("UPDATE "+dbschema.MigrationsTable+" SET name = ? WHERE track = ? AND version = ?",
-		"renamed", string(dbschema.TrackMain), 3).Error; err != nil {
+	if err := handle.Exec("UPDATE ? SET ? = ? WHERE ? = ? AND ? = ?",
+		clause.Table{Name: dbschema.MigrationsTable}, clause.Column{Name: "name"}, "renamed",
+		clause.Column{Name: "track"}, string(dbschema.TrackMain), clause.Column{Name: "version"}, 3).Error; err != nil {
 		t.Fatalf("改写版本行的名称失败: %v", err)
 	}
 
@@ -544,8 +546,10 @@ func TestVerifyStartupVersionsRejectsNameMismatch(t *testing.T) {
 func TestVerifyStartupVersionsRejectsUnknownVersion(t *testing.T) {
 	insertUnknown := func(t *testing.T, handle *gorm.DB, rollbackSafe int) {
 		t.Helper()
-		err := handle.Exec("INSERT INTO "+dbschema.MigrationsTable+
-			" (track, version, name, checksum, rollback_safe, applied_at, execution_ms) VALUES (?, ?, ?, ?, ?, 0, 0)",
+		err := handle.Exec("INSERT INTO ? (?, ?, ?, ?, ?, ?, ?) VALUES (?, ?, ?, ?, ?, 0, 0)",
+			clause.Table{Name: dbschema.MigrationsTable},
+			clause.Column{Name: "track"}, clause.Column{Name: "version"}, clause.Column{Name: "name"}, clause.Column{Name: "checksum"},
+			clause.Column{Name: "rollback_safe"}, clause.Column{Name: "applied_at"}, clause.Column{Name: "execution_ms"},
 			string(dbschema.TrackMain), 99, "future_version", dbschema.ChecksumPlaceholder, rollbackSafe).Error
 		if err != nil {
 			t.Fatalf("写入多出的版本行失败: %v", err)

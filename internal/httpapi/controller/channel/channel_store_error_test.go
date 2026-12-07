@@ -17,6 +17,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // openChannelStoreErrorTestDB 用 SQLite 准备本文件断言用到的表。
@@ -56,7 +57,7 @@ func seedChannel(t *testing.T, name, model string, columns map[string]any) int {
 		t.Fatalf("写入渠道 %s 失败: %v", name, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
 		t.Fatalf("读回渠道 %s 的主键: ids = %v, err = %v, want 恰好一个", name, ids, err)
 	}
 	return ids[0]
@@ -154,14 +155,14 @@ func assertChannelDeletionSucceedsWhenCacheRefreshFails(t *testing.T) {
 
 	testsupport.AssertAPISuccess(t, got)
 	for _, table := range []struct {
-		name      string
-		condition string
+		name   string
+		column string
 	}{
-		{"channels", "id = ?"},
-		{"abilities", "channel_id = ?"},
+		{"channels", "id"},
+		{"abilities", "channel_id"},
 	} {
 		var count int64
-		if err := dbstore.DB.Table(table.name).Where(table.condition, channelID).Count(&count).Error; err != nil {
+		if err := dbstore.DB.Table(table.name).Where(clause.Eq{Column: clause.Column{Name: table.column}, Value: channelID}).Count(&count).Error; err != nil {
 			t.Fatalf("统计 %s 里渠道 %d 的行数失败: %v", table.name, channelID, err)
 		}
 		if count != 0 {

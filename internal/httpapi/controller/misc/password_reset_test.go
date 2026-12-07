@@ -16,6 +16,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 )
 
 func TestSendPasswordResetEmailHidesUnknownEmail(t *testing.T) {
@@ -110,7 +111,7 @@ func getStoredPassword(t *testing.T, email string) string {
 	t.Helper()
 
 	var stored userstore.User
-	if err := dbstore.DB.Where("email = ?", email).First(&stored).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "email"}, Value: email}).First(&stored).Error; err != nil {
 		t.Fatalf("load user %s: %v", email, err)
 	}
 	return stored.Password

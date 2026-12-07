@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func setupStoredMediaTestDB(t *testing.T) *dbstore.Handle {
@@ -120,8 +121,8 @@ func TestDeleteStoredMediaInRangeFiltersByType(t *testing.T) {
 	}
 
 	var imgCnt, vidCnt int64
-	db.Model(&StoredMedia{}).Where("media_type = ?", MediaTypeImage).Count(&imgCnt)
-	db.Model(&StoredMedia{}).Where("media_type = ?", MediaTypeVideo).Count(&vidCnt)
+	db.Model(&StoredMedia{}).Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: MediaTypeImage}).Count(&imgCnt)
+	db.Model(&StoredMedia{}).Where(clause.Eq{Column: clause.Column{Name: "media_type"}, Value: MediaTypeVideo}).Count(&vidCnt)
 	if imgCnt != 1 || vidCnt != 1 {
 		t.Fatalf("remaining rows: image=%d video=%d, want image=1 video=1", imgCnt, vidCnt)
 	}

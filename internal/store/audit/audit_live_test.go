@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // auditRange 是审计日志清理用例的时间区间。
@@ -57,7 +58,7 @@ func timeRange(start, end int64) []int64 {
 func remainingAuditTimes(t *testing.T) []int64 {
 	t.Helper()
 	var times []int64
-	require.NoError(t, dbstore.DB.Model(&auditstore.AuditLog{}).Order("created_at").Pluck("created_at", &times).Error)
+	require.NoError(t, dbstore.DB.Model(&auditstore.AuditLog{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).Pluck("created_at", &times).Error)
 	return times
 }
 

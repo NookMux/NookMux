@@ -10,6 +10,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/security"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
+	"gorm.io/gorm/clause"
 )
 
 // 两步验证码：TOTP 为 6 位数字，备用码为 8 位大写字母与数字。
@@ -54,7 +55,7 @@ func SeedTwoFA(t testing.TB, userID int, lockedUntil time.Time) {
 func ReleaseTwoFALock(t testing.TB, userID int) {
 	t.Helper()
 
-	if err := dbstore.DB.Model(&twofastore.TwoFA{}).Where("user_id = ?", userID).
+	if err := dbstore.DB.Model(&twofastore.TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).
 		Updates(map[string]any{"failed_attempts": 0, "locked_until": time.Now().Add(-time.Minute)}).Error; err != nil {
 		t.Fatalf("解除用户 %d 的锁定失败: %v", userID, err)
 	}
@@ -65,7 +66,7 @@ func CountEnabledTwoFA(t testing.TB, userID int) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Model(&twofastore.TwoFA{}).Where("user_id = ? AND is_enabled = ?", userID, true).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&twofastore.TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}, clause.Eq{Column: clause.Column{Name: "is_enabled"}, Value: true}).Count(&count).Error; err != nil {
 		t.Fatalf("统计用户 %d 的 2FA 设置失败: %v", userID, err)
 	}
 	return count

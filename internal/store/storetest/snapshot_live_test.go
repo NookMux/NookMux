@@ -43,6 +43,7 @@ import (
 	usedatastore "github.com/NookMux/NookMux/internal/store/usedata"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
+	"gorm.io/gorm/clause"
 )
 
 // recordBaselineEnv 打开基线录制模式：当前库的这个用例还没有基线文件时，把本次取到的语句写成基线。
@@ -171,7 +172,7 @@ func seedSnapshotChannels(t *testing.T, data *snapshotData) {
 			values["tag"] = channel.tag
 		}
 		storetest.InsertRows(t, dbstore.DB, &channelstore.Channel{}, []map[string]any{values})
-		data.channels[channel.name] = idOf(t, dbstore.DB, &channelstore.Channel{}, "name = ?", channel.name)
+		data.channels[channel.name] = idOf(t, dbstore.DB, &channelstore.Channel{}, "name", channel.name)
 
 		enabled := channel.status == common.ChannelStatusEnabled
 		for _, group := range strings.Split(channel.groups, ",") {
@@ -535,7 +536,7 @@ func seedSnapshotUser(t *testing.T, username string, role int) int {
 		"used_quota":    300,
 		"request_count": 12,
 	}})
-	return idOf(t, dbstore.DB, &userstore.User{}, "username = ?", username)
+	return idOf(t, dbstore.DB, &userstore.User{}, "username", username)
 }
 
 // queryUserById 用户与额度：按 id 取用户，不读取口令与访问令牌两列。
@@ -575,15 +576,16 @@ func queryUserQuota(t *testing.T, data *snapshotData) {
 	}
 }
 
-// idOf 返回 handle 上 model 所指的表里满足 condition 的那一行的主键；满足条件的不止一行或没有行时失败。
-func idOf(t *testing.T, handle *dbstore.Handle, model any, condition string, arg any) int {
+// idOf 返回 handle 上 model 所指的表里 column 列的值等于 value 的那一行的主键；满足条件的不止一行或没有行时失败。
+func idOf(t *testing.T, handle *dbstore.Handle, model any, column string, value any) int {
 	t.Helper()
 	var ids []int
-	if err := handle.Model(model).Where(condition, arg).Order("id").Pluck("id", &ids).Error; err != nil {
-		t.Fatalf("读取 %T 里满足 %q 的主键失败: %v", model, condition, err)
+	if err := handle.Model(model).Where(clause.Eq{Column: clause.Column{Name: column}, Value: value}).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("id", &ids).Error; err != nil {
+		t.Fatalf("读取 %T 里 %s 列的值为 %v 的主键失败: %v", model, column, value, err)
 	}
 	if len(ids) != 1 {
-		t.Fatalf("%T 里满足 %q 的主键 = %v, want 恰好一行", model, condition, ids)
+		t.Fatalf("%T 里 %s 列的值为 %v 的主键 = %v, want 恰好一行", model, column, value, ids)
 	}
 	return ids[0]
 }

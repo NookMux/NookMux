@@ -13,6 +13,7 @@ import (
 	twofastore "github.com/NookMux/NookMux/internal/store/twofa"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // enableTwoFA 以已登录用户 userID 的身份提交 code 启用 2FA。
@@ -68,7 +69,7 @@ func assertTwoFAEntryLeavesRemovedSettingsDeleted(t *testing.T, entry twoFAEntry
 	}
 	if entry.tag == "enable" {
 		// 启用 2FA 的入口面对尚未启用的设置
-		require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where("user_id = ?", userID).
+		require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).
 			Updates(map[string]any{"is_enabled": false}).Error, "把 2FA 设置写成未启用")
 	}
 	logs := testsupport.CaptureSysError(t)
@@ -76,7 +77,7 @@ func assertTwoFAEntryLeavesRemovedSettingsDeleted(t *testing.T, entry twoFAEntry
 	// 入口读到的瞬间设置还在，读完即被删除
 	removed := make(chan error, 1)
 	stop := testsupport.AfterRead(t, testsupport.NthReadOf(twoFATable, 1), func() {
-		removed <- dbstore.DB.Unscoped().Where("user_id = ?", userID).Delete(&twofastore.TwoFA{}).Error
+		removed <- dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Delete(&twofastore.TwoFA{}).Error
 	})
 	response := entry.call(t, userID, code.make(t))
 	stop()

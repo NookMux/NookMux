@@ -373,7 +373,7 @@ func DeletePerfMetricsBefore(cutoff int64, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	return dbstore.DB.Model(&PerfMetric{}).Where("bucket_start < ?", cutoff).DeleteInBatches(limit)
+	return dbstore.DB.Model(&PerfMetric{}).Where("? < ?", clause.Column{Name: "bucket_start"}, cutoff).DeleteInBatches(limit)
 }
 
 // BucketAgg 单个 (model × group × bucket) 聚合值，由数据库行与内存热桶合并而来。
@@ -390,9 +390,28 @@ type BucketAgg struct {
 	GenerationMs   int64
 }
 
-// bucketSumSelect 是逐桶聚合的选列，占位符处是 group 列：group 是保留字，经 clause.Column
-// 由方言引用。
-const bucketSumSelect = "model_name, ?, bucket_start, sum(request_count) as request_count, sum(success_count) as success_count, sum(total_latency_ms) as total_latency_ms, sum(total_frt_ms) as total_frt_ms, sum(frt_count) as frt_count, sum(output_tokens) as output_tokens, sum(generation_ms) as generation_ms"
+// perfSumColumns 是聚合时逐列求和的计数列，输出别名沿用列名。
+var perfSumColumns = []string{"request_count", "success_count", "total_latency_ms", "total_frt_ms", "frt_count", "output_tokens", "generation_ms"}
+
+// perfSumSelect 是把 perfSumColumns 各列求和的选列片段：每个计数列写成 sum(?) as ?，两个占位符依次是求和的列与
+// 沿用列名的输出别名，列名都经 ? 由 clause.Column 交给方言引用。各个占位符对应的列由 perfSumSelectVars 给出。
+const perfSumSelect = "sum(?) as ?, sum(?) as ?, sum(?) as ?, sum(?) as ?, sum(?) as ?, sum(?) as ?, sum(?) as ?"
+
+// perfBucketSelect 是逐桶聚合的选列：模型名、分组、桶起点，其后是 perfSumSelect。
+const perfBucketSelect = "?, ?, ?, " + perfSumSelect
+
+// perfModelSelect 是按模型聚合的选列：模型名，其后是 perfSumSelect。
+const perfModelSelect = "?, " + perfSumSelect
+
+// perfSumSelectVars 给出 perfSumSelect 各个占位符对应的列：每个计数列的列名与沿用列名的输出别名各一个，顺序与
+// perfSumColumns 一致。
+func perfSumSelectVars() []any {
+	vars := make([]any, 0, 2*len(perfSumColumns))
+	for _, name := range perfSumColumns {
+		vars = append(vars, clause.Column{Name: name}, clause.Column{Name: name})
+	}
+	return vars
+}
 
 // GetPerfMetricBuckets 查询单模型在窗口内、指定分组集合的逐桶聚合
 // （数据库行 + 内存热桶合并），按桶起点与分组名排序返回。
@@ -402,8 +421,11 @@ func GetPerfMetricBuckets(modelName string, groups []string, startTs, endTs int6
 	}
 	var rows []BucketAgg
 	err := dbstore.DB.Table("perf_metrics").
-		Clauses(clause.Select{Expression: clause.Expr{SQL: bucketSumSelect, Vars: []any{clause.Column{Name: "group"}}}}).
-		Where("model_name = ? AND bucket_start >= ? AND bucket_start <= ?", modelName, startTs, endTs).
+		Clauses(clause.Select{Expression: clause.Expr{
+			SQL:  perfBucketSelect,
+			Vars: append([]any{clause.Column{Name: "model_name"}, clause.Column{Name: "group"}, clause.Column{Name: "bucket_start"}}, perfSumSelectVars()...),
+		}}).
+		Where("? = ? AND ? >= ? AND ? <= ?", clause.Column{Name: "model_name"}, modelName, clause.Column{Name: "bucket_start"}, startTs, clause.Column{Name: "bucket_start"}, endTs).
 		Where(dbstore.Expr("? IN ?", clause.Column{Name: "group"}, groups)).
 		Group("model_name", clause.Column{Name: "group"}, "bucket_start").
 		Scan(&rows).Error
@@ -437,8 +459,11 @@ func GetAllPerfModelAggs(groups []string, startTs, endTs int64) ([]ModelAgg, err
 	}
 	var rows []ModelAgg
 	err := dbstore.DB.Table("perf_metrics").
-		Select("model_name, sum(request_count) as request_count, sum(success_count) as success_count, sum(total_latency_ms) as total_latency_ms, sum(total_frt_ms) as total_frt_ms, sum(frt_count) as frt_count, sum(output_tokens) as output_tokens, sum(generation_ms) as generation_ms").
-		Where("bucket_start >= ? AND bucket_start <= ?", startTs, endTs).
+		Clauses(clause.Select{Expression: clause.Expr{
+			SQL:  perfModelSelect,
+			Vars: append([]any{clause.Column{Name: "model_name"}}, perfSumSelectVars()...),
+		}}).
+		Where("? >= ? AND ? <= ?", clause.Column{Name: "bucket_start"}, startTs, clause.Column{Name: "bucket_start"}, endTs).
 		Where(dbstore.Expr("? IN ?", clause.Column{Name: "group"}, groups)).
 		Group("model_name").
 		Scan(&rows).Error

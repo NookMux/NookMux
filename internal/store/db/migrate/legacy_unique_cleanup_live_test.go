@@ -9,6 +9,7 @@ import (
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // legacyModelsUniqueConstraint 是存量实例 models.model_name 上的旧版唯一约束。
@@ -36,7 +37,7 @@ func TestLiveStartupStopsWhenLegacyUniqueCleanupFails(t *testing.T) {
 	}
 
 	// 存量实例：models.model_name 上带着旧版的唯一约束。
-	if err := handle.Exec("ALTER TABLE models ADD CONSTRAINT uni_models_model_name UNIQUE (model_name)").Error; err != nil {
+	if err := handle.Exec("ALTER TABLE ? ADD CONSTRAINT ? UNIQUE (?)", clause.Table{Name: "models"}, clause.Column{Name: legacyModelsUniqueConstraint}, clause.Column{Name: "model_name"}).Error; err != nil {
 		t.Fatalf("加旧版唯一约束失败: %v", err)
 	}
 	require.True(t, modelsLegacyUniqueConstraintExists(t), "用例前提：旧版唯一约束存在")

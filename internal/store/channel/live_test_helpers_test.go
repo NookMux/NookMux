@@ -17,6 +17,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // errReadFailed 是故障注入让读取失败时返回的错误。
@@ -168,7 +169,7 @@ func seedAbilityChannel(t *testing.T, row abilityChannelRow) int {
 		t.Fatalf("写入渠道 %s 失败: %v", row.name, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", row.name).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: row.name}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回渠道 %s 的主键失败: %v", row.name, err)
 	}
 	if len(ids) != 1 {

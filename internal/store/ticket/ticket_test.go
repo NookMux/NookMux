@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -69,7 +70,7 @@ func seedKeywordTickets(t *testing.T) map[string]int {
 		}})
 	}
 	var stored []*ticketstore.Ticket
-	require.NoError(t, dbstore.DB.Where("user_id = ?", keywordTicketUserId).Find(&stored).Error)
+	require.NoError(t, dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: keywordTicketUserId}).Find(&stored).Error)
 	ids := make(map[string]int, len(stored))
 	for _, ticket := range stored {
 		ids[ticket.Title] = ticket.Id

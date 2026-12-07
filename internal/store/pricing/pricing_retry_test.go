@@ -14,6 +14,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // pricingReloadFailureLog 是定价缓存重新加载失败时，系统错误日志里标明这件事的文字。
@@ -86,7 +87,7 @@ func readPricingCache() {
 func setPricingDescription(t *testing.T, description string) {
 	t.Helper()
 
-	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("model_name = ?", "meta-model").
+	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: "meta-model"}).
 		Update("description", description).Error; err != nil {
 		t.Fatalf("更新模型描述失败: %v", err)
 	}
@@ -192,7 +193,7 @@ func seedFirstEnabledAbility(t *testing.T) {
 		t.Fatalf("写入渠道失败: %v", err)
 	}
 	var channelID int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("id").Where("name = ?", "first-ability-channel").Row().Scan(&channelID); err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("id").Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: "first-ability-channel"}).Row().Scan(&channelID); err != nil {
 		t.Fatalf("读回渠道主键失败: %v", err)
 	}
 	if err := dbstore.DB.Model(&channelstore.Ability{}).Create(map[string]any{

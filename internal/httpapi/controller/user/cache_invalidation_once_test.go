@@ -15,6 +15,7 @@ import (
 	tokenstore "github.com/NookMux/NookMux/internal/store/token"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	goredis "github.com/go-redis/redis/v8"
+	"gorm.io/gorm/clause"
 )
 
 // cacheWrites 是会改写缓存键内容的 Redis 命令。
@@ -147,7 +148,7 @@ func assertCachesInvalidatedOnce(t *testing.T, userID int, request func(t *testi
 
 	// 用户被硬删除时令牌行随同一事务删除，提交之后没有令牌缓存要失效。
 	var remaining int64
-	if err := dbstore.DB.Model(&tokenstore.Token{}).Where("user_id = ?", userID).Count(&remaining).Error; err != nil {
+	if err := dbstore.DB.Model(&tokenstore.Token{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Count(&remaining).Error; err != nil {
 		t.Fatalf("统计用户 %d 的令牌失败: %v", userID, err)
 	}
 	tokenCache := "token:" + security.GenerateHMAC(tokenKey)

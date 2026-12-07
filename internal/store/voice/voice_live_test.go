@@ -14,6 +14,7 @@ import (
 	dbmigrate "github.com/NookMux/NookMux/internal/store/db/migrate"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
+	"gorm.io/gorm/clause"
 )
 
 // voiceDeleteBatchSize 是清理过期试听记录时每条语句删除的行数上限。
@@ -55,7 +56,7 @@ func remainingVoiceIds(t *testing.T) []string {
 	t.Helper()
 
 	var ids []string
-	if err := dbstore.DB.Model(&voicestore.Voice{}).Order("voice_id").Pluck("voice_id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&voicestore.Voice{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "voice_id"}}).Pluck("voice_id", &ids).Error; err != nil {
 		t.Fatalf("读取剩余音色失败: %v", err)
 	}
 	return ids

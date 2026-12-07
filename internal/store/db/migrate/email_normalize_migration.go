@@ -9,6 +9,7 @@ import (
 	frozenmodels "github.com/NookMux/NookMux/internal/store/db/migrate/frozenmodels"
 	dbschema "github.com/NookMux/NookMux/internal/store/db/schema"
 	"github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // emailNormalizeBackfillMarker 是旧版本程序写在主库 options 表里的一次性迁移标记，与数据版本 normalize_emails 对应：
@@ -82,8 +83,8 @@ func normalizeUserEmails(ctx dbschema.Context) (int64, error) {
 func pendingUserEmailChanges(handle *dbstore.Handle, lastID, high int) (changes []userEmailChange, maxID int, err error) {
 	rows, err := handle.Unscoped().Model(&frozenmodels.User{}).
 		Select("id", "email").
-		Where("id > ? AND id <= ?", lastID, high).
-		Order("id").
+		Where("? > ? AND ? <= ?", clause.Column{Name: "id"}, lastID, clause.Column{Name: "id"}, high).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 		Limit(emailNormalizeBatchSize).
 		Rows()
 	if err != nil {
@@ -116,7 +117,7 @@ func pendingUserEmailChanges(handle *dbstore.Handle, lastID, high int) (changes 
 func writeUserEmailChanges(handle *dbstore.Handle, changes []userEmailChange) error {
 	for _, change := range changes {
 		if err := handle.Unscoped().Model(&frozenmodels.User{}).
-			Where("id = ?", change.userID).
+			Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: change.userID}).
 			Update("email", change.email).Error; err != nil {
 			return err
 		}

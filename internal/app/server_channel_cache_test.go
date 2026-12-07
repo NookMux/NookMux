@@ -15,6 +15,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // warmModel 是渠道缓存预热用例里渠道提供的模型。
@@ -74,7 +75,7 @@ func seedEnabledChannel(t *testing.T, name string) int {
 		t.Fatalf("写入渠道 %s 失败: %v", name, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
 		t.Fatalf("读回渠道 %s 的主键: ids = %v, err = %v, want 恰好一个", name, ids, err)
 	}
 	return ids[0]
@@ -161,7 +162,7 @@ func assertWarmChannelCacheRebuildsAbilitiesAfterPanic(t *testing.T) {
 		t.Fatalf("缓存构建 panic 后预热渠道缓存: %v", err)
 	}
 	var abilities int64
-	if err := dbstore.DB.Model(&channelstore.Ability{}).Where("channel_id = ?", channelID).Count(&abilities).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Ability{}).Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: channelID}).Count(&abilities).Error; err != nil {
 		t.Fatalf("统计渠道 %d 的能力行失败: %v", channelID, err)
 	}
 	if abilities != 1 {

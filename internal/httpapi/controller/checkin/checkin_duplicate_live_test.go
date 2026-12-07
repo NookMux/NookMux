@@ -12,6 +12,7 @@ import (
 	dbmigrate "github.com/NookMux/NookMux/internal/store/db/migrate"
 	logstore "github.com/NookMux/NookMux/internal/store/log"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // bootCheckinControllerStore 清空当前库并走生产启动路径建出主库表与日志库表，日志库与主库同库；
@@ -51,7 +52,7 @@ func countCheckinRecords(t *testing.T, userID int) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Model(&checkinstore.Checkin{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&checkinstore.Checkin{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Count(&count).Error; err != nil {
 		t.Fatalf("统计用户 %d 的签到记录失败: %v", userID, err)
 	}
 	return count
@@ -62,7 +63,7 @@ func countCheckinUserLogs(t *testing.T, userID int) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
+	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).Count(&count).Error; err != nil {
 		t.Fatalf("统计用户 %d 的操作日志失败: %v", userID, err)
 	}
 	return count
@@ -89,7 +90,7 @@ func TestLiveDuplicateCheckinTellsAlreadyChecked(t *testing.T) {
 		t.Errorf("并发重复签到之后用户名下有 %d 条签到记录, want 只留下抢先写入的 1 条", count)
 	}
 	var quotas []int
-	if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", userID).Pluck("quota", &quotas).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Pluck("quota", &quotas).Error; err != nil {
 		t.Fatalf("读回用户 %d 的余额失败: %v", userID, err)
 	}
 	if len(quotas) != 1 || quotas[0] != 0 {

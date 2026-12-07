@@ -13,6 +13,7 @@ import (
 	"github.com/NookMux/NookMux/internal/i18n"
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 )
 
 // enabledModelsRequest 请求启用模型清单。
@@ -45,7 +46,7 @@ func seedAbilityOfModel(t *testing.T, name, model string, enabled bool) {
 		t.Fatalf("写入渠道 %s 失败: %v", name, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
 		t.Fatalf("读回渠道 %s 的主键: ids = %v, err = %v, want 恰好一个", name, ids, err)
 	}
 	if err := dbstore.DB.Model(&channelstore.Ability{}).Create(map[string]any{

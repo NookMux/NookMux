@@ -307,7 +307,7 @@ func TestLiveReconcileKeepsFreshStructure(t *testing.T) {
 	for i := range versions {
 		versions[i].LegacyOnly = false
 	}
-	if err := handle.Exec("DELETE FROM ? WHERE version = ?", clause.Table{Name: dbschema.MigrationsTable}, reconcileLegacyVersion).Error; err != nil {
+	if err := handle.Exec("DELETE FROM ? WHERE ? = ?", clause.Table{Name: dbschema.MigrationsTable}, clause.Column{Name: "version"}, reconcileLegacyVersion).Error; err != nil {
 		t.Fatalf("删除对账迁移的版本行失败: %v", err)
 	}
 	if err := runReconcile(t, reconcilePlan(t, versions), handle, installOptions); err != nil {
@@ -616,7 +616,7 @@ func readLegacyMarkers(t *testing.T, g *gorm.DB) []string {
 		return nil
 	}
 	var markers []string
-	if err := g.Raw("SELECT ? FROM options WHERE ? LIKE ?", clause.Column{Name: "key"}, clause.Column{Name: "key"}, "data_migration.%").Scan(&markers).Error; err != nil {
+	if err := g.Raw("SELECT ? FROM ? WHERE ? LIKE ?", clause.Column{Name: "key"}, clause.Table{Name: "options"}, clause.Column{Name: "key"}, "data_migration.%").Scan(&markers).Error; err != nil {
 		t.Fatalf("读取 options 表里的旧标记失败: %v", err)
 	}
 	slices.Sort(markers)

@@ -41,7 +41,7 @@ func IsVendorNameDuplicated(id int, name string) (bool, error) {
 		return false, nil
 	}
 	var cnt int64
-	err := dbstore.DB.Model(&Vendor{}).Where("name = ? AND id <> ?", name, id).Count(&cnt).Error
+	err := dbstore.DB.Model(&Vendor{}).Where("? = ? AND ? <> ?", clause.Column{Name: "name"}, name, clause.Column{Name: "id"}, id).Count(&cnt).Error
 	return cnt > 0, err
 }
 
@@ -49,7 +49,7 @@ func IsVendorNameDuplicated(id int, name string) (bool, error) {
 // 供应商不在库里或已软删除时不写入任何行。
 func (v *Vendor) Update() error {
 	v.UpdatedTime = common.GetTimestamp()
-	return dbstore.DB.Model(&Vendor{}).Where("id = ?", v.Id).
+	return dbstore.DB.Model(&Vendor{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: v.Id}).
 		Select("name", "description", "icon", "data_retention_days", "training_opt_out", "status", "updated_time").
 		Updates(v).Error
 }
@@ -79,7 +79,7 @@ func GetAllVendors(offset int, limit int) ([]*Vendor, error) {
 // GetVendorByName 按名称取出供应商，没有这个名称的供应商时返回 dbstore.ErrNotFound。
 func GetVendorByName(name string) (*Vendor, error) {
 	var v Vendor
-	if err := dbstore.DB.Where("name = ?", name).First(&v).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).First(&v).Error; err != nil {
 		return nil, err
 	}
 	return &v, nil
@@ -91,7 +91,7 @@ func GetVendorsByIDs(ids []int) ([]Vendor, error) {
 	var vendors []Vendor
 	for _, chunk := range lo.Chunk(ids, dbstore.MaxInListItems) {
 		var found []Vendor
-		if err := dbstore.DB.Where("id IN ?", chunk).Find(&found).Error; err != nil {
+		if err := dbstore.DB.Where("? IN ?", clause.Column{Name: "id"}, chunk).Find(&found).Error; err != nil {
 			return nil, err
 		}
 		vendors = append(vendors, found...)
@@ -111,14 +111,14 @@ func SearchVendors(keyword string, offset int, limit int) ([]*Vendor, int64, err
 	db := dbstore.DB.Model(&Vendor{})
 	if keyword != "" {
 		like := "%" + dbstore.EscapeLike(keyword) + "%"
-		db = db.Where("name LIKE ? ESCAPE '!'", like)
+		db = db.Where("? LIKE ? ESCAPE '!'", clause.Column{Name: "name"}, like)
 	}
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	var vendors []*Vendor
-	if err := db.Offset(offset).Limit(limit).Order("id DESC").Find(&vendors).Error; err != nil {
+	if err := db.Offset(offset).Limit(limit).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Find(&vendors).Error; err != nil {
 		return nil, 0, err
 	}
 	return vendors, total, nil

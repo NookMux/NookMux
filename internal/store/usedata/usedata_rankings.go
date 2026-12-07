@@ -31,10 +31,10 @@ func GetRankingQuotaTotals(startTime int64, endTime int64) ([]RankingQuotaTotal,
 	var rows []RankingQuotaTotal
 	query := dbstore.DB.Table("quota_data").
 		Select("model_name, sum(token_used) as total_tokens").
-		Where("model_name <> ''").
+		Where("? <> ''", clause.Column{Name: "model_name"}).
 		Group("model_name").
 		Having("sum(token_used) > 0").
-		Order("total_tokens DESC")
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "total_tokens"}, Desc: true})
 	query = applyRankingQuotaTimeRange(query, startTime, endTime)
 	err := query.Find(&rows).Error
 	return rows, err
@@ -51,12 +51,12 @@ func GetRankingQuotaBuckets(startTime int64, endTime int64, bucketSize int64, da
 	var buckets []RankingQuotaBucket
 	query := dbstore.DB.Table("quota_data").
 		Select("model_name, ? as bucket, sum(token_used) as tokens", bucket).
-		Where("model_name <> ''")
+		Where("? <> ''", clause.Column{Name: "model_name"})
 	query = applyRankingQuotaTimeRange(query, startTime, endTime)
 	if err := query.
 		Group("model_name", bucket).
 		Having("sum(token_used) > 0").
-		Order("bucket ASC").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "bucket"}}).
 		Find(&buckets).Error; err != nil {
 		return nil, err
 	}
@@ -79,10 +79,10 @@ func GetRankingPlatformTotals(startTime int64, endTime int64) ([]RankingPlatform
 	var rows []RankingPlatformTotal
 	query := dbstore.DB.Table("quota_data").
 		Select("platform, sum(token_used) as total_tokens").
-		Where("platform <> ''").
+		Where("? <> ''", clause.Column{Name: "platform"}).
 		Group("platform").
 		Having("sum(token_used) > 0").
-		Order("total_tokens DESC")
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "total_tokens"}, Desc: true})
 	query = applyRankingQuotaTimeRange(query, startTime, endTime)
 	err := query.Find(&rows).Error
 	return rows, err
@@ -98,12 +98,12 @@ func GetRankingPlatformBuckets(startTime int64, endTime int64, bucketSize int64,
 	var buckets []RankingPlatformBucket
 	query := dbstore.DB.Table("quota_data").
 		Select("platform, ? as bucket, sum(token_used) as tokens", bucket).
-		Where("platform <> ''")
+		Where("? <> ''", clause.Column{Name: "platform"})
 	query = applyRankingQuotaTimeRange(query, startTime, endTime)
 	if err := query.
 		Group("platform", bucket).
 		Having("sum(token_used) > 0").
-		Order("bucket ASC").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "bucket"}}).
 		Find(&buckets).Error; err != nil {
 		return nil, err
 	}

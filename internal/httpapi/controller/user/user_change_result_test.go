@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // auditChanges 返回描述为 description 的那一条审计日志记录的变更：before、after 各是变化字段在变更前、
@@ -23,7 +24,7 @@ func auditChanges(t *testing.T, description string) (before map[string]any, afte
 
 	require.Equal(t, int64(1), testsupport.CountAuditLogs(t, description), "描述为 %q 的审计日志条数", description)
 	var logs []auditstore.AuditLog
-	if err := dbstore.DB.Where("description = ?", description).Order("id").Find(&logs).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "description"}, Value: description}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&logs).Error; err != nil {
 		t.Fatalf("读取描述为 %q 的审计日志失败: %v", description, err)
 	}
 	if err := jsonx.Unmarshal([]byte(logs[0].BeforeData), &before); err != nil {

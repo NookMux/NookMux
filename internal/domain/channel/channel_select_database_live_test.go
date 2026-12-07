@@ -15,6 +15,7 @@ import (
 	dbmigrate "github.com/NookMux/NookMux/internal/store/db/migrate"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 )
 
 // seedPriorityProbeChannel 以 map 行写入 default 分组下提供 probeModel 的启用渠道及其能力，
@@ -37,7 +38,7 @@ func seedPriorityProbeChannel(t *testing.T, name string, priority int64) int {
 		t.Fatalf("写入渠道 %s 失败: %v", name, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil || len(ids) != 1 {
 		t.Fatalf("读回渠道 %s 的主键: ids = %v, err = %v, want 恰好一个", name, ids, err)
 	}
 	if err := dbstore.DB.Model(&channelstore.Ability{}).Create(map[string]any{

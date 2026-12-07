@@ -13,6 +13,7 @@ import (
 	ticketstore "github.com/NookMux/NookMux/internal/store/ticket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // rowLockWait 是判断「第二个调用被行锁挡住」的观察窗口：窗口内没有返回即视为被阻塞。
@@ -50,7 +51,7 @@ func TestLiveChangeTicketStatusBlocksSecondTransaction(t *testing.T) {
 		"updated_at": now,
 	}})
 	var created ticketstore.Ticket
-	require.NoError(t, dbstore.DB.Where("user_id = ?", 1).First(&created).Error)
+	require.NoError(t, dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: 1}).First(&created).Error)
 	ticketId := created.Id
 
 	// 第一个调用读出工单后停在回调里，直到测试放行：这段时间里它持有工单的行锁。
@@ -143,7 +144,7 @@ func TestLiveTicketWritesFollowFixedSequence(t *testing.T) {
 		"updated_at": createdAt,
 	}})
 	var created ticketstore.Ticket
-	require.NoError(t, dbstore.DB.Where("user_id = ?", 1).First(&created).Error)
+	require.NoError(t, dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: 1}).First(&created).Error)
 	ticketId := created.Id
 
 	loadTicket := func() ticketstore.Ticket {

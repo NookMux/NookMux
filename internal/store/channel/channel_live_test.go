@@ -12,6 +12,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/db/migrate"
 	"github.com/NookMux/NookMux/internal/store/storetest"
+	"gorm.io/gorm/clause"
 )
 
 // bootChannelTestStore 清空当前库并走生产启动路径建表，日志库与主库同库。
@@ -61,7 +62,7 @@ func seedChannels(t *testing.T, rows []channelRow) map[string]int {
 			t.Fatalf("写入渠道 %s 失败: %v", row.name, err)
 		}
 		var matched []int
-		if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", row.name).Pluck("id", &matched).Error; err != nil {
+		if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: row.name}).Pluck("id", &matched).Error; err != nil {
 			t.Fatalf("读回渠道 %s 的主键失败: %v", row.name, err)
 		}
 		if len(matched) != 1 {

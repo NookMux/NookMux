@@ -17,6 +17,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // passkeyUsersTable 是用户表名，故障注入按它识别语句。
@@ -26,7 +27,7 @@ const passkeyUsersTable = "users"
 func setUserStatus(t *testing.T, userID, status int) {
 	t.Helper()
 
-	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where("id = ?", userID).Update("status", status).Error, "写入用户状态")
+	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Update("status", status).Error, "写入用户状态")
 }
 
 // assertPasskeyNotLoggedIn 断言浏览器 b 的会话仍是未登录。refused 是刚被拒绝的那次登录收尾的响应，用在失败信息里。

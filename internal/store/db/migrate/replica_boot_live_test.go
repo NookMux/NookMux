@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件在真实库上验证从节点的启动核对（TestLiveInitDBAsSlaveVerifiesVersions 与
@@ -49,8 +50,10 @@ func insertAppliedVersionRow(t *testing.T, handle *gorm.DB, kind dialect.Kind, t
 		literal = strings.Replace(literal, "0", "FALSE", 1)
 		literal = strings.Replace(literal, "1", "TRUE", 1)
 	}
-	err := handle.Exec("INSERT INTO "+dbschema.MigrationsTable+
-		" (track, version, name, checksum, rollback_safe, applied_at, execution_ms) VALUES (?, ?, ?, ?, "+literal+", 0, 0)",
+	err := handle.Exec("INSERT INTO ? (?, ?, ?, ?, ?, ?, ?) VALUES (?, ?, ?, ?, "+literal+", 0, 0)",
+		clause.Table{Name: dbschema.MigrationsTable},
+		clause.Column{Name: "track"}, clause.Column{Name: "version"}, clause.Column{Name: "name"}, clause.Column{Name: "checksum"},
+		clause.Column{Name: "rollback_safe"}, clause.Column{Name: "applied_at"}, clause.Column{Name: "execution_ms"},
 		string(track), version, name, dbschema.ChecksumPlaceholder).Error
 	if err != nil {
 		t.Fatalf("往 %s 轨道写入多出的版本 %d（%s）失败: %v", track, version, name, err)
@@ -147,8 +150,9 @@ func TestLiveInitDBAsSlaveRejectsRenamedVersion(t *testing.T) {
 			target := storetest.Boot(t)
 			bootAsMaster(t)
 			handle := openBootHandle(t, target)
-			result := handle.Exec("UPDATE "+dbschema.MigrationsTable+" SET name = ? WHERE track = ? AND version = ?",
-				renamedVersionName, string(version.Track), version.Number)
+			result := handle.Exec("UPDATE ? SET ? = ? WHERE ? = ? AND ? = ?",
+				clause.Table{Name: dbschema.MigrationsTable}, clause.Column{Name: "name"}, renamedVersionName,
+				clause.Column{Name: "track"}, string(version.Track), clause.Column{Name: "version"}, version.Number)
 			if result.Error != nil || result.RowsAffected != 1 {
 				t.Fatalf("改写 %s 轨道版本 %d 的名称失败: %v（改动了 %d 行）", version.Track, version.Number, result.Error, result.RowsAffected)
 			}

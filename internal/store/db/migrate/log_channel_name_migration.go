@@ -44,7 +44,7 @@ func migrateLogChannelNames(ctx dbschema.Context) error {
 	}
 
 	var channels []channelNameRow
-	if err := mainDB.Table("channels").Select("id, name").Find(&channels).Error; err != nil {
+	if err := mainDB.Table("channels").Select("id", "name").Find(&channels).Error; err != nil {
 		return fmt.Errorf("backfillLogChannelNames: query channels failed: %w", err)
 	}
 	named := lo.Filter(channels, func(ch channelNameRow, _ int) bool { return ch.Name != "" })
@@ -55,7 +55,9 @@ func migrateLogChannelNames(ctx dbschema.Context) error {
 			return ctx.Batch(func(c dbschema.Context) error {
 				for _, chunk := range lo.Chunk(named, logChannelNameStatementChannels) {
 					result := c.DB().Model(&frozenmodels.Log{}).
-						Where("id > ? AND id <= ? AND (channel_name = '' OR channel_name IS NULL) AND channel_id IN ?", low, high, channelIDs(chunk)).
+						Where("? > ? AND ? <= ? AND (? = '' OR ? IS NULL) AND ? IN ?",
+							clause.Column{Name: "id"}, low, clause.Column{Name: "id"}, high,
+							clause.Column{Name: "channel_name"}, clause.Column{Name: "channel_name"}, clause.Column{Name: "channel_id"}, channelIDs(chunk)).
 						Update("channel_name", channelNameCase(chunk))
 					if result.Error != nil {
 						return fmt.Errorf("backfillLogChannelNames: update logs in id (%d, %d] for channel_id in [%d..%d] failed: %w",
@@ -84,11 +86,13 @@ func channelIDs(channels []channelNameRow) []int {
 	return ids
 }
 
-// channelNameCase 给出按渠道主键选择渠道名的 CASE 表达式：每个渠道一个 WHEN 子句，条件与取值都是绑定参数。
+// channelNameCase 给出按渠道主键选择渠道名的 CASE 表达式：渠道主键的列名经 ? 传入，每个渠道一个 WHEN 子句，
+// 条件与取值都是绑定参数。
 func channelNameCase(channels []channelNameRow) clause.Expr {
 	var text strings.Builder
-	vars := make([]any, 0, 2*len(channels))
-	text.WriteString("CASE channel_id")
+	vars := make([]any, 0, 2*len(channels)+1)
+	vars = append(vars, clause.Column{Name: "channel_id"})
+	text.WriteString("CASE ?")
 	for _, ch := range channels {
 		text.WriteString(" WHEN ? THEN ?")
 		vars = append(vars, ch.Id, ch.Name)

@@ -15,6 +15,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -132,7 +133,7 @@ func assertLegacyUserKept(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
 	var quotas []int
-	if err := handle.Table("users").Where("username = ?", legacyUsername).Pluck("quota", &quotas).Error; err != nil {
+	if err := handle.Table("users").Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: legacyUsername}).Pluck("quota", &quotas).Error; err != nil {
 		t.Fatalf("读回 users 失败: %v", err)
 	}
 	if len(quotas) != 1 || quotas[0] != 7 {
@@ -145,7 +146,7 @@ func assertLegacyQuotaDataRowKept(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
 	var tokenUsed []int
-	if err := handle.Table("quota_data").Where("model_name = ?", legacyModelName).Pluck("token_used", &tokenUsed).Error; err != nil {
+	if err := handle.Table("quota_data").Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: legacyModelName}).Pluck("token_used", &tokenUsed).Error; err != nil {
 		t.Fatalf("读回 quota_data 失败: %v", err)
 	}
 	if len(tokenUsed) != 1 || tokenUsed[0] != 42 {

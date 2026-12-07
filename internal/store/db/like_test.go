@@ -47,12 +47,12 @@ func TestContainsBindsEscapedPattern(t *testing.T) {
 }
 
 // TestExprUnwrapsHandleInVars Expr 的参数里的句柄换成它的 GORM 连接：作子查询时与 gorm.Expr 传入裸连接
-// 生成的语句相同。
+// 生成的语句相同；裸连接上的子查询把列名经 ? 传入，与句柄给普通名字加引号的写法对应。
 func TestExprUnwrapsHandleInVars(t *testing.T) {
 	for _, kind := range handleKinds {
 		session := openDryRun(t, kind).Session(&gorm.Session{DryRun: true})
 		handle := dbstore.NewHandle(session, kind)
-		bareSub := session.Table("dbstore_handle_rows").Select("id").Where("key = ?", "a")
+		bareSub := session.Table("dbstore_handle_rows").Select("?", clause.Column{Name: "id"}).Where("key = ?", "a")
 		handleSub := handle.Table("dbstore_handle_rows").Select("id").Where("key = ?", "a")
 
 		wantSQL, wantVars := buildStatement(t, session.Table("dbstore_handle_rows").Where(gorm.Expr("EXISTS (?)", bareSub)))

@@ -50,7 +50,7 @@ func GetTwoFAByUserId(userId int) (*TwoFA, error) {
 // getTwoFAByUserId 在 db 上按用户 ID 读取 2FA 设置：用户没有设置时返回 nil，查询出错时返回数据库错误。
 func getTwoFAByUserId(db *dbstore.Handle, userId int) (*TwoFA, error) {
 	var twoFA TwoFA
-	err := db.Where("user_id = ?", userId).First(&twoFA).Error
+	err := db.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).First(&twoFA).Error
 	if err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return nil, nil // 返回nil表示未设置2FA
@@ -77,10 +77,10 @@ func IsTwoFAEnabled(userId int) (bool, error) {
 // DeleteTwoFAByUserIdTx 在事务内硬删除用户的全部 2FA 数据（设置与备用码），
 // 供用户硬删除流程编排调用。
 func DeleteTwoFAByUserIdTx(tx *dbstore.Handle, userId int) error {
-	if err := tx.Unscoped().Where("user_id = ?", userId).Delete(&TwoFABackupCode{}).Error; err != nil {
+	if err := tx.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Delete(&TwoFABackupCode{}).Error; err != nil {
 		return err
 	}
-	return tx.Unscoped().Where("user_id = ?", userId).Delete(&TwoFA{}).Error
+	return tx.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Delete(&TwoFA{}).Error
 }
 
 // CreateTwoFA 创建2FA设置
@@ -117,7 +117,7 @@ func (t *TwoFA) Delete() error {
 
 // deleteTx 在 tx 内硬删除这条 2FA 设置与用户名下的全部备用码记录。
 func (t *TwoFA) deleteTx(tx *dbstore.Handle) error {
-	if err := tx.Unscoped().Where("user_id = ?", t.UserId).Delete(&TwoFABackupCode{}).Error; err != nil {
+	if err := tx.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: t.UserId}).Delete(&TwoFABackupCode{}).Error; err != nil {
 		return err
 	}
 	return tx.Unscoped().Delete(t).Error
@@ -148,7 +148,8 @@ func (t *TwoFA) IncrementFailedAttempts() error {
 			updates["locked_until"] = &lockUntil
 		}
 		result := dbstore.DB.Model(&TwoFA{}).
-			Where("id = ? AND failed_attempts = ? AND (locked_until IS NULL OR locked_until <= ?)", t.Id, t.FailedAttempts, time.Now()).
+			Where("? = ? AND ? = ? AND (? IS NULL OR ? <= ?)",
+				clause.Column{Name: "id"}, t.Id, clause.Column{Name: "failed_attempts"}, t.FailedAttempts, clause.Column{Name: "locked_until"}, clause.Column{Name: "locked_until"}, time.Now()).
 			Updates(updates)
 		if result.Error != nil {
 			return result.Error
@@ -212,7 +213,7 @@ func CreateBackupCodesAndBumpAuthVersion(userId int, codes []string) error {
 // 放进同一个事务：事务回滚时原有的备用码保持可用。
 func CreateBackupCodesTx(tx *dbstore.Handle, userId int, codes []string) error {
 	// 先删除现有的备用码
-	if err := tx.Where("user_id = ?", userId).Delete(&TwoFABackupCode{}).Error; err != nil {
+	if err := tx.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Delete(&TwoFABackupCode{}).Error; err != nil {
 		return err
 	}
 
@@ -248,7 +249,7 @@ func unusedBackupCodeID(userId int, code string) (int, error) {
 
 	// 查找未使用的备用码
 	var backupCodes []TwoFABackupCode
-	if err := dbstore.DB.Where("user_id = ? AND is_used = false", userId).Find(&backupCodes).Error; err != nil {
+	if err := dbstore.DB.Where("? = ? AND ? = false", clause.Column{Name: "user_id"}, userId, clause.Column{Name: "is_used"}).Find(&backupCodes).Error; err != nil {
 		return 0, err
 	}
 
@@ -268,7 +269,7 @@ func unusedBackupCodeID(userId int, code string) (int, error) {
 func consumeBackupCode(tx *dbstore.Handle, backupCodeId int) (bool, error) {
 	now := time.Now()
 	result := tx.Model(&TwoFABackupCode{}).
-		Where("id = ? AND is_used = ?", backupCodeId, false).
+		Where("? = ? AND ? = ?", clause.Column{Name: "id"}, backupCodeId, clause.Column{Name: "is_used"}, false).
 		Updates(map[string]interface{}{
 			"is_used": true,
 			"used_at": &now,
@@ -282,7 +283,7 @@ func consumeBackupCode(tx *dbstore.Handle, backupCodeId int) (bool, error) {
 // GetUnusedBackupCodeCount 获取未使用的备用码数量
 func GetUnusedBackupCodeCount(userId int) (int, error) {
 	var count int64
-	err := dbstore.DB.Model(&TwoFABackupCode{}).Where("user_id = ? AND is_used = false", userId).Count(&count).Error
+	err := dbstore.DB.Model(&TwoFABackupCode{}).Where("? = ? AND ? = false", clause.Column{Name: "user_id"}, userId, clause.Column{Name: "is_used"}).Count(&count).Error
 	return int(count), err
 }
 
@@ -335,7 +336,7 @@ func (t *TwoFA) notFound() error {
 // clientFoundRows 的 MySQL 连接）对新值与原值相同的更新也报 0。所以再按主键查一次，查不到才返回包裹
 // dbstore.ErrNotFound 的错误。
 func (t *TwoFA) updateColumns(tx *dbstore.Handle, columns map[string]interface{}) error {
-	result := tx.Model(&TwoFA{}).Where("id = ?", t.Id).Updates(columns)
+	result := tx.Model(&TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: t.Id}).Updates(columns)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -453,7 +454,7 @@ func GetTwoFAStats() (map[string]interface{}, error) {
 	}
 
 	// 启用2FA的用户数
-	if err := dbstore.DB.Model(&TwoFA{}).Where("is_enabled = true").Count(&enabledUsers).Error; err != nil {
+	if err := dbstore.DB.Model(&TwoFA{}).Where("? = true", clause.Column{Name: "is_enabled"}).Count(&enabledUsers).Error; err != nil {
 		return nil, err
 	}
 

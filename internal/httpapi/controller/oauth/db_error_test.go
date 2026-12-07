@@ -18,6 +18,7 @@ import (
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 )
 
 // mergeProvider 是按 GitHub 绑定列落库的测试服务商：返回的第三方账号尚未绑定，
@@ -154,7 +155,7 @@ func userIDByGitHubID(t *testing.T, githubID string) int {
 	t.Helper()
 
 	var ids []int
-	if err := dbstore.DB.Model(&userstore.User{}).Where("github_id = ?", githubID).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "github_id"}, Value: githubID}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回 GitHub 账号 %s 的用户主键失败: %v", githubID, err)
 	}
 	if len(ids) != 1 {
@@ -168,7 +169,7 @@ func countUsersByGitHubID(t *testing.T, githubID string) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Model(&userstore.User{}).Where("github_id = ?", githubID).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "github_id"}, Value: githubID}).Count(&count).Error; err != nil {
 		t.Fatalf("统计 GitHub 账号 %s 的用户失败: %v", githubID, err)
 	}
 	return count

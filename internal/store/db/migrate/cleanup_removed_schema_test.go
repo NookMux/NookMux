@@ -15,6 +15,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/user"
 	"github.com/NookMux/NookMux/internal/store/voice"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件与 cleanup_removed_schema_live_test.go 共用旧版本库的结构定义，并在 SQLite 上固定迁移的目标库里只有一张
@@ -299,7 +300,7 @@ func assertQuotaDataCacheColumnsDropped(t *testing.T, handle *gorm.DB) {
 		}
 	}
 	var tokenUsed []int
-	if err := handle.Table("quota_data").Where("model_name = ?", legacyModelName).Pluck("token_used", &tokenUsed).Error; err != nil {
+	if err := handle.Table("quota_data").Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: legacyModelName}).Pluck("token_used", &tokenUsed).Error; err != nil {
 		t.Fatalf("读回 quota_data 失败: %v", err)
 	}
 	if len(tokenUsed) != 1 || tokenUsed[0] != 42 {

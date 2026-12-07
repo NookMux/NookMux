@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // seedNamedRedemptions 逐条以 map 行写入一批兑换码，名称依次为 names，密钥是 32 位的序号、从 firstSeq 起
@@ -109,7 +110,7 @@ func storedRedemptionNames(t *testing.T) []string {
 	t.Helper()
 
 	var names []string
-	require.NoError(t, dbstore.DB.Model(&redemptionstore.Redemption{}).Order("id").Pluck("name", &names).Error, "读回全部兑换码的名称")
+	require.NoError(t, dbstore.DB.Model(&redemptionstore.Redemption{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Pluck("name", &names).Error, "读回全部兑换码的名称")
 	return names
 }
 

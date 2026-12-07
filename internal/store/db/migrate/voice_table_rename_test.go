@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/voice"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func setupRenameTestDB(t *testing.T) *gorm.DB {
@@ -31,19 +32,22 @@ func setupRenameTestDB(t *testing.T) *gorm.DB {
 
 func createLegacyMinimaxVoicesTable(t *testing.T, db *gorm.DB, rows int) {
 	t.Helper()
-	if err := db.Exec(`CREATE TABLE minimax_voices (
-		id integer PRIMARY KEY AUTOINCREMENT,
-		created_at bigint,
-		updated_at bigint,
-		type varchar(16) NOT NULL,
-		operator_id integer,
-		operator_kind varchar(16),
-		voice_id varchar(256) NOT NULL,
-		quota_cost bigint DEFAULT 0,
-		redirect_id varchar(256),
-		allowed numeric DEFAULT 0,
-		remark varchar(255)
-	)`).Error; err != nil {
+	if err := db.Exec(`CREATE TABLE ? (
+		? integer PRIMARY KEY AUTOINCREMENT,
+		? bigint,
+		? bigint,
+		? varchar(16) NOT NULL,
+		? integer,
+		? varchar(16),
+		? varchar(256) NOT NULL,
+		? bigint DEFAULT 0,
+		? varchar(256),
+		? numeric DEFAULT 0,
+		? varchar(255)
+	)`, clause.Table{Name: "minimax_voices"},
+		clause.Column{Name: "id"}, clause.Column{Name: "created_at"}, clause.Column{Name: "updated_at"}, clause.Column{Name: "type"},
+		clause.Column{Name: "operator_id"}, clause.Column{Name: "operator_kind"}, clause.Column{Name: "voice_id"},
+		clause.Column{Name: "quota_cost"}, clause.Column{Name: "redirect_id"}, clause.Column{Name: "allowed"}, clause.Column{Name: "remark"}).Error; err != nil {
 		t.Fatalf("create legacy table: %v", err)
 	}
 	for _, idx := range legacyMinimaxVoiceIndexes {
@@ -51,13 +55,14 @@ func createLegacyMinimaxVoicesTable(t *testing.T, db *gorm.DB, rows int) {
 		if idx == "uk_minimax_voice_id" {
 			unique = "UNIQUE "
 		}
-		if err := db.Exec(fmt.Sprintf("CREATE %sINDEX %s ON minimax_voices (%s)", unique, idx, legacyIndexColumn(idx))).Error; err != nil {
+		if err := db.Exec("CREATE "+unique+"INDEX ? ON ? (?)", clause.Column{Name: idx}, clause.Table{Name: "minimax_voices"}, clause.Column{Name: legacyIndexColumn(idx)}).Error; err != nil {
 			t.Fatalf("create legacy index %s: %v", idx, err)
 		}
 	}
 	for i := range rows {
-		if err := db.Exec(`INSERT INTO minimax_voices (voice_id, type, allowed, created_at, updated_at) VALUES (?, ?, 1, 1700000000, 1700000000)`,
-			fmt.Sprintf("voice-%d", i), voicestore.VoiceTypeCreated).Error; err != nil {
+		if err := db.Exec("INSERT INTO ? (?, ?, ?, ?, ?) VALUES (?, ?, 1, 1700000000, 1700000000)",
+			clause.Table{Name: "minimax_voices"}, clause.Column{Name: "voice_id"}, clause.Column{Name: "type"}, clause.Column{Name: "allowed"},
+			clause.Column{Name: "created_at"}, clause.Column{Name: "updated_at"}, fmt.Sprintf("voice-%d", i), voicestore.VoiceTypeCreated).Error; err != nil {
 			t.Fatalf("seed legacy row: %v", err)
 		}
 	}
@@ -143,8 +148,9 @@ func TestRenameLegacyMinimaxVoicesTable_MergesRowsWhenBothExist(t *testing.T) {
 			t.Fatalf("seed voices row %s: %v", vid, err)
 		}
 	}
-	if err := db.Exec(`INSERT INTO minimax_voices (voice_id, type, allowed, created_at, updated_at) VALUES (?, ?, 1, 1700000000, 1700000000)`,
-		"legacy-only", voicestore.VoiceTypeCreated).Error; err != nil {
+	if err := db.Exec("INSERT INTO ? (?, ?, ?, ?, ?) VALUES (?, ?, 1, 1700000000, 1700000000)",
+		clause.Table{Name: "minimax_voices"}, clause.Column{Name: "voice_id"}, clause.Column{Name: "type"}, clause.Column{Name: "allowed"},
+		clause.Column{Name: "created_at"}, clause.Column{Name: "updated_at"}, "legacy-only", voicestore.VoiceTypeCreated).Error; err != nil {
 		t.Fatalf("seed legacy-only row: %v", err)
 	}
 
@@ -162,7 +168,7 @@ func TestRenameLegacyMinimaxVoicesTable_MergesRowsWhenBothExist(t *testing.T) {
 		t.Fatalf("row count = %d, want 3 (duplicate skipped, legacy-only migrated)", cnt)
 	}
 	var migrated voicestore.Voice
-	if err := db.Where("voice_id = ?", "legacy-only").First(&migrated).Error; err != nil {
+	if err := db.Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: "legacy-only"}).First(&migrated).Error; err != nil {
 		t.Fatalf("legacy-only row should survive merge: %v", err)
 	}
 	if migrated.Id == 2 {
@@ -198,7 +204,7 @@ func TestRenameLegacyMinimaxVoicesTable_CleansResidualLegacyIndexesWithoutLegacy
 		t.Fatalf("AutoMigrate: %v", err)
 	}
 	// 模拟改名成功后 DropIndex 中途失败：旧表已不存在，voices 上残留旧名索引。
-	if err := db.Exec("CREATE INDEX idx_minimax_voice_type ON voices (type)").Error; err != nil {
+	if err := db.Exec("CREATE INDEX ? ON ? (?)", clause.Column{Name: "idx_minimax_voice_type"}, clause.Table{Name: "voices"}, clause.Column{Name: "type"}).Error; err != nil {
 		t.Fatalf("seed residual legacy index: %v", err)
 	}
 	if err := renameLegacyMinimaxVoicesTable(); err != nil {

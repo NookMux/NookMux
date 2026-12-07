@@ -11,6 +11,7 @@ import (
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // boundChannel 是一个启用的渠道：名称与类型。以 map 行写入，返回渠道主键。
@@ -35,7 +36,7 @@ func seedBoundChannel(t *testing.T, name string, channelType int) int {
 	}
 	// map 行不带主键：按名称读回自增主键。
 	var ids []int
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", name).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: name}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回渠道 %s 的主键失败: %v", name, err)
 	}
 	require.Len(t, ids, 1, "渠道 %s 的主键", name)

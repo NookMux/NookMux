@@ -120,7 +120,8 @@ func loadPerfBucket(t *testing.T, k bucketKey) BucketAgg {
 
 	var rows []BucketAgg
 	if err := dbstore.DB.Table(perfMetricsTable).
-		Where(dbstore.Expr("model_name = ? AND ? = ? AND bucket_start = ?", k.model, clause.Column{Name: "group"}, k.group, k.bucketStart)).
+		Where(dbstore.Expr("? = ? AND ? = ? AND ? = ?", clause.Column{Name: "model_name"}, k.model, clause.Column{Name: "group"}, k.group,
+			clause.Column{Name: "bucket_start"}, k.bucketStart)).
 		Find(&rows).Error; err != nil {
 		t.Fatalf("读回指标桶失败: %v", err)
 	}
@@ -185,8 +186,10 @@ func TestUpsertPerfMetricStartsNewRoundOutsideTransactionAfterInsertConflict(t *
 		armed = false
 		row := map[string]any{"model_name": k.model, "group": k.group, "bucket_start": k.bucketStart, "request_count": 1}
 		if err := tx.Session(&gorm.Session{NewDB: true}).Exec(
-			"INSERT INTO perf_metrics (model_name, ?, bucket_start, request_count) VALUES (?, ?, ?, ?)",
-			clause.Column{Name: "group"}, row["model_name"], row["group"], row["bucket_start"], row["request_count"],
+			"INSERT INTO ? (?, ?, ?, ?) VALUES (?, ?, ?, ?)",
+			clause.Table{Name: perfMetricsTable}, clause.Column{Name: "model_name"}, clause.Column{Name: "group"},
+			clause.Column{Name: "bucket_start"}, clause.Column{Name: "request_count"},
+			row["model_name"], row["group"], row["bucket_start"], row["request_count"],
 		).Error; err != nil {
 			_ = tx.AddError(err)
 		}

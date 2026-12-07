@@ -91,13 +91,19 @@ func bindMainHandleAsPostgreSQL() {
 	dbstore.DB = dbstore.NewHandle(dbstore.DB.DB, dialect.PostgreSQL)
 }
 
+// execStatement 是一条语句与它的参数。
+type execStatement struct {
+	sql  string
+	vars []any
+}
+
 // execStatements 依次执行不带回结果的语句。
-func execStatements(t *testing.T, handle *gorm.DB, statements ...string) {
+func execStatements(t *testing.T, handle *gorm.DB, statements ...execStatement) {
 	t.Helper()
 
 	for _, statement := range statements {
-		if err := handle.Exec(statement).Error; err != nil {
-			t.Fatalf("执行 %q 失败: %v", statement, err)
+		if err := handle.Exec(statement.sql, statement.vars...).Error; err != nil {
+			t.Fatalf("执行 %q 失败: %v", statement.sql, err)
 		}
 	}
 }
@@ -108,8 +114,14 @@ func attachColumnCatalog(t *testing.T, handle *gorm.DB) {
 	t.Helper()
 
 	execStatements(t, handle,
-		"ATTACH DATABASE ':memory:' AS information_schema",
-		"CREATE TABLE information_schema.columns (table_name text, column_name text, data_type text)",
+		execStatement{sql: "ATTACH DATABASE ':memory:' AS ?", vars: []any{clause.Table{Name: "information_schema"}}},
+		execStatement{
+			sql: "CREATE TABLE ? (?, ?, ?)",
+			vars: []any{
+				clause.Table{Name: "information_schema.columns"},
+				clause.Column{Name: "table_name"}, clause.Column{Name: "column_name"}, clause.Column{Name: "data_type"},
+			},
+		},
 	)
 }
 
@@ -118,7 +130,9 @@ func seedColumnCatalog(t *testing.T, handle *gorm.DB, tableName, columnName, dat
 	t.Helper()
 
 	if err := handle.Exec(
-		"INSERT INTO information_schema.columns (table_name, column_name, data_type) VALUES (?, ?, ?)",
+		"INSERT INTO ? (?, ?, ?) VALUES (?, ?, ?)",
+		clause.Table{Name: "information_schema.columns"},
+		clause.Column{Name: "table_name"}, clause.Column{Name: "column_name"}, clause.Column{Name: "data_type"},
 		tableName, columnName, dataType,
 	).Error; err != nil {
 		t.Fatalf("登记列 %s.%s 的类型失败: %v", tableName, columnName, err)
@@ -299,7 +313,10 @@ func TestColumnTypeMigrationsSkipMissingColumn(t *testing.T) {
 // 带着表名、列名与数据库原因的错误，不输出 SysError。
 func TestAlterChannelColumnToTextIfJSONReturnsAlterError(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
-	execStatements(t, handle, "CREATE TABLE channels (id integer primary key, setting text)")
+	execStatements(t, handle, execStatement{
+		sql:  "CREATE TABLE ? (? integer PRIMARY KEY, ? text)",
+		vars: []any{clause.Table{Name: "channels"}, clause.Column{Name: "id"}, clause.Column{Name: "setting"}},
+	})
 	attachColumnCatalog(t, handle)
 	seedColumnCatalog(t, handle, "channels", "setting", "json")
 	errorLog := captureMigrateSysError(t)
@@ -316,11 +333,14 @@ func TestAlterChannelColumnToTextIfJSONReturnsAlterError(t *testing.T) {
 // 写法不论）时都发出改列类型的 ALTER：PostgreSQL 系的 information_schema 对 jsonb 报出的
 // data_type 就是 jsonb，金仓把 json 也存成 jsonb。
 func TestAlterChannelColumnToTextIfJSONConvertsEveryJSONType(t *testing.T) {
-	const alter = "ALTER TABLE channels ALTER COLUMN setting TYPE text USING setting::text"
+	const alter = "ALTER TABLE `channels` ALTER COLUMN `setting` TYPE text USING `setting`::text"
 	for _, dataType := range []string{"json", "jsonb", "JSONB"} {
 		t.Run(dataType, func(t *testing.T) {
 			handle := openStartupFailureTestDB(t, false)
-			execStatements(t, handle, "CREATE TABLE channels (id integer primary key, setting text)")
+			execStatements(t, handle, execStatement{
+				sql:  "CREATE TABLE ? (? integer PRIMARY KEY, ? text)",
+				vars: []any{clause.Table{Name: "channels"}, clause.Column{Name: "id"}, clause.Column{Name: "setting"}},
+			})
 			attachColumnCatalog(t, handle)
 			seedColumnCatalog(t, handle, "channels", "setting", dataType)
 			statements := recordRawStatements(t, handle)
@@ -341,7 +361,10 @@ func TestAlterChannelColumnToTextIfJSONConvertsEveryJSONType(t *testing.T) {
 // 错、不发出任何语句。
 func TestAlterChannelColumnToTextIfJSONLeavesTextColumn(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
-	execStatements(t, handle, "CREATE TABLE channels (id integer primary key, setting text)")
+	execStatements(t, handle, execStatement{
+		sql:  "CREATE TABLE ? (? integer PRIMARY KEY, ? text)",
+		vars: []any{clause.Table{Name: "channels"}, clause.Column{Name: "id"}, clause.Column{Name: "setting"}},
+	})
 	attachColumnCatalog(t, handle)
 	seedColumnCatalog(t, handle, "channels", "setting", "text")
 	statements := recordRawStatements(t, handle)
@@ -373,7 +396,10 @@ func TestAlterChannelColumnToTextIfJSONReturnsUserDefinedProbeError(t *testing.T
 // 返回带着列名与数据库原因的错误，不输出 SysError。
 func TestAlterLegacyTokenModelLimitsToTextReturnsAlterError(t *testing.T) {
 	handle := openStartupFailureTestDB(t, false)
-	execStatements(t, handle, "CREATE TABLE tokens (id integer primary key, model_limits text)")
+	execStatements(t, handle, execStatement{
+		sql:  "CREATE TABLE ? (? integer PRIMARY KEY, ? text)",
+		vars: []any{clause.Table{Name: "tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "model_limits"}},
+	})
 	attachColumnCatalog(t, handle)
 	seedColumnCatalog(t, handle, "tokens", "model_limits", "character varying")
 	bindMainHandleAsPostgreSQL()
@@ -586,7 +612,7 @@ func userStringColumnOf(t *testing.T, handle *gorm.DB, username, column string) 
 	t.Helper()
 
 	rows, err := handle.Unscoped().Model(&userstore.User{}).Select(column).
-		Where("username = ?", username).Rows()
+		Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Rows()
 	if err != nil {
 		t.Fatalf("读回用户 %s 的 %s 失败: %v", username, column, err)
 	}
@@ -606,7 +632,7 @@ func channelSettingsOf(t *testing.T, handle *gorm.DB) string {
 	t.Helper()
 
 	var settings []string
-	if err := handle.Model(&channelstore.Channel{}).Where("name = ?", startupChannelName).
+	if err := handle.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: startupChannelName}).
 		Pluck("settings", &settings).Error; err != nil {
 		t.Fatalf("读回渠道 %s 的设置失败: %v", startupChannelName, err)
 	}
@@ -757,13 +783,13 @@ func failRawStatements(t *testing.T, handle *gorm.DB, injected error, match func
 }
 
 // rejectColumnAlter 让改 table 列类型的 ALTER TABLE ... ALTER COLUMN 语句都带着 injected 失败，返回
-// 解除注入的函数。
+// 解除注入的函数。语句里的表名与列名由方言引用，按去掉引用符的写法匹配。
 func rejectColumnAlter(t *testing.T, handle *gorm.DB, table string, injected error) func() {
 	t.Helper()
 
 	fragment := "ALTER TABLE " + table + " ALTER COLUMN"
 	return failRawStatements(t, handle, injected, func(sql string) bool {
-		return strings.Contains(sql, fragment)
+		return strings.Contains(strings.ReplaceAll(sql, `"`, ""), fragment)
 	})
 }
 

@@ -6,6 +6,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 )
 
 // TestLiveInitChannelCacheReturnsReadErrorAndKeepsCache 渠道缓存重建时读取渠道或渠道能力失败，
@@ -78,7 +79,7 @@ func TestLiveFixAbilityRefreshesCacheWithoutChannels(t *testing.T) {
 	if err := channelstore.InitChannelCache(); err != nil {
 		t.Fatalf("重建渠道缓存失败: %v", err)
 	}
-	if err := dbstore.DB.Where("id = ?", removed).Delete(&channelstore.Channel{}).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: removed}).Delete(&channelstore.Channel{}).Error; err != nil {
 		t.Fatalf("删除渠道 %d 失败: %v", removed, err)
 	}
 

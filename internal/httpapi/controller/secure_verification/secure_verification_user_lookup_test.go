@@ -13,6 +13,7 @@ import (
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // usersTable 是用户表名，故障注入按它识别语句。
@@ -37,7 +38,7 @@ func assertUniversalVerifySeparatesUserLookupFailureFromMissingUser(t *testing.T
 	logtest.AssertSysErrorContains(t, logs, testsupport.FaultError.Error())
 
 	missingID := testsupport.SeedUser(t, "verify-user-missing", nil)
-	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where("id = ?", missingID).Update("deleted_at", time.Now()).Error, "软删除用户")
+	require.NoError(t, dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: missingID}).Update("deleted_at", time.Now()).Error, "软删除用户")
 	logs.Reset()
 	missing := callWithSession(t, missingID, http.MethodPost, "/verify", body, secureverificationcontroller.UniversalVerify)
 	testsupport.AssertAPIFailure(t, missing, i18n.MsgPasskeyUserInfoFailed)

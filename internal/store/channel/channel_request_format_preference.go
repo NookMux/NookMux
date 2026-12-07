@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
 	"github.com/samber/lo"
+	"gorm.io/gorm/clause"
 )
 
 func preferChannelsByRequestFormat(channels []*Channel, preferredAPIType int, relayFormat relayconstant.RelayFormat) []*Channel {
@@ -40,7 +41,7 @@ func preferAbilitiesByRequestFormat(abilities []Ability, preferredAPIType int, r
 	for _, chunk := range lo.Chunk(channelIDs, dbstore.MaxInListItems) {
 		// 每一段读进自己的切片：查询会把传入的切片重置成这一次的结果
 		var loaded []Channel
-		if err := dbstore.DB.Select("id, type, setting").Where("id IN ?", chunk).Find(&loaded).Error; err != nil {
+		if err := dbstore.DB.Select("id", "type", "setting").Where("? IN ?", clause.Column{Name: "id"}, chunk).Find(&loaded).Error; err != nil {
 			common.SysError(fmt.Sprintf("failed to load channels %v for request format preference: %v", channelIDs, err))
 			return abilities
 		}

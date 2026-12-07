@@ -15,6 +15,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 
 	"github.com/NookMux/NookMux/internal/i18n"
@@ -134,11 +135,24 @@ func insertCopyExactRows[M any](t *testing.T, db *gorm.DB, rows ...map[string]an
 	}
 }
 
-// readCopyExactRows 按 order 读出一张表的全部行（含软删行），取值是驱动返回的原始值。
-func readCopyExactRows(t *testing.T, db *gorm.DB, table, order string) []map[string]any {
+// ascending 给出按这几个列名升序的排序项，每个列名一项。
+func ascending(names ...string) []clause.OrderByColumn {
+	items := make([]clause.OrderByColumn, 0, len(names))
+	for _, name := range names {
+		items = append(items, clause.OrderByColumn{Column: clause.Column{Name: name}})
+	}
+	return items
+}
+
+// readCopyExactRows 按 order 的排序项读出一张表的全部行（含软删行），取值是驱动返回的原始值。
+func readCopyExactRows(t *testing.T, db *gorm.DB, table string, order []clause.OrderByColumn) []map[string]any {
 	t.Helper()
+	query := db.Table(table).Unscoped()
+	for _, item := range order {
+		query = query.Order(item)
+	}
 	var rows []map[string]any
-	if err := db.Table(table).Unscoped().Order(order).Find(&rows).Error; err != nil {
+	if err := query.Find(&rows).Error; err != nil {
 		t.Fatalf("读出 %s 失败: %v", table, err)
 	}
 	return rows
@@ -199,7 +213,7 @@ func TestCopyTableKeepsNullZeroAndDefaultValues(t *testing.T) {
 		// 指针列指向空串。
 		map[string]any{"id": 4, "tag": ""},
 	)
-	want := readCopyExactRows(t, src, "copy_exact_test_rows", "id")
+	want := readCopyExactRows(t, src, "copy_exact_test_rows", ascending("id"))
 
 	copied, total, err := copyTable[copyExactTestRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil)
 	if err != nil {
@@ -208,7 +222,7 @@ func TestCopyTableKeepsNullZeroAndDefaultValues(t *testing.T) {
 	if copied != 4 || total != 4 {
 		t.Errorf("copied=%d total=%d, want 4 4", copied, total)
 	}
-	assertCopyExactEqual(t, "copy_exact_test_rows", want, readCopyExactRows(t, dst, "copy_exact_test_rows", "id"))
+	assertCopyExactEqual(t, "copy_exact_test_rows", want, readCopyExactRows(t, dst, "copy_exact_test_rows", ascending("id")))
 }
 
 // TestCopyTableSerializerColumnFollowsModelValues 序列化列按模型读出的值写入：源库里的
@@ -228,7 +242,7 @@ func TestCopyTableSerializerColumnFollowsModelValues(t *testing.T) {
 		t.Fatalf("copyTable: %v", err)
 	}
 	want := []any{nil, nil, nil, "[]", `["a","b"]`}
-	got := readCopyExactRows(t, dst, "copy_exact_test_rows", "id")
+	got := readCopyExactRows(t, dst, "copy_exact_test_rows", ascending("id"))
 	for i, value := range want {
 		if !reflect.DeepEqual(got[i]["notes"], value) {
 			t.Errorf("第 %d 行列 notes：目标库为 %s，want %s", i+1, showCopyValue(got[i]["notes"]), showCopyValue(value))
@@ -248,7 +262,7 @@ func TestCopyTableCompositePrimaryKeyAcrossBatches(t *testing.T) {
 		// 与第 2 行主键前两列相同、第三列数值更大：翻页条件按数值比较。
 		map[string]any{"group": "g", "model": "m", "channel_id": 10, "enable": true},
 	)
-	const order = "`group`,`model`,`channel_id`"
+	order := ascending("group", "model", "channel_id")
 	want := readCopyExactRows(t, src, "copy_exact_composite_rows", order)
 
 	copied, total, err := copyTable[copyExactCompositeRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil)
@@ -272,7 +286,7 @@ func TestCopyTableKeepsNullAndEmptyStringInUniqueColumn(t *testing.T) {
 		map[string]any{"id": 3, "code": "c", "name": "c"},
 		map[string]any{"id": 4, "name": "null-too"},
 	)
-	want := readCopyExactRows(t, src, "copy_exact_unique_rows", "id")
+	want := readCopyExactRows(t, src, "copy_exact_unique_rows", ascending("id"))
 
 	copied, total, err := copyTable[copyExactUniqueRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil)
 	if err != nil {
@@ -281,7 +295,7 @@ func TestCopyTableKeepsNullAndEmptyStringInUniqueColumn(t *testing.T) {
 	if copied != 4 || total != 4 {
 		t.Errorf("copied=%d total=%d, want 4 4", copied, total)
 	}
-	assertCopyExactEqual(t, "copy_exact_unique_rows", want, readCopyExactRows(t, dst, "copy_exact_unique_rows", "id"))
+	assertCopyExactEqual(t, "copy_exact_unique_rows", want, readCopyExactRows(t, dst, "copy_exact_unique_rows", ascending("id")))
 }
 
 // TestCopyTableKeepsEmptyBlobAndNull 源表字节串列里的空字节串与 NULL 拷贝后各保持原值：
@@ -293,12 +307,12 @@ func TestCopyTableKeepsEmptyBlobAndNull(t *testing.T) {
 		map[string]any{"id": 2, "data": []byte{0, 1, 0}, "thumb": []byte{}},
 		map[string]any{"id": 3, "data": []byte{0, 0}, "thumb": []byte{5}},
 	)
-	want := readCopyExactRows(t, src, "copy_exact_blob_rows", "id")
+	want := readCopyExactRows(t, src, "copy_exact_blob_rows", ascending("id"))
 
 	if _, _, err := copyTable[copyExactBlobRow](context.Background(), copyTestHandle(src), copyTestHandle(dst), copyTableOptions{BatchSize: 2}, nil); err != nil {
 		t.Fatalf("copyTable: %v", err)
 	}
-	assertCopyExactEqual(t, "copy_exact_blob_rows", want, readCopyExactRows(t, dst, "copy_exact_blob_rows", "id"))
+	assertCopyExactEqual(t, "copy_exact_blob_rows", want, readCopyExactRows(t, dst, "copy_exact_blob_rows", ascending("id")))
 }
 
 // TestCopyBatchWritesEmptyBlobReadAsZero 金仓驱动把源库里的空字节串也读成零值。掩码位
@@ -331,7 +345,7 @@ func TestCopyBatchWritesEmptyBlobReadAsZero(t *testing.T) {
 	if err := copyBatch(context.Background(), copyTestHandle(dst), stmt.Schema, probe, rows, 100); err != nil {
 		t.Fatalf("copyBatch: %v", err)
 	}
-	got := readCopyExactRows(t, dst, "copy_exact_blob_rows", "id")
+	got := readCopyExactRows(t, dst, "copy_exact_blob_rows", ascending("id"))
 	if len(got) != 2 {
 		t.Fatalf("目标库 %d 行, want 2", len(got))
 	}
@@ -364,7 +378,7 @@ func TestCopyTableFailsWhenRowCountDiffers(t *testing.T) {
 		// 拷贝结束后目标库少了一行软删行，模拟两边行数不一致。
 		if !removed && done == total {
 			removed = true
-			if err := dst.Exec("DELETE FROM copy_exact_test_rows WHERE id = 2").Error; err != nil {
+			if err := dst.Exec("DELETE FROM ? WHERE ? = 2", clause.Table{Name: "copy_exact_test_rows"}, clause.Column{Name: "id"}).Error; err != nil {
 				t.Fatalf("删除目标库的行失败: %v", err)
 			}
 		}
@@ -414,7 +428,7 @@ func TestCopyTableClearDstOnEmptySource(t *testing.T) {
 	if copied != 0 || total != 0 {
 		t.Errorf("copied=%d total=%d, want 0 0", copied, total)
 	}
-	assertCopyExactEqual(t, "copy_exact_test_rows", nil, readCopyExactRows(t, dst, "copy_exact_test_rows", "id"))
+	assertCopyExactEqual(t, "copy_exact_test_rows", nil, readCopyExactRows(t, dst, "copy_exact_test_rows", ascending("id")))
 }
 
 // TestCopyInsertChunk 一条 INSERT 的行数同时受批大小、目标库方言的单条插入行数上限与绑定参数个数上限约束：

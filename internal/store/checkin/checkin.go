@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/infra/runtime"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -42,9 +43,9 @@ func (Checkin) TableName() string {
 // GetUserCheckinRecords 获取用户在指定日期范围内的签到记录
 func GetUserCheckinRecords(userId int, startDate, endDate string) ([]Checkin, error) {
 	var records []Checkin
-	err := dbstore.DB.Where("user_id = ? AND checkin_date >= ? AND checkin_date <= ?",
-		userId, startDate, endDate).
-		Order("checkin_date DESC").
+	err := dbstore.DB.Where("? = ? AND ? >= ? AND ? <= ?",
+		clause.Column{Name: "user_id"}, userId, clause.Column{Name: "checkin_date"}, startDate, clause.Column{Name: "checkin_date"}, endDate).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "checkin_date"}, Desc: true}).
 		Find(&records).Error
 	return records, err
 }
@@ -54,7 +55,7 @@ func HasCheckedInToday(userId int) (bool, error) {
 	today := time.Now().Format("2006-01-02")
 	var count int64
 	err := dbstore.DB.Model(&Checkin{}).
-		Where("user_id = ? AND checkin_date = ?", userId, today).
+		Where("? = ? AND ? = ?", clause.Column{Name: "user_id"}, userId, clause.Column{Name: "checkin_date"}, today).
 		Count(&count).Error
 	return count > 0, err
 }
@@ -102,8 +103,8 @@ func UserCheckin(userId int) (*Checkin, error) {
 		}
 
 		// 步骤2: 在事务中增加用户额度
-		if err := tx.Model(&userstore.User{}).Where("id = ?", userId).
-			Update("quota", dbstore.Expr("quota + ?", quotaAwarded)).Error; err != nil {
+		if err := tx.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).
+			Update("quota", dbstore.Expr("? + ?", clause.Column{Name: "quota"}, quotaAwarded)).Error; err != nil {
 			return fmt.Errorf("%w: %w", ErrCheckinUpdateQuotaFailed, err)
 		}
 
@@ -153,11 +154,11 @@ func GetUserCheckinStats(userId int, month string) (map[string]interface{}, erro
 
 	// 获取用户所有时间的签到统计
 	var totalCheckins int64
-	if err := dbstore.DB.Model(&Checkin{}).Where("user_id = ?", userId).Count(&totalCheckins).Error; err != nil {
+	if err := dbstore.DB.Model(&Checkin{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Count(&totalCheckins).Error; err != nil {
 		return nil, err
 	}
 	var totalQuota int64
-	if err := dbstore.DB.Model(&Checkin{}).Where("user_id = ?", userId).Select("COALESCE(SUM(quota_awarded), 0)").Scan(&totalQuota).Error; err != nil {
+	if err := dbstore.DB.Model(&Checkin{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}).Select("COALESCE(SUM(?), 0)", clause.Column{Name: "quota_awarded"}).Scan(&totalQuota).Error; err != nil {
 		return nil, err
 	}
 

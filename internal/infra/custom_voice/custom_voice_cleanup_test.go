@@ -18,6 +18,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	voicestore "github.com/NookMux/NookMux/internal/store/voice"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 )
 
 // expiredCustomVoicePreview 是一条超过试听保留时长的「试听中」音色记录：清理过期试听记录时要
@@ -92,7 +93,7 @@ func countExpiredCustomVoicePreviews(t *testing.T) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Model(&voicestore.Voice{}).Where("voice_id = ?", expiredCustomVoicePreview).
+	if err := dbstore.DB.Model(&voicestore.Voice{}).Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: expiredCustomVoicePreview}).
 		Count(&count).Error; err != nil {
 		t.Fatalf("统计过期的试听音色记录失败: %v", err)
 	}

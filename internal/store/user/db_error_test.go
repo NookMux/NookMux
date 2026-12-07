@@ -11,6 +11,7 @@ import (
 	"github.com/NookMux/NookMux/internal/httpapi/controller/testsupport"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // openUserErrorStore 用 SQLite 准备本文件断言用到的表。
@@ -43,7 +44,7 @@ func seedDeletedUser(t *testing.T, username string, overrides map[string]any) in
 		t.Fatalf("写入已软删除的用户 %s 失败: %v", username, err)
 	}
 	var ids []int
-	if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where("username = ?", username).Pluck("id", &ids).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "username"}, Value: username}).Pluck("id", &ids).Error; err != nil {
 		t.Fatalf("读回用户 %s 的主键失败: %v", username, err)
 	}
 	if len(ids) != 1 {

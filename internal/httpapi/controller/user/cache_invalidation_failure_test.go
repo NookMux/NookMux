@@ -26,6 +26,7 @@ import (
 	"github.com/gin-gonic/gin"
 	goredis "github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
+	"gorm.io/gorm/clause"
 )
 
 // cacheInvalidationSite 是入口里失效用户缓存与令牌缓存的一处调用点。
@@ -350,7 +351,7 @@ func assertUserRowCount(t *testing.T, userID int, want int64, message string) {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where("id = ?", userID).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Count(&count).Error; err != nil {
 		t.Fatalf("统计用户 %d 的行数失败: %v", userID, err)
 	}
 	assert.Equal(t, want, count, message)

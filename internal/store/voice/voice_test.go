@@ -6,6 +6,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strings"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ func TestDeleteExpiredVoicePreviews_DeletesOnlyExpiredPreviews(t *testing.T) {
 
 	// 验证过期试听已被删除。
 	var cnt int64
-	if err := dbstore.DB.Model(&Voice{}).Where("voice_id = ?", "expired-preview-1").Count(&cnt).Error; err != nil {
+	if err := dbstore.DB.Model(&Voice{}).Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: "expired-preview-1"}).Count(&cnt).Error; err != nil {
 		t.Fatalf("count expired preview: %v", err)
 	}
 	if cnt != 0 {
@@ -80,13 +81,13 @@ func TestDeleteExpiredVoicePreviews_DeletesOnlyExpiredPreviews(t *testing.T) {
 
 	// 验证近期试听保留。
 	var gotRecent Voice
-	if err := dbstore.DB.Where("voice_id = ?", recent.VoiceId).First(&gotRecent).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: recent.VoiceId}).First(&gotRecent).Error; err != nil {
 		t.Fatalf("recent preview should remain: %v", err)
 	}
 
 	// 验证旧的 created 保留。
 	var gotCreated Voice
-	if err := dbstore.DB.Where("voice_id = ?", createdOld.VoiceId).First(&gotCreated).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: createdOld.VoiceId}).First(&gotCreated).Error; err != nil {
 		t.Fatalf("old created should remain: %v", err)
 	}
 }
@@ -108,7 +109,7 @@ func TestDeleteExpiredVoicePreviews_BoundaryKeepsExactlyCutoffAge(t *testing.T) 
 	}
 
 	var cnt int64
-	if err := dbstore.DB.Model(&Voice{}).Where("voice_id = ?", "boundary-preview").Count(&cnt).Error; err != nil {
+	if err := dbstore.DB.Model(&Voice{}).Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: "boundary-preview"}).Count(&cnt).Error; err != nil {
 		t.Fatalf("count boundary preview: %v", err)
 	}
 	if cnt != 1 {
@@ -170,7 +171,7 @@ func TestConfirmVoice_AtomicTransitionAndActivation(t *testing.T) {
 	}
 
 	var got Voice
-	if err := dbstore.DB.Where("voice_id = ?", voice.VoiceId).First(&got).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: voice.VoiceId}).First(&got).Error; err != nil {
 		t.Fatalf("query voice after confirm: %v", err)
 	}
 	if got.Type != VoiceTypeCreated {
@@ -210,7 +211,7 @@ func TestConfirmVoice_OperatorMismatch(t *testing.T) {
 	}
 
 	var got Voice
-	if err := dbstore.DB.Where("voice_id = ?", voice.VoiceId).First(&got).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: voice.VoiceId}).First(&got).Error; err != nil {
 		t.Fatalf("query voice: %v", err)
 	}
 	if got.Type != VoiceTypePreview {

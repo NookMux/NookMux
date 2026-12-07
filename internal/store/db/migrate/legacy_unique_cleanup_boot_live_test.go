@@ -92,7 +92,7 @@ func assertLegacyUniqueIndexesRemovedOnBootDB(t *testing.T, handle *gorm.DB, exp
 	}
 
 	var count int64
-	if err := handle.Model(&passkeystore.PasskeyCredential{}).Where("user_id = ?", legacyPasskeyOwner).Count(&count).Error; err != nil {
+	if err := handle.Model(&passkeystore.PasskeyCredential{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: legacyPasskeyOwner}).Count(&count).Error; err != nil {
 		t.Fatalf("统计用户的 Passkey 凭据失败: %v", err)
 	}
 	assert.Equal(t, expected, count, "同一用户的凭据条数")

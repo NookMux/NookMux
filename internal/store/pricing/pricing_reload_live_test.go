@@ -14,6 +14,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	vendormetastore "github.com/NookMux/NookMux/internal/store/vendor_meta"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // livePricingModel 是带元数据的启用模型，liveDefaultVendorModel 是没有元数据的启用模型，定价按名称
@@ -64,7 +65,7 @@ func seedLivePricing(t *testing.T) int {
 		"group": "default", "priority": 0, "weight": 0, "created_time": time.Now().Unix(),
 	}})
 	var channelIDs []int
-	require.NoError(t, dbstore.DB.Model(&channelstore.Channel{}).Where("name = ?", "pricing-live-channel").
+	require.NoError(t, dbstore.DB.Model(&channelstore.Channel{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: "pricing-live-channel"}).
 		Pluck("id", &channelIDs).Error, "读回渠道主键")
 	require.Len(t, channelIDs, 1, "渠道 pricing-live-channel 的主键")
 
@@ -80,7 +81,7 @@ func seedLivePricing(t *testing.T) int {
 		"name": "LiveVendor", "icon": "LiveVendor.Icon", "status": 1,
 	}})
 	var vendorIDs []int
-	require.NoError(t, dbstore.DB.Model(&vendormetastore.Vendor{}).Where("name = ?", "LiveVendor").
+	require.NoError(t, dbstore.DB.Model(&vendormetastore.Vendor{}).Where(clause.Eq{Column: clause.Column{Name: "name"}, Value: "LiveVendor"}).
 		Pluck("id", &vendorIDs).Error, "读回供应商主键")
 	require.Len(t, vendorIDs, 1, "供应商 LiveVendor 的主键")
 
@@ -106,7 +107,7 @@ func insertLiveRows(t *testing.T, model any, rows []map[string]any) {
 func setLivePricingDescription(t *testing.T, description string) {
 	t.Helper()
 
-	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where("model_name = ?", livePricingModel).
+	if err := dbstore.DB.Model(&vendormetastore.Model{}).Where(clause.Eq{Column: clause.Column{Name: "model_name"}, Value: livePricingModel}).
 		Update("description", description).Error; err != nil {
 		t.Fatalf("更新模型 %s 的描述失败: %v", livePricingModel, err)
 	}

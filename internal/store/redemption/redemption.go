@@ -41,7 +41,7 @@ func GetAllRedemptions(startIdx int, num int) ([]*Redemption, int64, error) {
 		return nil, 0, err
 	}
 
-	if err := dbstore.DB.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error; err != nil {
+	if err := dbstore.DB.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(num).Offset(startIdx).Find(&redemptions).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -61,16 +61,16 @@ func SearchRedemptions(keyword string, startIdx int, num int) ([]*Redemption, in
 	prefix := dbstore.EscapeLike(keyword) + "%"
 	// Only try to convert to ID if the string represents a valid integer
 	if id, err := strconv.Atoi(keyword); err == nil {
-		query = query.Where("id = ? OR name LIKE ? ESCAPE '!'", id, prefix)
+		query = query.Where("? = ? OR ? LIKE ? ESCAPE '!'", clause.Column{Name: "id"}, id, clause.Column{Name: "name"}, prefix)
 	} else {
-		query = query.Where("name LIKE ? ESCAPE '!'", prefix)
+		query = query.Where("? LIKE ? ESCAPE '!'", clause.Column{Name: "name"}, prefix)
 	}
 
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	if err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error; err != nil {
+	if err := query.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(num).Offset(startIdx).Find(&redemptions).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -111,7 +111,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
 			return errors.New("该兑换码已过期")
 		}
-		err = tx.Model(&userstore.User{}).Where("id = ?", userId).Update("quota", dbstore.Expr("quota + ?", redemption.Quota)).Error
+		err = tx.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userId}).Update("quota", dbstore.Expr("? + ?", clause.Column{Name: "quota"}, redemption.Quota)).Error
 		if err != nil {
 			return err
 		}
@@ -122,7 +122,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 		// locking is a no-op) and any path where the lock was not acquired.
 		now := common.GetTimestamp()
 		result := tx.Model(&Redemption{}).
-			Where("id = ? AND status = ?", redemption.Id, common.RedemptionCodeStatusEnabled).
+			Where("? = ? AND ? = ?", clause.Column{Name: "id"}, redemption.Id, clause.Column{Name: "status"}, common.RedemptionCodeStatusEnabled).
 			Updates(map[string]interface{}{
 				"status":        common.RedemptionCodeStatusUsed,
 				"redeemed_time": now,

@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // verifyTwoFAHistory 是通用安全验证收到验证码之前账户 2FA 的状态。
@@ -36,7 +37,7 @@ var verifyTwoFAHistories = []verifyTwoFAHistory{
 		tag:  "almost",
 		seed: func(t *testing.T, userID int) {
 			seedBackupCode(t, userID)
-			require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where("user_id = ?", userID).
+			require.NoError(t, dbstore.DB.Model(&twofastore.TwoFA{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userID}).
 				Updates(map[string]any{"failed_attempts": security.MaxFailAttempts - 1}).Error, "写入失败次数")
 		},
 	},

@@ -7,6 +7,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 本文件验证故障注入与读取后回调的作用范围。GORM 把子查询拼进外层语句时，让子查询以空跑
@@ -17,7 +18,7 @@ import (
 // channelsWithinAbilities 读出主键落在「渠道能力表的 channel_id」这个子查询里的渠道：子查询读
 // abilities，外层语句读 channels。
 func channelsWithinAbilities() *gorm.DB {
-	return dbstore.DB.Where("id IN (?)", dbstore.DB.Model(&channelstore.Ability{}).Select("channel_id")).
+	return dbstore.DB.Where("? IN (?)", clause.Column{Name: "id"}, dbstore.DB.Model(&channelstore.Ability{}).Select("channel_id")).
 		Find(&[]channelstore.Channel{})
 }
 
@@ -100,7 +101,7 @@ func TestFaultInjectionIncludingDryRunHitsSubquery(t *testing.T) {
 		t.Fatalf("写入渠道能力失败: %v", err)
 	}
 	var channels []channelstore.Channel
-	if err := dbstore.DB.Where("id IN (?)", dbstore.DB.Model(&channelstore.Ability{}).Select("channel_id")).
+	if err := dbstore.DB.Where("? IN (?)", clause.Column{Name: "id"}, dbstore.DB.Model(&channelstore.Ability{}).Select("channel_id")).
 		Find(&channels).Error; err != nil || len(channels) != 1 {
 		t.Fatalf("不带故障时按子查询读渠道: channels = %d 行, err = %v, want 1 行", len(channels), err)
 	}
@@ -109,7 +110,7 @@ func TestFaultInjectionIncludingDryRunHitsSubquery(t *testing.T) {
 		stop := FailReads(t, TableOf("abilities"), IncludingDryRun())
 		defer stop()
 
-		if err := dbstore.DB.Where("id IN (?)", dbstore.DB.Model(&channelstore.Ability{}).Select("channel_id")).
+		if err := dbstore.DB.Where("? IN (?)", clause.Column{Name: "id"}, dbstore.DB.Model(&channelstore.Ability{}).Select("channel_id")).
 			Find(&channels).Error; err != nil {
 			t.Fatalf("注入命中 abilities 子查询之后，读 channels 的外层语句返回错误 %v", err)
 		}

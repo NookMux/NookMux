@@ -23,6 +23,7 @@ import (
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type banAPIResponse struct {
@@ -184,7 +185,7 @@ func TestBanUserByGitHubIdCreatesPlaceholder(t *testing.T) {
 		t.Fatalf("username = %q, want gh_583231 prefix", u.Username)
 	}
 	var logCount int64
-	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where("user_id = ?", u.Id).Count(&logCount).Error; err != nil {
+	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: u.Id}).Count(&logCount).Error; err != nil {
 		t.Fatalf("count logs: %v", err)
 	}
 	if logCount != 0 {

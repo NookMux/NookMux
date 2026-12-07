@@ -8,6 +8,7 @@ import (
 
 	"github.com/NookMux/NookMux/internal/infra/passwordcrypto"
 	"github.com/NookMux/NookMux/internal/store/db"
+	"gorm.io/gorm/clause"
 )
 
 // activeLoginEncryptionKeySlot 单槽位标识；多副本部署经唯一索引收敛到同
@@ -24,7 +25,7 @@ type LoginEncryptionKey struct {
 // 在则生成并持久化。并发副本竞争写入时回读收敛到唯一槽位。
 func InitPasswordEncryptionKey() error {
 	var stored LoginEncryptionKey
-	queryErr := dbstore.DB.Where("slot = ?", activeLoginEncryptionKeySlot).First(&stored).Error
+	queryErr := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "slot"}, Value: activeLoginEncryptionKeySlot}).First(&stored).Error
 	if queryErr == nil {
 		if err := passwordcrypto.LoadPrivateKeyPEM(stored.PrivateKeyPEM); err != nil {
 			return fmt.Errorf("load persisted password encryption key: %w", err)
@@ -47,7 +48,7 @@ func InitPasswordEncryptionKey() error {
 	if err := dbstore.DB.InsertIgnore(&candidate, []string{"slot"}); err != nil {
 		return fmt.Errorf("persist password encryption key: %w", err)
 	}
-	if err := dbstore.DB.Where("slot = ?", activeLoginEncryptionKeySlot).First(&stored).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "slot"}, Value: activeLoginEncryptionKeySlot}).First(&stored).Error; err != nil {
 		return fmt.Errorf("reload password encryption key: %w", err)
 	}
 	if err := passwordcrypto.LoadPrivateKeyPEM(stored.PrivateKeyPEM); err != nil {

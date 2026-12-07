@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/NookMux/NookMux/internal/store/dialect"
+	"gorm.io/gorm/clause"
 )
 
 // TestReadAppliedReturnsRowStates 是读取版本行的入口带出每一行的状态（SQLite）：执行完的版本是 done，开始执行而
@@ -442,12 +443,21 @@ func goVersionOf(g GoVersion) Version {
 // 结构 Go 版本在函数执行之前写入；库里已有 running 行时改写这一行。可回退的 Go 版本不写 running 行。
 func TestRunningRowOfGoVersions(t *testing.T) {
 	kind := dialect.MySQL
+	// goRead、goUpdate、goIndex 是版本函数发出的三条语句在脚本连接上的样子：表名、列名与索引名经 ? 传入，脚本句柄
+	// 底下的 GORM 连接是 SQLite 的，名字带反引号。
+	const (
+		goRead   = "SELECT COUNT(*) FROM `t`"
+		goUpdate = "UPDATE `t` SET `a` = 1"
+		goIndex  = "CREATE INDEX `idx_t` ON `t` (`a`)"
+	)
 	// readThenBatch 先发出一条只读检查，再经 Batch 提交一批更新。
 	readThenBatch := func(c Context) error {
-		if err := c.DB().Exec("SELECT COUNT(*) FROM t").Error; err != nil {
+		if err := c.DB().Exec("SELECT COUNT(*) FROM ?", clause.Table{Name: "t"}).Error; err != nil {
 			return err
 		}
-		return c.Batch(func(c Context) error { return c.DB().Exec("UPDATE t SET a = 1").Error })
+		return c.Batch(func(c Context) error {
+			return c.DB().Exec("UPDATE ? SET ? = 1", clause.Table{Name: "t"}, clause.Column{Name: "a"}).Error
+		})
 	}
 	t.Run("分批的数据版本在第一批处理之前写入", func(t *testing.T) {
 		d := &lockScriptDriver{}
@@ -457,7 +467,7 @@ func TestRunningRowOfGoVersions(t *testing.T) {
 		}
 		got := d.statements()
 		at := func(statement string) int { return slices.Index(got, statement) }
-		read, batch := at("SELECT COUNT(*) FROM t"), at("UPDATE t SET a = 1")
+		read, batch := at(goRead), at(goUpdate)
 		if read < 0 || batch < 0 {
 			t.Fatalf("版本函数的语句没有下发：%q", got)
 		}
@@ -483,13 +493,13 @@ func TestRunningRowOfGoVersions(t *testing.T) {
 	t.Run("结构 Go 版本在函数执行之前写入", func(t *testing.T) {
 		d := &lockScriptDriver{}
 		v := GoVersion{Track: TrackMain, Number: 3, Name: "rebuild", Kind: KindSchemaGo, RollbackSafe: RollbackSafeNo, Run: func(c Context) error {
-			return c.DB().Exec("CREATE INDEX idx_t ON t (a)").Error
+			return c.DB().Exec("CREATE INDEX ? ON ? (?)", clause.Column{Name: "idx_t"}, clause.Table{Name: "t"}, clause.Column{Name: "a"}).Error
 		}}
 		if err := applyGoOnScriptedConnection(t, kind, v, d, &versionRecord{}); err != nil {
 			t.Fatalf("执行版本失败: %v", err)
 		}
 		got := d.statements()
-		if rows := versionRowStatements(kind, got); len(rows) != 2 || slices.Index(got, rows[0]) > slices.Index(got, "CREATE INDEX idx_t ON t (a)") {
+		if rows := versionRowStatements(kind, got); len(rows) != 2 || slices.Index(got, rows[0]) > slices.Index(got, goIndex) {
 			t.Errorf("连接上执行的语句 = %q, want running 行在版本函数的语句之前", got)
 		}
 	})

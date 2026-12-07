@@ -7,6 +7,7 @@ import (
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -122,7 +123,7 @@ func TestSessionAuthRejectsDisabledUserWithStaleCookie(t *testing.T) {
 	cookies := loginViaSession(t, router, userstore.User{})
 
 	// Admin now disables the user.
-	if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", 1).
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).
 		Update("status", common.UserStatusDisabled).Error; err != nil {
 		t.Fatalf("disable user: %v", err)
 	}
@@ -152,7 +153,7 @@ func TestSessionAuthRejectsDemotedUserWithStaleCookie(t *testing.T) {
 	cookies := loginViaSession(t, router, userstore.User{})
 
 	// Admin demotes the user.
-	if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", 1).
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).
 		Update("role", common.RoleCommonUser).Error; err != nil {
 		t.Fatalf("demote user: %v", err)
 	}
@@ -181,7 +182,7 @@ func TestSessionAuthRejectsDeletedUserWithStaleCookie(t *testing.T) {
 	cookies := loginViaSession(t, router, userstore.User{})
 
 	// Hard delete the user.
-	if err := dbstore.DB.Unscoped().Where("id = ?", 1).Delete(&userstore.User{}).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).Delete(&userstore.User{}).Error; err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
 	invalidateSecuritySensitiveUserCachesForTest(t, 1)

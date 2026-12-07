@@ -11,6 +11,7 @@ import (
 	redemptionstore "github.com/NookMux/NookMux/internal/store/redemption"
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	userstore "github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // openRedemptionErrorStore 用 SQLite 准备本文件断言用到的表。
@@ -32,7 +33,7 @@ func assertRedeemReportsLookupFailure(t *testing.T) {
 		t.Helper()
 
 		var quotas []int
-		if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", userID).Pluck("quota", &quotas).Error; err != nil {
+		if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Pluck("quota", &quotas).Error; err != nil {
 			t.Fatalf("读回用户额度失败: %v", err)
 		}
 		if len(quotas) != 1 {

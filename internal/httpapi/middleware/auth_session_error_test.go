@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // authResponse 是携带登录态访问受保护入口得到的响应，以及这次请求之后会话里是否仍留有登录态。
@@ -151,7 +152,7 @@ func TestSessionAuthLogsWhenClearedSessionCannotBeSaved(t *testing.T) {
 	setupAuthAccessTokenTestDB(t)
 	const userID = 49001
 	createSessionUser(t, userID, "session-banned", common.RoleCommonUser, common.UserStatusEnabled)
-	if err := dbstore.DB.Model(&userstore.User{}).Where("id = ?", userID).
+	if err := dbstore.DB.Model(&userstore.User{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).
 		Update("status", common.UserStatusDisabled).Error; err != nil {
 		t.Fatalf("禁用用户: %v", err)
 	}
@@ -276,7 +277,7 @@ func TestSessionAuthClearsSessionWhenUserIsMissing(t *testing.T) {
 	setupAuthAccessTokenTestDB(t)
 	const userID = 49004
 	testsupport.SeedUser(t, "session-missing", map[string]any{"id": userID})
-	if err := dbstore.DB.Unscoped().Where("id = ?", userID).Delete(&userstore.User{}).Error; err != nil {
+	if err := dbstore.DB.Unscoped().Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: userID}).Delete(&userstore.User{}).Error; err != nil {
 		t.Fatalf("删除用户: %v", err)
 	}
 	assertSessionAuthClearsSessionWhenUserIsMissing(t, userID)

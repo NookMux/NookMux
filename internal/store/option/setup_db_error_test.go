@@ -36,7 +36,7 @@ func useFreshSetupFlag(t *testing.T) {
 func clearSetupRecords(t *testing.T) {
 	t.Helper()
 
-	if err := dbstore.DB.Where("id > ?", 0).Delete(&optionstore.Setup{}).Error; err != nil {
+	if err := dbstore.DB.Where("? > ?", clause.Column{Name: "id"}, 0).Delete(&optionstore.Setup{}).Error; err != nil {
 		t.Fatalf("删除 setup 记录失败: %v", err)
 	}
 }
@@ -62,7 +62,7 @@ func storedSetupRecords(t *testing.T) []string {
 	t.Helper()
 
 	var records []optionstore.Setup
-	if err := dbstore.DB.Order("id").Find(&records).Error; err != nil {
+	if err := dbstore.DB.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&records).Error; err != nil {
 		t.Fatalf("读取 setup 记录失败: %v", err)
 	}
 	lines := make([]string, 0, len(records))

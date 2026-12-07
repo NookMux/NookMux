@@ -16,6 +16,7 @@ import (
 	userstore "github.com/NookMux/NookMux/internal/store/user"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 三项注册赠送的额度（额度单位）。新用户注册赠送随用户行写入，邀请码赠送发给新用户，
@@ -91,7 +92,8 @@ func rewardSystemLogs(t *testing.T, userIDs ...int) []string {
 	t.Helper()
 
 	var logs []logstore.Log
-	if err := dbstore.LOG_DB.Where("user_id IN ? AND type = ?", userIDs, logstore.LogTypeSystem).Order("id").Find(&logs).Error; err != nil {
+	if err := dbstore.LOG_DB.Where("? IN ?", clause.Column{Name: "user_id"}, userIDs).
+		Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: logstore.LogTypeSystem}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&logs).Error; err != nil {
 		t.Fatalf("读取系统日志失败: %v", err)
 	}
 	lines := make([]string, 0, len(logs))
@@ -117,7 +119,7 @@ func countSystemLogs(t *testing.T) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where("type = ?", logstore.LogTypeSystem).Count(&count).Error; err != nil {
+	if err := dbstore.LOG_DB.Model(&logstore.Log{}).Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: logstore.LogTypeSystem}).Count(&count).Error; err != nil {
 		t.Fatalf("统计系统日志失败: %v", err)
 	}
 	return count

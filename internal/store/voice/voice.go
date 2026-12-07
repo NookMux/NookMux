@@ -74,14 +74,14 @@ func IsVoiceIdExists(voiceId string) (bool, error) {
 		return false, nil
 	}
 	var cnt int64
-	err := dbstore.DB.Model(&Voice{}).Where("voice_id = ?", voiceId).Count(&cnt).Error
+	err := dbstore.DB.Model(&Voice{}).Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: voiceId}).Count(&cnt).Error
 	return cnt > 0, err
 }
 
 // GetVoiceByVoiceId 按对外音色 ID 查询单条记录。
 func GetVoiceByVoiceId(voiceId string) (*Voice, error) {
 	var voice Voice
-	if err := dbstore.DB.Where("voice_id = ?", strings.TrimSpace(voiceId)).First(&voice).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: strings.TrimSpace(voiceId)}).First(&voice).Error; err != nil {
 		return nil, err
 	}
 	return &voice, nil
@@ -100,7 +100,7 @@ func GetVoiceById(id int64) (*Voice, error) {
 // 记录不在库里时不写入任何行。
 func UpdateVoice(voice *Voice) error {
 	voice.UpdatedAt = time.Now().Unix()
-	return dbstore.DB.Model(&Voice{}).Where("id = ?", voice.Id).
+	return dbstore.DB.Model(&Voice{}).Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: voice.Id}).
 		Select("type", "operator_id", "operator_kind", "voice_id", "quota_cost", "redirect_id", "allowed", "remark", "updated_at").
 		Updates(voice).Error
 }
@@ -120,9 +120,9 @@ func ConfirmVoice(id int64, operatorId int, quotaCost int) (bool, error) {
 		"updated_at": time.Now().Unix(),
 	}
 	tx := dbstore.DB.Model(&Voice{}).
-		Where("id = ? AND type = ?", id, VoiceTypePreview)
+		Where("? = ? AND ? = ?", clause.Column{Name: "id"}, id, clause.Column{Name: "type"}, VoiceTypePreview)
 	if operatorId > 0 {
-		tx = tx.Where("operator_id = ?", operatorId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "operator_id"}, Value: operatorId})
 	}
 	res := tx.Updates(updates)
 	return res.RowsAffected > 0, res.Error
@@ -147,7 +147,7 @@ func DeleteExpiredVoicePreviews(cutoff int64) (int64, error) {
 	if cutoff <= 0 {
 		return 0, nil
 	}
-	expired := dbstore.DB.Model(&Voice{}).Where("type = ? AND created_at < ?", VoiceTypePreview, cutoff)
+	expired := dbstore.DB.Model(&Voice{}).Where("? = ? AND ? < ?", clause.Column{Name: "type"}, VoiceTypePreview, clause.Column{Name: "created_at"}, cutoff)
 	return expired.DeleteInBatches(dbstore.DefaultDeleteBatchSize)
 }
 
@@ -184,19 +184,19 @@ func ListVoices(params VoiceListParams) (*VoiceListResult, error) {
 
 	tx := dbstore.DB.Model(&Voice{})
 	if params.Type != "" {
-		tx = tx.Where("type = ?", params.Type)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "type"}, Value: params.Type})
 	}
 	if params.OperatorId > 0 {
-		tx = tx.Where("operator_id = ?", params.OperatorId)
+		tx = tx.Where(clause.Eq{Column: clause.Column{Name: "operator_id"}, Value: params.OperatorId})
 	}
 	if vid := strings.TrimSpace(params.VoiceId); vid != "" {
 		tx = tx.Where(dbstore.Contains(clause.Column{Name: "voice_id"}, vid))
 	}
 	if params.StartTime > 0 {
-		tx = tx.Where("created_at >= ?", params.StartTime)
+		tx = tx.Where("? >= ?", clause.Column{Name: "created_at"}, params.StartTime)
 	}
 	if params.EndTime > 0 {
-		tx = tx.Where("created_at <= ?", params.EndTime)
+		tx = tx.Where("? <= ?", clause.Column{Name: "created_at"}, params.EndTime)
 	}
 
 	var total int64
@@ -206,7 +206,7 @@ func ListVoices(params VoiceListParams) (*VoiceListResult, error) {
 
 	var items []*Voice
 	offset := (params.Page - 1) * params.PageSize
-	if err := tx.Order("id desc").Limit(params.PageSize).Offset(offset).Find(&items).Error; err != nil {
+	if err := tx.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(params.PageSize).Offset(offset).Find(&items).Error; err != nil {
 		return nil, err
 	}
 
@@ -235,7 +235,7 @@ func ResolveVoiceForTTS(voiceId string) (found bool, upstreamVoiceId string, all
 		return false, "", false, errors.New("resolve voice for tts: main database is not connected")
 	}
 	var voice Voice
-	if err := dbstore.DB.Select("voice_id, redirect_id, type, allowed").Where("voice_id = ?", voiceId).First(&voice).Error; err != nil {
+	if err := dbstore.DB.Select("voice_id", "redirect_id", "type", "allowed").Where(clause.Eq{Column: clause.Column{Name: "voice_id"}, Value: voiceId}).First(&voice).Error; err != nil {
 		if errors.Is(err, dbstore.ErrNotFound) {
 			return false, "", false, nil
 		}

@@ -58,16 +58,17 @@ func openLegacyUniqueLiveHandle(t *testing.T) *gorm.DB {
 		}
 	})
 	table := clause.Table{Name: legacyUniqueLiveTable}
+	id, name, code := clause.Column{Name: "id"}, clause.Column{Name: "name"}, clause.Column{Name: "code"}
 	for _, stmt := range []struct {
 		sql  string
 		vars []any
 	}{
-		{"CREATE TABLE ? (id int PRIMARY KEY, name varchar(64), code varchar(64))", []any{table}},
-		{"ALTER TABLE ? ADD CONSTRAINT uni_legacy_unique_probe_name UNIQUE (name)", []any{table}},
-		{"ALTER TABLE ? ADD CONSTRAINT uq_legacy_unique_probe_name_code UNIQUE (name, code)", []any{table}},
-		{"ALTER TABLE ? ADD CONSTRAINT uq_legacy_unique_probe_code UNIQUE (code)", []any{table}},
-		{"CREATE INDEX idx_legacy_unique_probe_name ON ? (name)", []any{table}},
-		{"CREATE INDEX idx_legacy_unique_probe_keep ON ? (name)", []any{table}},
+		{"CREATE TABLE ? (? int PRIMARY KEY, ? varchar(64), ? varchar(64))", []any{table, id, name, code}},
+		{"ALTER TABLE ? ADD CONSTRAINT ? UNIQUE (?)", []any{table, clause.Column{Name: legacyUniqueLiveConstraint}, name}},
+		{"ALTER TABLE ? ADD CONSTRAINT ? UNIQUE (?, ?)", []any{table, clause.Column{Name: legacyUniqueLiveComposite}, name, code}},
+		{"ALTER TABLE ? ADD CONSTRAINT ? UNIQUE (?)", []any{table, clause.Column{Name: legacyUniqueLiveOtherConstraint}, code}},
+		{"CREATE INDEX ? ON ? (?)", []any{clause.Column{Name: legacyUniqueLivePlainIndex}, table, name}},
+		{"CREATE INDEX ? ON ? (?)", []any{clause.Column{Name: legacyUniqueLiveKeptIndex}, table, name}},
 	} {
 		if err := handle.Exec(stmt.sql, stmt.vars...).Error; err != nil {
 			t.Fatalf("建用例表失败（%s）: %v", stmt.sql, err)

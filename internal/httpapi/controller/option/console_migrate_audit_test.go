@@ -10,6 +10,7 @@ import (
 	auditstore "github.com/NookMux/NookMux/internal/store/audit"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 )
 
 // consoleMigrationAuditDescription 是控制台配置迁移的审计描述。
@@ -50,7 +51,7 @@ func consoleMigrationAuditLogs(t *testing.T) []auditstore.AuditLog {
 		t.Fatal("迁移之后审计应仍然打开、记录前后差异并覆盖系统设置模块，否则审计记录的有无说明不了迁移有没有被审计")
 	}
 	var logs []auditstore.AuditLog
-	if err := dbstore.DB.Where("module = ?", auditstore.AuditModuleOption).Order("id").Find(&logs).Error; err != nil {
+	if err := dbstore.DB.Where(clause.Eq{Column: clause.Column{Name: "module"}, Value: auditstore.AuditModuleOption}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&logs).Error; err != nil {
 		t.Fatalf("读取审计记录失败: %v", err)
 	}
 	return logs

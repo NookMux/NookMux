@@ -9,12 +9,13 @@ import (
 )
 
 // enabledAbilityOfChannelCondition 是「分组 group 下模型 model 由渠道 channelID 启用」的条件。
-// group、model 都是保留字列，经 clause.Column 交给方言引用。
+// 条件里的列名都经 ? 由 clause.Column 交给方言引用，group、model 是其中的保留字列。
 func enabledAbilityOfChannelCondition(group string, model string, channelID int) clause.Expression {
-	return dbstore.Expr("? = ? AND ? = ? AND channel_id = ? AND enabled = ?",
+	return dbstore.Expr("? = ? AND ? = ? AND ? = ? AND ? = ?",
 		clause.Column{Name: "group"}, group,
 		clause.Column{Name: abilityModelColumn}, model,
-		channelID, true,
+		clause.Column{Name: "channel_id"}, channelID,
+		clause.Column{Name: "enabled"}, true,
 	)
 }
 

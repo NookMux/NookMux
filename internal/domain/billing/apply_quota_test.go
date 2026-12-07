@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ApplyQuota 落账侧测试：CalculateUsage 的计算正确性由 usage_test.go 覆盖，
@@ -136,8 +137,8 @@ func waitForConsumeLog(t *testing.T, userId int) logstore.Log {
 	t.Helper()
 	var stored logstore.Log
 	require.Eventually(t, func() bool {
-		err := dbstore.LOG_DB.Where("user_id = ? AND type = ?", userId, logstore.LogTypeConsume).
-			Order("id DESC").First(&stored).Error
+		err := dbstore.LOG_DB.Where(clause.Eq{Column: clause.Column{Name: "user_id"}, Value: userId}, clause.Eq{Column: clause.Column{Name: "type"}, Value: logstore.LogTypeConsume}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).First(&stored).Error
 		return err == nil
 	}, 2*time.Second, 10*time.Millisecond, "consume log row should be written asynchronously")
 	return stored

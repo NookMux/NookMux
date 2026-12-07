@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
 )
 
 // logRange 是日志清理用例的时间区间；logBatchSize 是清理时每条语句删除的条数上限。
@@ -66,7 +67,7 @@ func timeRange(start, end int64) []int64 {
 func remainingLogTimes(t *testing.T) []int64 {
 	t.Helper()
 	var times []int64
-	require.NoError(t, dbstore.LOG_DB.Model(&logstore.Log{}).Order("created_at").Pluck("created_at", &times).Error)
+	require.NoError(t, dbstore.LOG_DB.Model(&logstore.Log{}).Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).Pluck("created_at", &times).Error)
 	return times
 }
 

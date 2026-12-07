@@ -21,6 +21,7 @@ import (
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // recorder 记录执行器交给 ObserveStatement 的语句与进度日志：seen 是交出的每一条语句，sent 是它们的文本。
@@ -116,12 +117,16 @@ func tableNames(t *testing.T, handle *dbstore.Handle) []string {
 // createLegacySampleTables 按版本 1 的旧结构建出示例表，模拟旧版本程序留下的、还没有版本表的库。
 func createLegacySampleTables(t *testing.T, handle *dbstore.Handle) {
 	t.Helper()
-	for _, statement := range []string{
-		"CREATE TABLE sample_tokens (\n\tid INTEGER PRIMARY KEY,\n\tkey TEXT NOT NULL,\n\tname VARCHAR(64),\n\treason VARCHAR(32)\n)",
-		"CREATE INDEX sample_tokens_old_idx ON sample_tokens (name)",
-		"CREATE TABLE sample_logs (\n\tid INTEGER PRIMARY KEY,\n\tmessage TEXT\n)",
+	for _, statement := range []struct {
+		sql  string
+		vars []any
+	}{
+		{"CREATE TABLE ? (\n\t? INTEGER PRIMARY KEY,\n\t? TEXT NOT NULL,\n\t? VARCHAR(64),\n\t? VARCHAR(32)\n)",
+			[]any{clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}, clause.Column{Name: "name"}, clause.Column{Name: "reason"}}},
+		{"CREATE INDEX ? ON ? (?)", []any{clause.Column{Name: "sample_tokens_old_idx"}, clause.Table{Name: "sample_tokens"}, clause.Column{Name: "name"}}},
+		{"CREATE TABLE ? (\n\t? INTEGER PRIMARY KEY,\n\t? TEXT\n)", []any{clause.Table{Name: "sample_logs"}, clause.Column{Name: "id"}, clause.Column{Name: "message"}}},
 	} {
-		if err := handle.Exec(statement).Error; err != nil {
+		if err := handle.Exec(statement.sql, statement.vars...).Error; err != nil {
 			t.Fatalf("建出示例表失败: %v", err)
 		}
 	}
@@ -253,7 +258,7 @@ func TestRunTwiceSendsOnlyRepeatableStatements(t *testing.T) {
 
 	// 版本 2 的行被去掉之后再执行一遍：处在守卫之内的三条语句都不下发，带 IF NOT EXISTS 的语句照常下发，
 	// 重复执行不报错，结构不变，版本行补回来。
-	if err := handle.Exec("DELETE FROM schema_migrations WHERE track = 'main' AND version = 2").Error; err != nil {
+	if err := handle.Exec("DELETE FROM ? WHERE ? = 'main' AND ? = 2", clause.Table{Name: "schema_migrations"}, clause.Column{Name: "track"}, clause.Column{Name: "version"}).Error; err != nil {
 		t.Fatalf("去掉版本 2 的版本行失败: %v", err)
 	}
 	var third recorder
@@ -316,7 +321,7 @@ func TestObserveStatements(t *testing.T) {
 	})
 	t.Run("执行失败的语句在下发之前已经交出", func(t *testing.T) {
 		handle := openSQLiteHandle(t)
-		if err := handle.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT)").Error; err != nil {
+		if err := handle.Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY, ? TEXT)", clause.Table{Name: "sample_logs"}, clause.Column{Name: "id"}, clause.Column{Name: "message"}).Error; err != nil {
 			t.Fatalf("建出示例日志表失败: %v", err)
 		}
 		var re recorder
@@ -374,7 +379,7 @@ func TestRunLegacySameDatabase(t *testing.T) {
 // 由版本 2 的第一条语句报错暴露出来，执行器不做任何修复。
 func TestRunLeavesIncompleteLegacyDatabaseToReconciliation(t *testing.T) {
 	handle := openSQLiteHandle(t)
-	if err := handle.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT)").Error; err != nil {
+	if err := handle.Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY, ? TEXT)", clause.Table{Name: "sample_logs"}, clause.Column{Name: "id"}, clause.Column{Name: "message"}).Error; err != nil {
 		t.Fatalf("建出示例日志表失败: %v", err)
 	}
 	var re recorder
@@ -416,7 +421,7 @@ func TestRunStandaloneLogDatabase(t *testing.T) {
 	}
 
 	legacyDB := openSQLiteHandle(t)
-	if err := legacyDB.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT, extra TEXT)").Error; err != nil {
+	if err := legacyDB.Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY, ? TEXT, ? TEXT)", clause.Table{Name: "sample_logs"}, clause.Column{Name: "id"}, clause.Column{Name: "message"}, clause.Column{Name: "extra"}).Error; err != nil {
 		t.Fatalf("建出存量的日志表失败: %v", err)
 	}
 	var legacy recorder
@@ -443,7 +448,7 @@ func TestRunStandaloneLogDatabase(t *testing.T) {
 // insertToken 给出一个往 sample_tokens 里插入一行 id 的迁移函数。
 func insertToken(id int) func(Context) error {
 	return func(c Context) error {
-		return c.DB().Exec("INSERT INTO sample_tokens (id, key) VALUES (?, 'k')", id).Error
+		return c.DB().Exec("INSERT INTO ? (?, ?) VALUES (?, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}, id).Error
 	}
 }
 
@@ -451,7 +456,9 @@ func insertToken(id int) func(Context) error {
 func TestRunUsesLegacyMarkers(t *testing.T) {
 	versions := []GoVersion{
 		{Track: TrackMain, Number: 3, Name: "reconcile", Kind: KindSchemaGo, RollbackSafe: RollbackSafeYes, LegacyOnly: true,
-			Run: func(c Context) error { return c.DB().Exec("CREATE TABLE reconciled (id INTEGER PRIMARY KEY)").Error }},
+			Run: func(c Context) error {
+				return c.DB().Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY)", clause.Table{Name: "reconciled"}, clause.Column{Name: "id"}).Error
+			}},
 		{Track: TrackMain, Number: 4, Name: "backfill", Kind: KindDataBatch, RollbackSafe: RollbackSafeYes, LegacyMarker: "data_migration.backfill", Run: insertToken(1)},
 		{Track: TrackMain, Number: 5, Name: "tidy", Kind: KindDataTx, RollbackSafe: RollbackSafeNo, Run: insertToken(2)},
 	}
@@ -569,7 +576,7 @@ func TestRunJudgesEachTrackByItsOwnTables(t *testing.T) {
 	// 只有版本 1 的计划：存量库不执行建表的初始脚本，带着版本 2 的计划会因为应用表还没有建出而失败。
 	t.Run("同库时只有日志库轨道清单里的 sample_logs", func(t *testing.T) {
 		handle := openSQLiteHandle(t)
-		if err := handle.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT, extra TEXT)").Error; err != nil {
+		if err := handle.Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY, ? TEXT, ? TEXT)", clause.Table{Name: "sample_logs"}, clause.Column{Name: "id"}, clause.Column{Name: "message"}, clause.Column{Name: "extra"}).Error; err != nil {
 			t.Fatalf("建表失败: %v", err)
 		}
 		scripts := scriptsWith(t, "sqlite/main/0002_sample_guarded.sql", "").(fstest.MapFS)
@@ -606,7 +613,7 @@ func TestRunJudgesEachTrackByItsOwnTables(t *testing.T) {
 			t.Run(c.name, func(t *testing.T) {
 				// 主库里有主库轨道清单里的表：它不参与独立日志库的判定。
 				mainDB := openSQLiteHandle(t)
-				if err := mainDB.Exec("CREATE TABLE sample_tokens (id INTEGER PRIMARY KEY, key TEXT)").Error; err != nil {
+				if err := mainDB.Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY, ? TEXT)", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}).Error; err != nil {
 					t.Fatalf("在主库里建表失败: %v", err)
 				}
 				logDB := openSQLiteHandle(t)
@@ -687,11 +694,11 @@ func TestRunReadsLegacyMarkersOnlyForLegacyDatabases(t *testing.T) {
 	})
 	t.Run("迁移独立的存量日志库时经主库句柄读取", func(t *testing.T) {
 		mainDB := openSQLiteHandle(t)
-		if err := mainDB.Exec("CREATE TABLE marker_source (key TEXT)").Error; err != nil {
+		if err := mainDB.Exec("CREATE TABLE ? (? TEXT)", clause.Table{Name: "marker_source"}, clause.Column{Name: "key"}).Error; err != nil {
 			t.Fatalf("在主库里建出标记所在的表失败: %v", err)
 		}
 		logDB := openSQLiteHandle(t)
-		if err := logDB.Exec("CREATE TABLE sample_logs (id INTEGER PRIMARY KEY, message TEXT)").Error; err != nil {
+		if err := logDB.Exec("CREATE TABLE ? (? INTEGER PRIMARY KEY, ? TEXT)", clause.Table{Name: "sample_logs"}, clause.Column{Name: "id"}, clause.Column{Name: "message"}).Error; err != nil {
 			t.Fatalf("建出存量的日志表失败: %v", err)
 		}
 		reads := 0
@@ -747,7 +754,7 @@ func TestBatchUnits(t *testing.T) {
 			},
 			func(c Context) error {
 				var ids string
-				if err := c.DB().Raw("SELECT group_concat(id) FROM sample_tokens").Scan(&ids).Error; err != nil {
+				if err := c.DB().Raw("SELECT group_concat(?) FROM ?", clause.Column{Name: "id"}, clause.Table{Name: "sample_tokens"}).Scan(&ids).Error; err != nil {
 					return err
 				}
 				seen = append(seen, "第三批看到的行: "+ids)
@@ -861,7 +868,7 @@ func TestGoMigrationMainDB(t *testing.T) {
 	tokenIDs := func(t *testing.T, h *dbstore.Handle) []string {
 		t.Helper()
 		var ids []string
-		if err := h.Raw("SELECT id FROM sample_tokens ORDER BY id").Scan(&ids).Error; err != nil {
+		if err := h.Raw("SELECT ? FROM ? ORDER BY ?", clause.Column{Name: "id"}, clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}).Scan(&ids).Error; err != nil {
 			t.Fatalf("读取 sample_tokens 失败: %v", err)
 		}
 		return ids
@@ -907,7 +914,7 @@ func TestGoMigrationMainDB(t *testing.T) {
 	t.Run("独立的日志库", func(t *testing.T) {
 		mainDB := openSQLiteHandle(t)
 		createLegacySampleTables(t, mainDB)
-		if err := mainDB.Exec("INSERT INTO sample_tokens (id, key) VALUES (1, 'k'), (2, 'k')").Error; err != nil {
+		if err := mainDB.Exec("INSERT INTO ? (?, ?) VALUES (1, 'k'), (2, 'k')", clause.Table{Name: "sample_tokens"}, clause.Column{Name: "id"}, clause.Column{Name: "key"}).Error; err != nil {
 			t.Fatalf("往主库写入示例行失败: %v", err)
 		}
 		logDB := openSQLiteHandle(t)
@@ -924,7 +931,7 @@ func TestGoMigrationMainDB(t *testing.T) {
 				ids = tokenIDs(t, gotMain)
 				// DB 是日志库的句柄：日志库里没有主库的表。
 				var rows []int
-				err := c.DB().Raw("SELECT id FROM sample_tokens").Scan(&rows).Error
+				err := c.DB().Raw("SELECT ? FROM ?", clause.Column{Name: "id"}, clause.Table{Name: "sample_tokens"}).Scan(&rows).Error
 				switch {
 				case err == nil:
 					return errors.New("日志库的句柄读到了主库的表 sample_tokens")
@@ -1027,11 +1034,25 @@ func TestRunRejectsTamperedScript(t *testing.T) {
 	cases := []struct {
 		name string
 		sql  string
+		vars []any
 		want error
 	}{
-		{"脚本内容变了", "", ErrChecksumMismatch},
-		{"版本行的名称与脚本不同", "UPDATE schema_migrations SET name = 'renamed' WHERE track = 'main' AND version = 2", ErrNameMismatch},
-		{"库里多出不向后兼容的版本", "INSERT INTO schema_migrations (track, version, name, checksum, rollback_safe, applied_at, execution_ms) VALUES ('main', 7, 'later', '-', 0, strftime('%s', 'now'), 0)", ErrUnknownVersion},
+		{name: "脚本内容变了", want: ErrChecksumMismatch},
+		{
+			name: "版本行的名称与脚本不同",
+			sql:  "UPDATE ? SET ? = 'renamed' WHERE ? = 'main' AND ? = 2",
+			vars: []any{clause.Table{Name: "schema_migrations"}, clause.Column{Name: "name"}, clause.Column{Name: "track"}, clause.Column{Name: "version"}},
+			want: ErrNameMismatch,
+		},
+		{
+			name: "库里多出不向后兼容的版本",
+			sql:  "INSERT INTO ? (?, ?, ?, ?, ?, ?, ?) VALUES ('main', 7, 'later', '-', 0, strftime('%s', 'now'), 0)",
+			vars: []any{
+				clause.Table{Name: "schema_migrations"}, clause.Column{Name: "track"}, clause.Column{Name: "version"}, clause.Column{Name: "name"}, clause.Column{Name: "checksum"},
+				clause.Column{Name: "rollback_safe"}, clause.Column{Name: "applied_at"}, clause.Column{Name: "execution_ms"},
+			},
+			want: ErrUnknownVersion,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1040,7 +1061,7 @@ func TestRunRejectsTamperedScript(t *testing.T) {
 				t.Fatalf("准备一个已经迁移过的库失败: %v", err)
 			}
 			if c.sql != "" {
-				if err := handle.Exec(c.sql).Error; err != nil {
+				if err := handle.Exec(c.sql, c.vars...).Error; err != nil {
 					t.Fatalf("改写版本行失败: %v", err)
 				}
 			}
@@ -1067,7 +1088,7 @@ func TestRunRejectsTamperedScript(t *testing.T) {
 		if err := Run(context.Background(), samplePlan(t), handle, plainOptions(handle)); err != nil {
 			t.Fatalf("准备一个已经迁移过的库失败: %v", err)
 		}
-		if err := handle.Exec("INSERT INTO schema_migrations (track, version, name, checksum, rollback_safe, applied_at, execution_ms) VALUES ('main', 7, 'later', '-', 1, strftime('%s', 'now'), 0)").Error; err != nil {
+		if err := handle.Exec("INSERT INTO ? (?, ?, ?, ?, ?, ?, ?) VALUES ('main', 7, 'later', '-', 1, strftime('%s', 'now'), 0)", clause.Table{Name: "schema_migrations"}, clause.Column{Name: "track"}, clause.Column{Name: "version"}, clause.Column{Name: "name"}, clause.Column{Name: "checksum"}, clause.Column{Name: "rollback_safe"}, clause.Column{Name: "applied_at"}, clause.Column{Name: "execution_ms"}).Error; err != nil {
 			t.Fatalf("写入多出的版本行失败: %v", err)
 		}
 		if err := Run(context.Background(), samplePlan(t), handle, plainOptions(handle)); err != nil {
@@ -1315,7 +1336,7 @@ func TestRunWritesVersionRowAfterGoVersion(t *testing.T) {
 			// absent 核对版本表里还没有这个版本的行。
 			absent := func(c Context) error {
 				var rows int
-				if err := c.DB().Raw("SELECT count(*) FROM schema_migrations WHERE track = ? AND version = ?", string(TrackMain), number).Scan(&rows).Error; err != nil {
+				if err := c.DB().Raw("SELECT count(*) FROM ? WHERE ? = ? AND ? = ?", clause.Table{Name: "schema_migrations"}, clause.Column{Name: "track"}, string(TrackMain), clause.Column{Name: "version"}, number).Scan(&rows).Error; err != nil {
 					return fmt.Errorf("读取版本表失败: %w", err)
 				}
 				if rows != 0 {

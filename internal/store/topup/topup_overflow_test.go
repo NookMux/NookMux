@@ -8,6 +8,7 @@ import (
 	"github.com/NookMux/NookMux/internal/common"
 	"github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/internal/store/user"
+	"gorm.io/gorm/clause"
 )
 
 // 32 位构建额度回绕回归测试（docs/差异性/安全性.md `47ba9d2c6` 第 4 点 /
@@ -38,7 +39,7 @@ func assertTopUpUserQuota(t *testing.T, want int64) {
 	t.Helper()
 
 	var u userstore.User
-	if err := dbstore.DB.Select("quota").Where("id = ?", 1).First(&u).Error; err != nil {
+	if err := dbstore.DB.Select("quota").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: 1}).First(&u).Error; err != nil {
 		t.Fatalf("get user: %v", err)
 	}
 	if int64(u.Quota) != want {

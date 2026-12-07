@@ -1,1 +1,1 @@
-SELECT DISTINCT `model` FROM `abilities` WHERE `group` = "vip" AND enabled = true
+SELECT DISTINCT `model` FROM `abilities` WHERE `group` = "vip" AND `enabled` = true

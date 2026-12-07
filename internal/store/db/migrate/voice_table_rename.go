@@ -110,8 +110,8 @@ func mergeLegacyMinimaxVoicesIntoVoices(m gorm.Migrator) error {
 		if err := dbstore.DB.Table(legacyMinimaxVoicesTable).
 			Select("id", "created_at", "updated_at", "type", "operator_id", "operator_kind",
 				"voice_id", "quota_cost", "redirect_id", "allowed", "remark").
-			Where("id > ?", cursor).
-			Order("id asc").
+			Where("? > ?", clause.Column{Name: "id"}, cursor).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
 			Limit(mergeVoiceBatchSize).
 			Find(&rows).Error; err != nil {
 			return fmt.Errorf("读取旧表 %s 失败: %w", legacyMinimaxVoicesTable, err)
@@ -149,12 +149,13 @@ func mergeLegacyMinimaxVoicesIntoVoices(m gorm.Migrator) error {
 	}
 
 	// 终态校验：旧表所有行的 voice_id 都已存在于 voices，再删除旧表。
-	// 表名/列名来自包内常量与模型定义，不拼接外部输入。
 	var missing int64
-	if err := dbstore.DB.Raw(fmt.Sprintf(
-		"SELECT COUNT(1) FROM %s l WHERE NOT EXISTS (SELECT 1 FROM voices t WHERE t.voice_id = l.voice_id)",
-		legacyMinimaxVoicesTable,
-	)).Scan(&missing).Error; err != nil {
+	if err := dbstore.DB.Raw(
+		"SELECT COUNT(1) FROM ? AS ? WHERE NOT EXISTS (SELECT 1 FROM ? AS ? WHERE ? = ?)",
+		clause.Table{Name: legacyMinimaxVoicesTable}, clause.Table{Name: "l"},
+		clause.Table{Name: voicesTable}, clause.Table{Name: "t"},
+		clause.Column{Table: "t", Name: "voice_id"}, clause.Column{Table: "l", Name: "voice_id"},
+	).Scan(&missing).Error; err != nil {
 		return fmt.Errorf("校验旧表 %s 合并结果失败: %w", legacyMinimaxVoicesTable, err)
 	}
 	if missing > 0 {
@@ -172,7 +173,7 @@ func mergeLegacyMinimaxVoicesIntoVoices(m gorm.Migrator) error {
 func findExistingVoiceIds(voiceIds []string) (map[string]struct{}, error) {
 	var existing []string
 	if err := dbstore.DB.Model(&voicestore.Voice{}).
-		Where("voice_id IN ?", voiceIds).
+		Where("? IN ?", clause.Column{Name: "voice_id"}, voiceIds).
 		Pluck("voice_id", &existing).Error; err != nil {
 		return nil, err
 	}

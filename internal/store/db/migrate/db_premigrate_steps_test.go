@@ -9,6 +9,7 @@ import (
 	"github.com/NookMux/NookMux/internal/store/dialect"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -65,7 +66,7 @@ func seedCopyTableRows(t *testing.T, db *gorm.DB, ids ...int64) {
 func listCopyTableRows(t *testing.T, db *gorm.DB) []copyTableTestRow {
 	t.Helper()
 	var rows []copyTableTestRow
-	if err := db.Order("id").Find(&rows).Error; err != nil {
+	if err := db.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Find(&rows).Error; err != nil {
 		t.Fatalf("list rows: %v", err)
 	}
 	return rows

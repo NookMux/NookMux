@@ -11,6 +11,7 @@ import (
 	channelstore "github.com/NookMux/NookMux/internal/store/channel"
 	dbstore "github.com/NookMux/NookMux/internal/store/db"
 	"github.com/NookMux/NookMux/pkg/jsonx"
+	"gorm.io/gorm/clause"
 )
 
 // tagEditRequest 请求按标签 tag 编辑渠道，把模型列表改成 models。
@@ -36,7 +37,7 @@ func storedChannelModels(t *testing.T, channelID int) string {
 	var row struct {
 		Models string
 	}
-	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("models").Where("id = ?", channelID).Find(&row).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Channel{}).Select("models").Where(clause.Eq{Column: clause.Column{Name: "id"}, Value: channelID}).Find(&row).Error; err != nil {
 		t.Fatalf("读回渠道 %d 的模型列表失败: %v", channelID, err)
 	}
 	return row.Models
@@ -58,7 +59,7 @@ func countChannelAbilities(t *testing.T, channelID int) int64 {
 	t.Helper()
 
 	var count int64
-	if err := dbstore.DB.Model(&channelstore.Ability{}).Where("channel_id = ?", channelID).Count(&count).Error; err != nil {
+	if err := dbstore.DB.Model(&channelstore.Ability{}).Where(clause.Eq{Column: clause.Column{Name: "channel_id"}, Value: channelID}).Count(&count).Error; err != nil {
 		t.Fatalf("统计渠道 %d 的能力行失败: %v", channelID, err)
 	}
 	return count

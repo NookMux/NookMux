@@ -336,15 +336,15 @@ func copyLiveInsertSeed(db *gorm.DB, model any, sch *schema.Schema, batch any) e
 		sch.PrioritizedPrimaryField == nil || !sch.PrioritizedPrimaryField.AutoIncrement {
 		return db.Model(model).Create(batch).Error
 	}
-	table := db.Statement.Quote(sch.Table)
+	table := clause.Table{Name: sch.Table}
 	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("SET IDENTITY_INSERT " + table + " ON").Error; err != nil {
+		if err := tx.Exec("SET IDENTITY_INSERT ? ON", table).Error; err != nil {
 			return err
 		}
 		if err := tx.Model(model).Create(batch).Error; err != nil {
 			return err
 		}
-		return tx.Exec("SET IDENTITY_INSERT " + table + " OFF").Error
+		return tx.Exec("SET IDENTITY_INSERT ? OFF", table).Error
 	})
 }
 
